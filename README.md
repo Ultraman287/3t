@@ -1,6 +1,6 @@
 # 3T
 
-**3T (sounds like 3D) is an unofficial, eye-tracked T3 Code client for the Steam Frame.** Your coding agents stand around you: look at one and
+**3T is an unofficial, eye-tracked T3 Code client for the Steam Frame.** Your coding agents stand around you: look at one and
 pull the trigger to read it, hold the grip and talk to answer it.
 
 **The entire UI is written in [Blood](https://github.com/anomalyco/blood)**: every card, thread, key and page of text, and the eye targeting behind them.
