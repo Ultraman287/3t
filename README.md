@@ -7,7 +7,7 @@ pull the trigger to read it, hold the grip and talk to answer it.
 
 *3T is a community project. It is not made or endorsed by T3 Tools or Valve.*
 
-[![Play the demo: a thread is open in VR, with the eyes that steer it at the top left](docs/img/demo.jpg)](docs/video/3t-demo.mp4)
+https://github.com/user-attachments/assets/ea441d20-bd0e-4608-a367-e40e4b9f597d
 
 *Watch the demo (1:43, with sound). Those are my eyes, filmed by the headset, choosing what lights up.*
 
