@@ -50,6 +50,24 @@ test("a picture goes with a message, once, and T3 gives the same bytes back", as
   assert.equal(server.agent().filter((l) => l.prompt?.includes("look at this 2")).length, 0);
 });
 
+test("a picture that an agent shows by its path loads, if the link allowed files, and says why if not", async () => {
+  await server.addThread("Shown", "frame-show words 3 gap 0");
+  const see = async (name: string, ...scopes: string[]) => {
+    const own = new Core(name, "--act", "all");
+    const ui = await own.start();
+    const at = (await own.pair(server, await server.link(undefined, OPERATE, ...scopes))).env!;
+    const row = await ui.until("the row", () => [...(ui.rows.get(at)?.items.values() ?? [])].find((r) => r.title === "Shown"), 30_000);
+    ui.send({ t: "open", env: at, thread: row.id });
+    const { ref } = await ui.until("the picture", () => ui.thread(at, row.id).items.find((i) => i.kind === "image" && i.title === "A dot"), 25_000) as { ref: string };
+    ui.send({ t: "fetch", env: at, ref });
+    return ui.until("an end", () => ui.last("asset", (a) => a.ref === ref && a.state !== "loading"), 15_000);
+  };
+  const [with_, without] = await Promise.all([see("files-core", "filesystem:read"), see("nofiles-core")]);
+  assert.equal(with_.state, "ready", with_.text);
+  assert.equal(with_.mime, "image/png");
+  assert.deepEqual([without.state, without.reason], ["failed", "scope"]);
+});
+
 test("an agent's browser tab is seen live, and only while it is looked at", { skip: process.env.PREVIEW_BROWSER ? false : "PREVIEW_BROWSER is not set" }, async () => {
   const tools = join(server.home, "t3/tools/chrome-headless-shell");
   mkdirSync(tools, { recursive: true });

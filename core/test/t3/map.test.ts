@@ -23,7 +23,7 @@ const decodeEvent = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2D
 const decodeItem = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2TurnItem));
 const AT = "2026-12-24T20:00:00.000Z";
 const assets = new Map<string, unknown>();
-const context = { env: "env-1", asset: (ref: string, resource: unknown) => void assets.set(ref, resource), titleOf: (id: string) => (id === "thread-2" ? "Release plan" : undefined) };
+const context = { env: "env-1", asset: (ref: string, resource: unknown) => void assets.set(ref, resource), rootOf: () => "C:\\Demo\\app", titleOf: (id: string) => (id === "thread-2" ? "Release plan" : undefined) };
 
 const base = { threadId: "thread-1", runId: "run-1", nodeId: "node-1", providerThreadId: null, providerTurnId: null, nativeItemRef: null, parentItemId: null, ordinal: 1, status: "completed", title: null, startedAt: AT, completedAt: AT, updatedAt: AT };
 const map = (item: object): Item[] => {
@@ -260,6 +260,18 @@ test("a search lists titles first, then threads by their messages, each once and
   assert.deepEqual(got.map((f) => [f.env, f.thread, f.from]), [["a", "2", "title"], ["b", "1", "assistant"]]);
   assert.equal(got[1]!.snippet, "the redis connection");
   assert.equal(got[1]!.project_name, "Search");
+});
+
+test("pictures in a message become entries, and code stays code", () => {
+  const say = (text: string, more: object = {}) => map({ type: "assistant_message", messageId: "m", streaming: false, text, ...more });
+  const [said, poster, short, ...rest] = say("![The poster](C:/Demo/app/docs/poster.png)\n\nDone. ![](<docs/a b (1).png>) `![x](y.png)`\n```\n![x](/tmp/z.png)\n```\n![web](https://example.com/a.png)");
+  assert.equal(said!.text, "Done.  `![x](y.png)`\n```\n![x](/tmp/z.png)\n```\n![web](https://example.com/a.png)");
+  assert.partialDeepStrictEqual(poster, { kind: "image", title: "The poster", parent: "x" });
+  assert.partialDeepStrictEqual(short, { kind: "image", title: "a b (1).png" });
+  assert.equal(rest.length, 0);
+  assert.partialDeepStrictEqual(assets.get((poster as { ref: string }).ref), { _tag: "media-file", threadId: "thread-1", path: "C:/Demo/app/docs/poster.png" });
+  assert.partialDeepStrictEqual(assets.get((short as { ref: string }).ref), { _tag: "media-file", path: "C:\\Demo\\app\\docs\\a b (1).png" });
+  assert.equal(say("![a](/tmp/a.png)", { streaming: true }).length, 1, "only when the text is whole");
 });
 
 test("links to threads become entries, and read as names", () => {

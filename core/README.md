@@ -6,7 +6,7 @@ it to the protocol and bounds it.
 
     node core.mjs --state DIR [--label NAME] [--act none|all|thread:ID[,ID]] [--tailscale DIR] [--dev-socket PATH]
 
-Without `--act` it only reads: pairing asks for `orchestration:read`, and every write is refused. With it, pairing asks for
+Without `--act` it only reads: pairing asks for `orchestration:read` and `filesystem:read`, and every write is refused. With it, pairing asks for
 `orchestration:operate` too. `thread:machine/ID` means a thread of one machine; `new` among the ids allows starting threads.
 An agent is a thread of its own: naming its parent does not allow answering or stopping it.
 

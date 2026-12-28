@@ -68,7 +68,7 @@ test("a tool's picture becomes a private file", async () => {
 
 test("a second server is independent of the first, and a used link is refused", async () => {
   const { ui } = core;
-  const link = await two.link();
+  const link = await two.link(undefined, "filesystem:read");
   const end = await core.pair(two, link);
   assert.equal(end.step, "done", end.reason);
   await online(end.env!);

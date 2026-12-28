@@ -32,6 +32,12 @@ export class AssetError extends Error {
   }
 }
 
+/** Said where the picture would be. For the other reasons the interface has its own words. */
+const WHY: Partial<Record<Reason, string>> = {
+  scope: "This login may not read files. Pair this machine again",
+  gone: "The file is not there any more", offline: "The machine is away", too_large: "The file is too large", no_space: "The headset is full",
+};
+
 /** Where the bytes come from: an address already signed for this one file, or bytes at hand. */
 export type Source = { url: string; page: boolean } | { bytes: Uint8Array };
 
@@ -84,7 +90,7 @@ export class AssetFiles {
         const reason = reasonOf(e);
         // What the login lacks it will lack for every such file, and the interface is told each time.
         if (reason !== "scope") this.#log(`asset: ${reason}${reason === "other" ? ` (${nameOf(e)})` : ""}`);
-        this.#tell({ env, ref, state: "failed", reason });
+        this.#tell({ env, ref, state: "failed", reason, ...(WHY[reason] === undefined ? {} : { text: WHY[reason] }) });
       })
       .finally(() => this.#busy.delete(key));
   }

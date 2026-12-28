@@ -10,6 +10,7 @@ import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state
 import { threadGroupIcons } from "@t3tools/client-runtime/state/thread-groups";
 import { ThreadHistoryController, ThreadSnapshotLoader, threadErrorText, unloadedOlderSettledCount } from "@t3tools/client-runtime/state/threads";
 import type { AssetResource } from "@t3tools/contracts/assets";
+import { sessionGrantsScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { isProviderNativeSubagentThread, ORCHESTRATION_V2_WS_METHODS, type OrchestrationV2PromptSuggestion, type OrchestrationV2GetThreadProjectionInput, type OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import type { PreviewListResult } from "@t3tools/contracts/preview";
@@ -48,7 +49,7 @@ import { commandOf, launchOf, look, prepare, restingShell, sentOf, type Shell, t
 import { type FamilyContext, OpenFamily } from "./family.ts";
 import { Signals } from "./host.ts";
 import { limits, named, offered, usual } from "./models.ts";
-import { OPERATE, pair, PairingError } from "./pairing.ts";
+import { FILES, OPERATE, pair, PairingError } from "./pairing.ts";
 import { createState, type State } from "./state.ts";
 import { sendPicture } from "./picture.ts";
 import { accessOf, captureTab, watchTab } from "./tab.ts";
@@ -273,7 +274,16 @@ export class T3Client implements Backend {
   }
 
   #scopes(env: string): readonly string[] | undefined {
-    return AsyncResult.getOrElse(this.#registry.get(this.#state.session.sessionStateAtom(EnvironmentId.make(env))), () => null)?.scopes;
+    const session = this.#session(env);
+    return session?.permissions ?? session?.scopes;
+  }
+  #session(env: string) {
+    return AsyncResult.getOrElse(this.#registry.get(this.#state.session.sessionStateAtom(EnvironmentId.make(env))), () => null);
+  }
+  /** Known not to read files. An older T3 has no such right and lets every reader do it; T3's own rule knows that. */
+  #noFiles(env: string): boolean {
+    const session = this.#session(env);
+    return session !== null && !sessionGrantsScope(session, FILES);
   }
 
   /** Why nothing may be sent there now, or null. */
@@ -361,8 +371,8 @@ export class T3Client implements Backend {
       pair({
         url,
         acts: this.acts,
-        // A login that may only read is replaced once this headset is to send.
-        alreadyPaired: (env) => this.#machines.has(env) && this.#connection(env).phase !== "blocked" && !(this.acts && this.#scopes(env)?.includes(OPERATE) === false),
+        // A login that lacks a right this headset can use is replaced.
+        alreadyPaired: (env) => this.#machines.has(env) && this.#connection(env).phase !== "blocked" && !(this.acts && this.#scopes(env)?.includes(OPERATE) === false) && !this.#noFiles(env),
         tailnet: this.#tailnet.status.state,
         step: (step, more = {}) => {
           done ||= step === "done";
@@ -631,6 +641,10 @@ export class T3Client implements Backend {
     return mapItem(row, {
       asset: (ref, resource) => void this.#machines.get(env)?.assets.set(ref, resource),
       titleOf: (thread, at = env) => this.#shell(at, thread)?.title, env,
+      rootOf: (thread) => {
+        const shell = this.#shell(env, thread);
+        return shell?.worktreePath ?? this.#registry.get(this.#state.snapshotAtom(EnvironmentId.make(env)))?.projects.find((p) => p.id === shell?.projectId)?.workspaceRoot;
+      },
     });
   }
 
@@ -881,8 +895,8 @@ export class T3Client implements Backend {
   async #source(env: string, resource: Resource): Promise<Source> {
     const prepared = this.#prepared(env);
     if (prepared === null) throw new AssetError("offline");
-    // T3 wants a right of its own for files that an agent only named by their path, and this login never has it.
-    if (resource._tag === "media-file" && this.#scopes(env)?.includes("filesystem:read") === false) throw new AssetError("scope");
+    // T3 wants a right of its own for files that an agent only named by their path. The link that paired this headset may not have had it.
+    if (resource._tag === "media-file" && this.#noFiles(env)) throw new AssetError("scope");
     if (resource._tag === "tab") return { bytes: await this.#run(captureTab(prepared, resource.thread, resource.tab)) };
     const signed = await this.#run(this.#in(env, request(WS_METHODS.assetsCreateUrl, { resource }))).catch((e: unknown) => {
       throw new AssetError(/Authorization|Scope|Forbidden/i.test(nameOf(e)) ? "scope" : /NotFound|Missing/i.test(nameOf(e)) ? "gone" : "other");

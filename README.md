@@ -47,9 +47,11 @@ The installer is new and has not been tried on a headset fresh from the box. If 
 ## Pair it with T3 Code
 1. On the computer, run
    ```
-   t3 pair --scope orchestration:read --scope orchestration:operate
+   t3 pair --scope orchestration:read --scope orchestration:operate --scope filesystem:read
    ```
    or use Settings, Clients, Create link. For reading only, plain `t3 pair` is enough. It shows a QR code.
+   `filesystem:read` is for pictures that agents show from a file. T3 has no smaller right for that: it covers every file that T3 can read.
+   Leave it out if you do not want that; everything else works without it.
 2. In the headset, look at **Pair a machine**, pull the trigger, and choose **Scan the code**.
 3. Look at the code from close by. Check the address that appears, and press **Pair**.
 

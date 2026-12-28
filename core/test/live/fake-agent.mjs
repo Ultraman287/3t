@@ -2,7 +2,7 @@
  * An agent that speaks ACP and writes invented words. No network, no model. "words N gap MS" in a prompt sets length and
  * pace; "frame-ask" makes it request a permission; "frame-tool" makes it report a tool with a picture; "frame-form" makes it
  * ask questions of every shape; "frame-plan" makes it propose a plan; "frame-page" makes it publish a page through T3's own
- * html_render; "frame-edit" makes it change files where it stands. "pace N MS" sets length and pace for later prompts that name none. It says what it was given and what it got as an answer in lines of the file $HOME/agent.jsonl.
+ * html_render; "frame-edit" makes it change files where it stands; "frame-show" makes it show a picture by its path. "pace N MS" sets length and pace for later prompts that name none. It says what it was given and what it got as an answer in lines of the file $HOME/agent.jsonl.
  */
 import { spawn } from "node:child_process";
 import { appendFileSync, rmSync, writeFileSync } from "node:fs";
@@ -65,6 +65,10 @@ async function prompt(id, sessionId, text) {
     const rawOutput = await publish(rawInput);
     update({ sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput });
     if (rawOutput?.isError) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `html_render: ${rawOutput.content[0].text}\n\n` } });
+  }
+  if (/frame-show/.test(text)) {
+    writeFileSync("shown.png", Buffer.from(DOT, "base64"));
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `![A dot](${join(process.cwd(), "shown.png")})\n\n` } });
   }
   if (/frame-edit/.test(text)) {
     writeFileSync("a.txt", "one\ntwo\nTHREE\nfour\n");

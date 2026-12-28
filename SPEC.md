@@ -21,7 +21,8 @@ What must stay true, and the numbers a change is measured against. The map is `d
   first, nothing is chosen beforehand, and presses are dead for 0.5 s after the page changes. A request that changes voids every choice.
 
 ## Acting is off unless switched on
-- The core's option `--act none|all|thread:ID[,ID]` decides, and the default is `none`: pairing asks for `orchestration:read` and the core
+- The core's option `--act none|all|thread:ID[,ID]` decides, and the default is `none`: pairing asks for `orchestration:read` and `filesystem:read` (only to
+  show pictures that an agent names by path; the link may leave it out), and the core
   answers every action with `refused`, `read_only`. `machine/ID` names a thread of one machine, `new` allows starting threads.
   An agent is a thread of its own and has to be named itself, whoever started it.
 - With acting on, pairing asks for `orchestration:operate` as well and never for more. A login that may only read stays usable for

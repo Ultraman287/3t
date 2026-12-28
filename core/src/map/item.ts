@@ -2,10 +2,11 @@
  * T3's timeline entries as protocol items. Nothing is dropped: whatever this file does not know becomes an `other` item.
  * Texts stay whole here; the session cuts them.
  */
+import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { OrchestrationV2ProjectedTurnItem, OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { replaceThreadLinks, type ThreadLink, threadLinkCandidates, threadLinkLabelText } from "@t3tools/shared/threadLinks";
 import { htmlRenderFromToolItem, sentMessageFromToolItem, toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
@@ -17,6 +18,8 @@ export interface Context {
   asset(ref: string, resource: AssetResource): void;
   /** The title of a thread on this machine or on `env`, if the list has it. */
   titleOf(thread: string, env?: string): string | undefined;
+  /** The folder a thread works in, for pictures named by a short path. */
+  rootOf(thread: string): string | undefined;
   /** This machine. */
   env: string;
 }
@@ -90,6 +93,28 @@ function mentions(text: string, base: Base, ctx: Context): Item[] {
   return [...out.values()];
 }
 
+/** `![what](where)`; where may stand in <> and be followed by a title. Paths with spaces are taken as they are. */
+const PICTURE = /!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+const CODE = /(^|\n)[ \t]*(```|~~~)[^]*?(?:\n[ \t]*\2|$)|(`+)[^`\n](?:[^\n]*?[^`\n])?\3(?!`)/g;
+
+/** Takes the pictures out of a message that lie as files on the machine: each becomes an entry of its own, below the words. */
+function pictures(text: string, thread: ThreadId, base: Base, ctx: Context): { text: string; items: Item[] } {
+  if (!text.includes("![")) return { text, items: [] };
+  const code = [...text.matchAll(CODE)].map((m) => [m.index, m.index + m[0].length] as const);
+  const items: Item[] = [];
+  const left = text.replace(PICTURE, (whole: string, label: string, where: string, at: number) => {
+    if (items.length >= 8 || code.some(([from, to]) => at >= from && at < to)) return whole;
+    const found = resolveMediaSource(where.replace(/^<|>$/g, ""), { threadId: thread, workspaceRoot: ctx.rootOf(thread), imageEmbed: true });
+    if (found?.access !== "environment" || found.kind !== "image") return whole;
+    const { state: _state, ...rest } = base;
+    const ref = shortId(`shown/${base.id}/${items.length}`);
+    ctx.asset(ref, found.resource);
+    items.push(defined<Item>({ ...rest, kind: "image", id: shortId(`${base.id}#picture ${items.length}`), parent: base.id, title: short(label) || short(found.name), ref }));
+    return "";
+  });
+  return items.length === 0 ? { text, items } : { text: left.replace(/\n{3,}/g, "\n\n").trim(), items };
+}
+
 function mapBody(item: OrchestrationV2TurnItem, ctx: Context): Item[] {
   const base = defined<Base>({
     id: shortId(item.id), at_ms: ms(item.startedAt ?? item.completedAt ?? item.updatedAt) ?? 0,
@@ -106,11 +131,13 @@ function mapBody(item: OrchestrationV2TurnItem, ctx: Context): Item[] {
       });
       return [main, ...mentions(item.text, base, ctx), ...attached(item.attachments)];
     }
-    case "assistant_message":
+    case "assistant_message": {
+      const shown = item.streaming ? { text: item.text, items: [] } : pictures(item.text, item.threadId, base, ctx);
       return [
-        defined<Item>({ ...base, kind: "agent", text: named(item.text, ctx), phase: item.phase === undefined ? undefined : PHASES[item.phase], streaming: item.streaming || undefined }),
-        ...(item.streaming ? [] : mentions(item.text, base, ctx)), ...attached(item.attachments),
+        defined<Item>({ ...base, kind: "agent", text: named(shown.text, ctx), phase: item.phase === undefined ? undefined : PHASES[item.phase], streaming: item.streaming || undefined }),
+        ...shown.items, ...(item.streaming ? [] : mentions(item.text, base, ctx)), ...attached(item.attachments),
       ];
+    }
     case "reasoning":
       return [defined<Item>({ ...base, kind: "reasoning", text: item.text, streaming: item.streaming || undefined })];
     case "proposed_plan":

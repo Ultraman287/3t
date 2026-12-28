@@ -7,7 +7,7 @@ validates them; `app/src/model/types.blood` has the same types. `fixtures/protoc
 
     cd core && node --test test/protocol.test.ts        # Node 24; checks every fixture
 
-**Reading is the default.** Unless the core is started with `--act` (section 7), pairing asks T3 for `orchestration:read` and nothing else, the core
+**Reading is the default.** Unless the core is started with `--act` (section 7), pairing asks T3 for `orchestration:read` and `filesystem:read` and nothing else, the core
 answers every `do` with `refused`, `read_only`, and `welcome.writes` is false.
 
 ## 1. The line

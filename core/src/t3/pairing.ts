@@ -1,5 +1,5 @@
 /**
- * Pairing with one server. T3's own onboarding asks for every right a link can give; this client asks for reading, and for
+ * Pairing with one server. T3's own onboarding asks for every right a link can give; this client asks for reading threads and files, and for
  * sending only when that is switched on, so the same steps are made here. Nothing is stored before the last step.
  */
 import { bootstrapRemoteBearerSession, exchangeRemoteDpopAccessToken } from "@t3tools/client-runtime/authorization";
@@ -19,8 +19,10 @@ import { isTailnetHost, type TailnetState } from "../tailnet.ts";
 import { byteLength } from "../text.ts";
 
 export const OPERATE = "orchestration:operate";
-/** Never more than these two. T3 grants those of them that the link allows. */
-const scopes = (acts: boolean) => (acts ? (["orchestration:read", OPERATE] as const) : (["orchestration:read"] as const));
+/** For pictures that an agent names by their path. T3 has no smaller right for that than reading files. */
+export const FILES = "filesystem:read";
+/** Never more than these. T3 grants those of them that the link allows, so the link decides. */
+const scopes = (acts: boolean) => (acts ? (["orchestration:read", FILES, OPERATE] as const) : (["orchestration:read", FILES] as const));
 
 export type Failure = NonNullable<Pairing["reason"]>;
 export class PairingError extends Error {

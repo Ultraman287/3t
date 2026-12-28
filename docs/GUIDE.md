@@ -25,7 +25,8 @@ sending: the new login replaces the old one. The other way round, a login that m
 ## Pairing
 On the computer with T3 Code, make a link: Settings, Clients, Create link, or in a terminal `t3 pair`. Both show a QR code. The link carries one address, and the
 headset must be able to reach it: choose the one of your network, or that of your tailnet (below). `127.0.0.1` will not do. To send as well as read, the link has
-to allow it: `t3 pair --scope orchestration:read --scope orchestration:operate`.
+to allow it: `t3 pair --scope orchestration:read --scope orchestration:operate --scope filesystem:read`.
+The last one is for pictures that an agent shows from a file; a link from Settings has it already.
 
 On the headset look at **Pair a machine** and pull the trigger, then **Scan the code**. Look at the code from close by until its address appears, check the
 address, and press **Pair**. Or **Type the address**, then the twelve letters of the code, by looking and pressing.

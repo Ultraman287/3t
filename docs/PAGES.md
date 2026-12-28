@@ -55,7 +55,7 @@ The interface is in `shim/tx.h` (C) and `app/src/web/web.blood`. Tests: `tests/w
 - **Typing** goes to the focused field through `Input.insertText`, only after a dictation that began while that field had the focus, and never into a
   password field. **Zoom** is the browser's page scale, so small print stays sharp. **Add to message** writes a picture of the panel to a file.
 - **Files.** The core fetches them with `orchestration:read`, up to 26 MiB for a page (T3 allows 25) and 32 MB for a picture. A picture that an agent looked at by path
-  needs T3's file scope, which the headset does not have; its card says so.
+  or shows in a message needs T3's `filesystem:read`. A link may leave that out; then its card says so.
 - **Pictures** are decoded by the system's own `glycin-thumbnailer` in a bubblewrap that holds one file and no network (`shim/image.c`): at most 24 at
   a time, scaled down on the way, 10 s of CPU, 2 GB of address space.
 - **Layers.** The page took the panel of the trial's ring. While one is on show and a spoken text asks which of two cards it is for, the line above the
