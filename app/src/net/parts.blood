@@ -1,0 +1,64 @@
+/// Long lists come in several lines. This joins them, so that the rest of the app only ever sees whole ones. Pure.
+namespace threet.net
+
+/// More entries than any list may have: the core has lost count.
+priv const MAX_JOINED: u64 = 2_000
+
+pub struct Joiner {
+    priv rows: Vec<(str, Vec<threet.model.ThreadRow>)> = [],
+    priv projects: Vec<(str, Vec<threet.model.Project>)> = [],
+    priv items: Vec<(threet.model.Key, Vec<threet.model.Item>)> = [],
+    priv asks: Vec<(threet.model.Key, Vec<threet.model.Ask>)> = [],
+    priv files: Vec<((threet.model.Key, str), Vec<threet.model.DiffFile>)> = [],
+    priv nodes: Vec<(threet.model.Key, Vec<threet.model.Node>)> = [],
+}
+
+pub fn Joiner.new() -> Joiner { Joiner {} }
+
+/// Adds one part. The whole list comes back with its last part; a part without a beginning is dropped.
+priv fn join<K: Eq, T>(mut held: Vec<(K, Vec<T>)>, move key: K, first: bool, last: bool, move part: Vec<T>) -> Option<Vec<T>> {
+    let all: Vec<T> = []
+    if held.find_index({ h => h.0 == key }) is .Some(i) {
+        if take_at(mut held, i) is .Some(h) { if !first { all = h.1 } }
+    } else if !first { return .None }
+    for x in move part { all.push(move x) }
+    if last { return .Some(move all) }
+    if all.len() <= MAX_JOINED { held.push((move key, move all)) }
+    .None
+}
+
+/// The message to pass on, if it is complete. Anything but a list is.
+pub fn Joiner.add(mut j: Joiner, move m: threet.model.FromCore) -> Option<threet.model.FromCore> {
+    match move m {
+        .Rows { env, sync, first, last, items } => {
+            let whole = join(mut j.rows, env.clone(), first, last, move items)
+            if move whole is .Some(items) { .Some(.Rows { env, sync, first: true, last: true, items }) } else { .None }
+        },
+        .Projects { env, first, last, items } => {
+            let whole = join(mut j.projects, env.clone(), first, last, move items)
+            if move whole is .Some(items) { .Some(.Projects { env, first: true, last: true, items }) } else { .None }
+        },
+        .Items { thread, first, last, items } => {
+            let whole = join(mut j.items, thread.clone(), first, last, move items)
+            if move whole is .Some(items) { .Some(.Items { thread, first: true, last: true, items }) } else { .None }
+        },
+        .Asks { thread, first, last, items } => {
+            let whole = join(mut j.asks, thread.clone(), first, last, move items)
+            if move whole is .Some(items) { .Some(.Asks { thread, first: true, last: true, items }) } else { .None }
+        },
+        .Tree { thread, state, first, last, items, over_limit, text } => {
+            let whole = join(mut j.nodes, thread.clone(), first, last, move items)
+            if move whole is .Some(items) { .Some(.Tree { thread, state, first: true, last: true, items, over_limit, text }) } else { .None }
+        },
+        .DiffIs { thread, item, ok, first, last, files, more, cut, text } => {
+            let whole = join(mut j.files, (thread.clone(), item.clone()), first, last, move files)
+            if move whole is .Some(files) { .Some(.DiffIs { thread, item, ok, first: true, last: true, files, more, cut, text }) } else { .None }
+        },
+        other => .Some(move other),
+    }
+}
+
+/// Removes one element and keeps the order of the rest.
+priv fn take_at<T>(mut v: Vec<T>, i: u64) -> Option<T> {
+    try { Option.Some(v.remove(i)?) } catch { std.NotFound { .. } => Option.None }
+}

@@ -1,0 +1,5 @@
+// Builds app/src/model and app/src/net alone, for this module's own tests.
+Package {
+    name: "threet-net"
+    entry: "threet.net.watch.main"
+}

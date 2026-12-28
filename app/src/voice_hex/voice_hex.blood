@@ -1,0 +1,548 @@
+/// Speech to text by Hex (tools/hex.sh).
+/// It never touches the frame loop: commands arrive on one channel, results leave on another.
+///
+///     fork { threet.voice_hex.run(cfg, commands, events) }                     final text only
+///     fork { threet.voice_hex.run_live(cfg, commands, events, partials) }      live text as well
+///
+/// Every accepted `Transcribe` ends in exactly one `Transcript` or `Failed` with the same utterance id,
+/// and its recording is gone by then, whatever happened. A `Partial` carries the id too, but is only for show:
+/// it may be late, and nothing follows from its absence.
+///
+/// Live text: while recording, send the samples so far as `Audio`; then end with the usual `Transcribe`. The WAV is
+/// what counts. Samples that were never sent are taken from it, and if the two differ, Hex starts over with the WAV.
+namespace threet.voice_hex
+
+priv const MS: u64 = 1_000_000
+priv const SLOTS: u64 = 4
+/// 16 kHz mono s16.
+priv const BYTES_PER_MS: u64 = 32
+priv const MAX_PCM: u64 = 3_840_044
+/// Hex takes at most 256 KiB per request.
+priv const PUSH: u64 = 192_000
+/// Hex drops a stream after 10 s without audio.
+priv const BEAT_MS: u64 = 3_000
+/// A recording that never ends in a Transcribe is forgotten after this long without audio.
+priv const ABANDONED_MS: u64 = 30_000
+/// Between attempts at a Hex that is not there.
+priv const RETRY_MS: u64 = 30_000
+
+pub struct Config {
+    /// Hex's own note of its port and token.
+    discovery: str,
+    /// tools/hex.sh: `run` keeps `hex.sh serve` as its child. That starts Hex, and stops it when this process ends, however
+    /// it ends. "" leaves both to someone else.
+    engine: str,
+    /// Private RAM-backed folder for recordings.
+    dir: str,
+    /// From accepting a command to giving up on it, waiting for the model included.
+    timeout_ms: u64,
+    load_timeout_ms: u64,
+}
+
+pub enum Command {
+    Transcribe { utterance_id: str, wav: str },
+    Cancel { utterance_id: str },
+    Quit,
+    /// What the person looks at as they begin to speak: its names are what Hex listens for, and what its words are held against.
+    About { about: threet.speech.About },
+    /// The next samples of a recording that is still going on, 16 kHz mono s16 little-endian.
+    Audio { utterance_id: str, pcm: Vec<u8> },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Reason {
+    Cancelled,
+    TimedOut,
+    /// Hex is not installed, does not start, or has no model.
+    Unavailable,
+    /// Not a 16 kHz mono recording, or Hex rejected it.
+    BadRecording,
+    /// No words were heard. The draft should be dropped, not sent.
+    NoSpeech,
+}
+
+pub enum Event {
+    /// Hex is being started. Recordings are taken already and wait for it.
+    Starting,
+    Ready { load_ms: u64 },
+    Transcript { utterance_id: str, text: str, audio_ms: u64, decode_ms: u64 },
+    Failed { utterance_id: str, reason: Reason },
+    /// There is no Hex. `why` is for people. It is tried again now and then, and `Ready` follows if that works.
+    Missing { why: str },
+}
+
+@derive(Copy, Eq)
+priv enum Told { Nothing, Starting, Ready, Missing }
+
+/// All words so far. Replaces the previous one of the same utterance.
+pub struct Partial { utterance_id: str, text: str }
+
+priv struct Job {
+    seq: u64,
+    utterance_id: str,
+    pcm: std.bytes.Bytes,
+    /// How much of `pcm` the live stream has.
+    sent: u64,
+    /// A Transcribe has arrived: an answer is due by `deadline`.
+    complete: bool,
+    asked: u64,
+    deadline: u64,
+    heard: u64,
+    tries: u64,
+}
+
+/// Hex's stream for the job `seq`.
+priv struct Live { seq: u64, path: str, token: str, beat: u64, segments: str, shown: str }
+
+priv struct State {
+    jobs: Vec<Job> = [],
+    next_seq: u64 = 1,
+    server: Option<Server> = .None,
+    /// None or one.
+    live: Vec<Live> = [],
+    began: u64,
+    next_try: u64 = 0,
+    /// When the engine may be started.
+    next_start: u64 = 0,
+    bad_starts: u64 = 0,
+    /// The engine says that Hex runs.
+    hosted: bool = false,
+    /// What the engine said is missing.
+    lacks: str = "",
+    told: Told = .Nothing,
+    show: bool = false,
+    about: threet.speech.About = threet.speech.About {},
+    terms: Vec<threet.speech.Term> = [],
+    /// For Hex, and as it last got them.
+    words: Vec<Word> = [],
+    taught: str = "",
+}
+
+/// What must be closed by hand; each holds none or one.
+priv linear struct Wire {
+    finish: Vec<Call>,
+    words: Vec<Call>,
+    engine: Vec<std.sys.PipeChild>,
+}
+
+/// `home` is the user's home folder, `runtime_dir` is XDG_RUNTIME_DIR (RAM, readable only by the user).
+pub fn Config.new(home: str, runtime_dir: str) -> Config {
+    Config {
+        discovery: "$home/3t/hex/data/local-api.json",
+        engine: "$home/3t/hex/hex.sh",
+        dir: runtime_dir.clone(),
+        timeout_ms: 15_000,
+        load_timeout_ms: 30_000,
+    }
+}
+
+/// Where to record utterance number `n`. Names repeat, so a crash can leave at most a few files,
+/// and the next `run` deletes them.
+pub fn Config.wav_path(cfg: Config, n: u64) -> str { "${cfg.dir}/3t-mic-${n % SLOTS}.wav" }
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn at(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() + b[i + 1].to_u64() * 256 + b[i + 2].to_u64() * 65_536 + b[i + 3].to_u64() * 16_777_216
+}
+
+/// The sample bytes of a 16 kHz mono s16 WAV.
+priv fn samples_in(b: [u8]) -> Option<(u64, u64)> {
+    if b.len() < 44 || at(b, 0) != 0x46464952 || at(b, 8) != 0x45564157 { return .None }
+    let good = false
+    let i: u64 = 12
+    while i + 8 <= b.len() {
+        let len = at(b, i + 4)
+        if at(b, i) == 0x20746d66 && len >= 16 && i + 24 <= b.len() {
+            // PCM, one channel; 16000 per second; 16 bits.
+            good = at(b, i + 8) == 0x00010001 && at(b, i + 12) == 16_000 && at(b, i + 20) / 65_536 == 16
+        }
+        if at(b, i) == 0x61746164 {
+            if !good || i + 8 + len > b.len() { return .None }
+            return .Some((i + 8, i + 8 + len - len % 2))
+        }
+        i += 8 + len + len % 2
+    }
+    .None
+}
+
+priv fn State.find(st: State, id: str) -> Option<u64> { st.jobs.find_index({ j => j.utterance_id == id }) }
+priv fn State.find_seq(st: State, seq: u64) -> Option<u64> { st.jobs.find_index({ j => j.seq == seq }) }
+
+/// Forgets a job and its samples.
+priv fn State.forget(mut st: State, i: u64) {
+    st.jobs[i].pcm.zeroize()
+    try { let _ = std.Vec.remove(mut st.jobs, i)? } catch { std.NotFound { .. } => () }
+}
+
+priv fn State.fail_at(mut st: State, i: u64, events: std.sync.Sink<Event>, reason: Reason) {
+    if st.jobs[i].complete { let _ = events.send(.Failed { utterance_id: st.jobs[i].utterance_id.clone(), reason }) }
+    st.forget(i)
+}
+
+/// Fails everything that waits for an answer.
+priv fn State.fail_complete(mut st: State, events: std.sync.Sink<Event>, reason: Reason) {
+    let i: u64 = 0
+    while i < st.jobs.len() { if st.jobs[i].complete { st.fail_at(i, events, reason) } else { i += 1 } }
+}
+
+priv fn State.job(mut st: State, id: str) -> u64 {
+    if st.find(id) is .Some(i) { return i }
+    let now = std.perf.now_ns()
+    st.jobs.push(Job { seq: st.next_seq, utterance_id: id.clone(), pcm: std.bytes.Bytes.new(), sent: 0, complete: false, asked: now, deadline: 0, heard: now, tries: 0 })
+    st.next_seq += 1
+    st.jobs.len() - 1
+}
+
+/// Returns true for Quit.
+priv fn State.accept(mut st: State, mut w: Wire, cfg: Config, events: std.sync.Sink<Event>, move c: Command) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    match move c {
+        .About { about } => { st.learn(cfg, move about); false }
+        .Audio { utterance_id, pcm } => {
+            // After its Transcribe an utterance is closed: late samples would only be repeated.
+            if st.find(utterance_id) is .Some(i) && st.jobs[i].complete { return false }
+            let i = st.job(utterance_id)
+            if st.jobs[i].pcm.len() + pcm.len() <= MAX_PCM { st.jobs[i].pcm.push_bytes(pcm) }
+            st.jobs[i].heard = std.perf.now_ns()
+            false
+        }
+        .Transcribe { utterance_id, wav } => {
+            if st.find(utterance_id) is .Some(i) && st.jobs[i].complete { return false }
+            let i = st.job(utterance_id)
+            let now = std.perf.now_ns()
+            st.jobs[i].complete = true
+            st.jobs[i].asked = now
+            st.jobs[i].deadline = now + cfg.timeout_ms * MS
+            // A new request is worth another attempt at starting Hex.
+            st.next_try = 0
+            st.next_start = 0
+            if wav != "" && !st.take_wav(mut w, i, wav) { st.fail_at(i, events, .BadRecording) }
+            false
+        }
+        .Cancel { utterance_id } => {
+            // None: already answered.
+            if st.find(utterance_id) is .Some(i) {
+                let seq = st.jobs[i].seq
+                st.fail_at(i, events, .Cancelled)
+                if st.live.len() > 0 && st.live[0].seq == seq { st.hang_up(mut w) }
+            }
+            false
+        }
+        .Quit => true
+    }
+}
+
+/// Moves a recording into memory and deletes the file.
+priv fn State.take_wav(mut st: State, mut w: Wire, i: u64, wav: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let file = std.bytes.Bytes.from_vec(try { std.sys.Fs.read(wav)? } catch { std.sys.IoError { .. } => [] })
+    defer file.zeroize()
+    remove_quiet(wav)
+    if file.len() > MAX_PCM { return false }
+    let .Some((from, to)) = samples_in(file.view_of()) else { return false }
+    let sent = st.jobs[i].sent
+    let same = sent <= to - from && std.bytes.eq(file.view_range(from, from + sent), st.jobs[i].pcm.view_range(0, sent))
+    st.jobs[i].pcm.zeroize()
+    st.jobs[i].pcm.clear()
+    st.jobs[i].pcm.push_bytes(file.view_range(from, to))
+    if !same { st.hang_up(mut w) }
+    true
+}
+
+/// Ends the live stream without an answer. Its job, if it is still there, starts over.
+priv fn State.hang_up(mut st: State, mut w: Wire) needs { std.sys.Net, std.sys.Clock } {
+    shut(mut w.finish)
+    shut(mut w.words)
+    let l = try { st.live.pop()? } catch { std.NotFound { .. } => return }
+    if st.find_seq(l.seq) is .Some(i) { st.jobs[i].sent = 0 }
+    if st.server is .Some(s) {
+        try { let _ = ask(s, "POST", "${l.path}/cancel", l.token, "", [], 300)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn shut(mut slot: Vec<Call>) needs { std.sys.Net } {
+    try { Call.close(slot.pop()?) } catch { std.NotFound { .. } => () }
+}
+
+/// Hex is gone or has no model. Jobs wait for the next connection, except one that Hex keeps failing on.
+priv fn State.lose(mut st: State, mut w: Wire, events: std.sync.Sink<Event>) needs { std.sys.Net, std.sys.Clock } {
+    st.server = .None
+    // Another Hex starts with the list of tools/hex.sh.
+    st.taught = ""
+    if st.live.len() > 0 && st.find_seq(st.live[0].seq) is .Some(i) {
+        st.jobs[i].tries += 1
+        if st.jobs[i].tries > 2 { st.fail_at(i, events, .BadRecording) }
+    }
+    st.hang_up(mut w)
+    st.began = std.perf.now_ns()
+    st.next_try = 0
+}
+
+@derive(std.Json)
+priv struct Final { text: str }
+@derive(std.Json)
+priv struct Created { id: u64, ownerToken: str, partials: bool = false }
+
+priv enum Opened { Yes { s: Created }, Busy, NoModel, Refused }
+
+priv fn open_stream(s: Server) -> Opened needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let r = ask(s, "POST", "/streams", "", "application/json", std.bytes.of_str("{\"sampleFormat\":\"s16le\",\"sampleRate\":16000}").view_of(), 2000)?
+    if r.status == 201 { return try { Opened.Yes { s: std.json.decode<Created>(r.body)? } } catch { std.json.Bad { .. } => Opened.Refused } }
+    if r.status == 503 { return .NoModel }
+    if r.status == 409 || r.status == 429 { return .Busy }
+    .Refused
+}
+
+/// Says it once.
+priv fn State.tell(mut st: State, events: std.sync.Sink<Event>, told: Told, move e: Event) {
+    if st.told == told { return }
+    st.told = told
+    let _ = events.send(move e)
+}
+
+/// There is no Hex for now.
+priv fn State.miss(mut st: State, events: std.sync.Sink<Event>, why: str) {
+    st.fail_complete(events, .Unavailable)
+    st.tell(events, .Missing, .Missing { why: why.clone() })
+    st.bad_starts = 1
+    st.began = std.perf.now_ns()
+    st.next_start = st.began + RETRY_MS * MS
+}
+
+/// One attempt to reach a Hex that has its model loaded.
+priv fn State.connect(mut st: State, mut w: Wire, cfg: Config, events: std.sync.Sink<Event>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let now = std.perf.now_ns()
+    if now < st.next_try { return }
+    st.next_try = now + 100 * MS
+    if cfg.engine != "" { st.mind_engine(mut w, cfg, events) }
+    if cfg.engine != "" && w.engine.len() == 0 { return }
+    if now > st.began && now - st.began > cfg.load_timeout_ms * MS {
+        st.miss(events, "Dictation does not start")
+        close_engine(mut w)
+        return
+    }
+    // The note on disk may be an older Hex's until the engine says that ours runs.
+    if cfg.engine != "" && !st.hosted { return }
+    let found: Option<Server> = try { .Some(std.json.decode<Server>(std.bytes.Bytes.from_vec(std.sys.Fs.read(cfg.discovery)?).to_str()?)?) } catch { _ => .None }
+    let .Some(s) = found else { return }
+    try {
+        // NoModel: it is still loading. Busy: a stream that a crashed app left behind; Hex ends that one itself.
+        if open_stream(s)? is .Yes { s: c } {
+            let _ = ask(s, "POST", "/streams/${c.id}/cancel", c.ownerToken, "", [], 500)?
+            st.server = .Some(s.clone())
+            st.bad_starts = 0
+            st.tell(events, .Ready, .Ready { load_ms: (std.perf.now_ns() - st.began) / MS })
+        }
+    } catch { std.sys.IoError { .. } => () }
+}
+
+/// Starts the engine, or hears what it has to say.
+priv fn State.mind_engine(mut st: State, mut w: Wire, cfg: Config, events: std.sync.Sink<Event>) needs { std.sys.Process } {
+    let now = std.perf.now_ns()
+    if w.engine.len() == 0 {
+        if now < st.next_start { return }
+        st.began = now
+        st.hosted = false
+        st.lacks = ""
+        let cmd = std.sys.command(cfg.engine)
+        cmd.args = ["serve"]
+        cmd.stderr = .Null
+        try { w.engine.push_linear(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => { st.miss(events, "Dictation could not be started"); return } }
+        // A quiet attempt after a miss changes nothing on show.
+        if st.told != .Missing { st.tell(events, .Starting, .Starting) }
+        return
+    }
+    let got = std.bytes.Bytes.new()
+    let ended = false
+    try { ended = w.engine[0].read_within(mut got, 1000)? == 0 } catch { std.sys.IoError { kind, .. } => { ended = !(kind is .TimedOut) } }
+    for line in std.text.split(got.to_str() ?? "", "\n") {
+        if line == "running" { st.hosted = true }
+        if line == "missing engine" { st.lacks = "It is not installed. Run hex.sh install on the headset" }
+        if line == "missing model" { st.lacks = "Its speech model is missing. Run hex.sh install on the headset" }
+        if line == "missing busy" { st.lacks = "Another T3 Code on this headset is using it" }
+    }
+    if !ended { return }
+    close_engine(mut w)
+    st.hosted = false
+    st.bad_starts += 1
+    if st.lacks != "" { st.miss(events, st.lacks.clone()) } else if st.bad_starts > 1 { st.miss(events, "Dictation keeps failing") }
+}
+
+/// Its input ends, so it stops Hex and leaves.
+priv fn close_engine(mut w: Wire) needs { std.sys.Process } {
+    try { let _ = std.sys.PipeChild.close_exit(w.engine.pop_linear()?)? } catch { std.sys.IoError { .. } => (), std.NotFound { .. } => () }
+}
+
+/// Moves the most urgent job along: a finished recording before one that is still going on.
+priv fn State.work(mut st: State, mut w: Wire, events: std.sync.Sink<Event>, partials: std.sync.Sink<Partial>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if st.jobs.len() == 0 { return }
+    let .Some(s) = st.server.clone() else { return }
+    let i = st.jobs.find_index({ j => j.complete }) ?? st.jobs.len() - 1
+    let seq = st.jobs[i].seq
+    if st.jobs[i].complete && st.jobs[i].pcm.len() < 2 { st.fail_at(i, events, .NoSpeech); return }
+    if st.live.len() > 0 && st.live[0].seq != seq { st.hang_up(mut w) }
+    let now = std.perf.now_ns()
+    if st.live.len() == 0 {
+        // Under 100 ms there is nothing to show yet.
+        if now < st.next_try || !st.jobs[i].complete && st.jobs[i].pcm.len() < 100 * BYTES_PER_MS { return }
+        match open_stream(s)? {
+            .Yes { s: c } => {
+                st.jobs[i].sent = 0
+                st.live.push(Live { seq, path: "/streams/${c.id}", token: c.ownerToken.clone(), beat: now, segments: "", shown: "" })
+                if st.show && c.partials { w.words.push(Call.open(s, "GET", "/streams/${c.id}/events", c.ownerToken, "", [])?) }
+            }
+            .NoModel => { st.lose(mut w, events); return }
+            .Busy => { st.next_try = now + 20 * MS; return }
+            .Refused => { st.refused(mut w, events, i); return }
+        }
+    }
+    let l = st.live[0].clone()
+    while w.finish.len() == 0 {
+        let left = (st.jobs[i].pcm.len() - st.jobs[i].sent) / 2 * 2
+        if left == 0 || !st.jobs[i].complete && left < 100 * BYTES_PER_MS { break }
+        let from = st.jobs[i].sent
+        let n = std.num.min(left, PUSH)
+        let r = ask(s, "POST", "${l.path}/audio", l.token, "application/octet-stream", st.jobs[i].pcm.view_range(from, from + n), 2000)?
+        if r.status == 429 { return }
+        if r.status != 204 { st.refused(mut w, events, i); return }
+        st.jobs[i].sent = from + n
+        st.live[0].beat = now
+    }
+    if !st.jobs[i].complete && now - l.beat > BEAT_MS * MS {
+        let r = ask(s, "POST", "${l.path}/heartbeat", l.token, "", [], 500)?
+        if r.status != 204 { st.refused(mut w, events, i); return }
+        st.live[0].beat = now
+    }
+    st.read_words(mut w, partials)
+    if !st.jobs[i].complete { return }
+    if w.finish.len() == 0 { w.finish.push(Call.open(s, "POST", "${l.path}/finish", l.token, "", [])?) }
+    let ended = w.finish[0].step()?
+    let .Some(r) = reply_in(w.finish[0].rx, ended) else {
+        if ended { fail std.sys.io(.UnexpectedEof, "hex") }
+        return
+    }
+    shut(mut w.finish)
+    shut(mut w.words)
+    if r.status != 200 { st.refused(mut w, events, i); return }
+    st.live.clear()
+    let heard: Option<str> = try { .Some(one_line(std.json.decode<Final>(r.body)?.text)) } catch { _ => .None }
+    let .Some(text) = heard else { st.refused(mut w, events, i); return }
+    if text == "" { st.fail_at(i, events, .NoSpeech); return }
+    text = threet.speech.tidy(text, st.terms, st.about)
+    let done = std.perf.now_ns()
+    let _ = events.send(.Transcript { utterance_id: st.jobs[i].utterance_id.clone(), text, audio_ms: st.jobs[i].pcm.len() / BYTES_PER_MS, decode_ms: (done - st.jobs[i].asked) / MS })
+    st.forget(i)
+}
+
+/// Hex gave up on the stream: once more from the start, then the recording is to blame.
+priv fn State.refused(mut st: State, mut w: Wire, events: std.sync.Sink<Event>, i: u64) needs { std.sys.Net, std.sys.Clock } {
+    st.hang_up(mut w)
+    st.jobs[i].tries += 1
+    if st.jobs[i].tries > 1 { st.fail_at(i, events, .BadRecording) }
+}
+
+priv fn one_line(s: str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
+
+priv fn State.read_words(mut st: State, mut w: Wire, partials: std.sync.Sink<Partial>) needs { std.sys.Net } {
+    if w.words.len() == 0 { return }
+    let ended = try { w.words[0].step()? } catch { std.sys.IoError { .. } => true }
+    let newest = ""
+    loop {
+        let end = std.bytes.find_byte(w.words[0].rx, 0, w.words[0].rx.len(), '\n')
+        if end == w.words[0].rx.len() { break }
+        let now = words_in(w.words[0].rx.view_range(0, end), mut st.live[0].segments)
+        if now != "" { newest = now }
+        w.words[0].rx.consume(end + 1)
+    }
+    if ended { shut(mut w.words) }
+    if newest == "" || newest == st.live[0].shown { return }
+    st.live[0].shown = newest.clone()
+    // A full channel loses a partial, never a result.
+    if st.find_seq(st.live[0].seq) is .Some(i) { let _ = partials.try_send(Partial { utterance_id: st.jobs[i].utterance_id.clone(), text: newest }) }
+}
+
+/// The words so far after one line of Hex's event stream, or "" if the line says nothing about them.
+priv fn words_in(line: [u8], mut segments: str) -> str {
+    if line.len() < 6 || line[0] != 'd' || line[4] != ':' { return "" }
+    try {
+        let c = std.json.Cursor.new(line[5..line.len()])
+        let kind = c.str_or("type", "")?
+        if kind == "partial" { return one_line("$segments ${c.str_or("stable", "")?}${c.str_or("tentative", "")?}") }
+        if kind == "segment" {
+            segments = one_line("$segments ${c.str_or("text", "")?}")
+            return segments.clone()
+        }
+    } catch { std.json.Bad { .. } => () }
+    ""
+}
+
+/// Answers jobs past their deadline and forgets abandoned recordings.
+priv fn State.expire(mut st: State, mut w: Wire, events: std.sync.Sink<Event>) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.perf.now_ns()
+    let i: u64 = 0
+    while i < st.jobs.len() {
+        let late = if st.jobs[i].complete { now > st.jobs[i].deadline } else { now - st.jobs[i].heard > ABANDONED_MS * MS }
+        if !late { i += 1; continue }
+        let seq = st.jobs[i].seq
+        st.fail_at(i, events, if st.server.is_some() { .TimedOut } else { .Unavailable })
+        if st.live.len() > 0 && st.live[0].seq == seq { st.hang_up(mut w) }
+    }
+}
+
+/// How long the next command may be waited for.
+priv fn State.pause(st: State) -> u64 {
+    if st.server.is_none() { return 30 * MS }
+    if st.jobs.len() == 0 { return 1000 * MS }
+    if st.jobs.find_index({ j => j.complete }).is_some() { 2 * MS } else { 20 * MS }
+}
+
+/// Serves commands until Quit or until the command channel closes. Starts Hex at once, so the first
+/// dictation does not wait for the model.
+pub fn run(cfg: Config, commands: std.sync.Channel<Command>, events: std.sync.Sink<Event>) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let unread: std.sync.Channel<Partial> = std.sync.Channel.new(1)
+    let into = unread.sink()
+    serve(cfg, commands, events, into, false)
+    std.sync.Sink.release(move into)
+    std.sync.Channel.release(move unread)
+}
+
+/// `run`, with the words so far while Hex hears them. A slow reader loses partials, never results.
+pub fn run_live(cfg: Config, commands: std.sync.Channel<Command>, events: std.sync.Sink<Event>, partials: std.sync.Sink<Partial>) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    serve(cfg, commands, events, partials, true)
+}
+
+priv fn serve(cfg: Config, commands: std.sync.Channel<Command>, events: std.sync.Sink<Event>, partials: std.sync.Sink<Partial>, show: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    std.sys.Process.ignore_sigpipe()
+    for i in 0..SLOTS { remove_quiet(cfg.wav_path(i)) }
+    let st = State { began: std.perf.now_ns(), show }
+    let w = Wire { finish: [], words: [], engine: Vec.new_linear<std.sys.PipeChild>() }
+    let quit = false
+    while !quit {
+        // Commands first, so a cancel beats a result that arrives in the same step.
+        let first = commands.recv_timeout(st.pause())
+        if first is .Err(why) { if why is .Closed { break } }
+        if move first is .Ok(c) { quit = st.accept(mut w, cfg, events, move c) }
+        while !quit {
+            let more = commands.try_recv()
+            if more is .Err(why) {
+                quit = why is .Closed
+                break
+            }
+            if move more is .Ok(c) { quit = st.accept(mut w, cfg, events, move c) }
+        }
+        if quit { break }
+        st.expire(mut w, events)
+        if st.server.is_none() { st.connect(mut w, cfg, events) }
+        else { if st.live.len() == 0 { st.teach(cfg) }; try { st.work(mut w, events, partials)? } catch { std.sys.IoError { .. } => st.lose(mut w, events) } }
+    }
+    st.fail_complete(events, .Cancelled)
+    while st.jobs.len() > 0 { st.forget(0) }
+    st.hang_up(mut w)
+    close_engine(mut w)
+    let Wire { finish, words, engine } = move w
+    shut(mut finish)
+    shut(mut words)
+    Vec.drain_with(move engine) { move c => try { let _ = std.sys.PipeChild.close_exit(move c)? } catch { std.sys.IoError { .. } => () } }
+}

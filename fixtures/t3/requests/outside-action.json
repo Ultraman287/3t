@@ -1,0 +1,47 @@
+{
+ "type": "outside-action",
+ "about": "Background work waits for a person outside T3, such as a sign-in link the agent printed. There is nothing to answer.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 159,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "completed",
+    "pendingRuntimeRequest": null,
+    "pendingBackgroundTasks": [
+     {
+      "kind": "command",
+      "taskId": "task-1",
+      "command": "gh auth login",
+      "description": "Waiting for the GitHub sign-in",
+      "awaited": true,
+      "needsUserAction": true,
+      "needsUserActionAt": "2026-12-24T20:00:00.000Z"
+     }
+    ],
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [],
+ "answers": [],
+ "outcomes": {
+  "finished": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 160,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "pendingBackgroundTasks": [],
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ]
+  }
+ },
+ "refusals": []
+}

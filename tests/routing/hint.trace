@@ -1,0 +1,11 @@
+# TALK with shut eyes over fake-1, then the next page: which card does the app offer?
+0      gaze=0,0
+2000   gaze=-28,13
+2600   gaze=off
+2700   down=talk
+3300   down= gaze=0,0
+4000   shot=page-1
+4200   down=next
+4250   down=
+5000   shot=page-2
+5100   gaze=0,0

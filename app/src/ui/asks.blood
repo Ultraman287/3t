@@ -1,0 +1,113 @@
+/// A request as blocks: everything the agent asked, everything it offers, and why it is not answered here.
+namespace threet.ui
+
+/// What kind of request this is, in a word or two.
+pub fn ask_word(a: threet.model.Ask) -> str {
+    match a.kind {
+        .Approval => "Approval"
+        .Question => if a.what == "async" { "Question, no hurry" } else { "Question" }
+        .Secret => "Secret"
+        .LinkMachine => "Link a machine"
+        .Handoff => "Move to another machine"
+        .Feedback => "Report to T3"
+        .SignIn => "Sign-in"
+        .Outside => "Something to do outside T3"
+        .App => "App"
+        .Plan => "Plan"
+        .Queued => "Waiting to be sent"
+        .Guest => "Guest message"
+        .Workflow => "Workflow"
+        .Other => "Request of an unknown kind"
+    }
+}
+
+/// Text that is approved, or sent on, is shown exactly; the rest is prose.
+priv fn is_exact(k: threet.model.AskKind) -> bool { k is .Approval | .Feedback | .Outside | .App | .Other }
+
+pub fn ask_blocks(a: threet.model.Ask, machine: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let word = ask_word(a)
+    let who = if a.from.is_empty() || a.from == word { "" } else { "  \u{B7}  ${show_hidden(a.from)}" }
+    out.push(Block { kind: .Label, text: "$word$who", tone: .Accent })
+    if !a.title.is_empty() && a.title != word && !(a.kind is .Queued) { out.push(Block { kind: .Lead, text: show_hidden(a.title) }) }
+    if !a.text.is_empty() {
+        if is_exact(a.kind) { push_exact(mut out, a.text) } else { out.append_move(parse_markdown(show_hidden(a.text), true)) }
+    }
+    if !a.reason.is_empty() { out.push(Block { kind: .Quiet, text: "Why: ${show_hidden(a.reason)}", tone: .Soft }) }
+    if !a.warning.is_empty() { out.push(Block { kind: .Quiet, text: "Careful: ${show_hidden(a.warning)}", tone: .Bad }) }
+    let n = a.questions.len()
+    for i in 0..n { push_question(mut out, a.questions[i], i + 1, n) }
+    if !a.fields.is_empty() { out.push(Block { kind: .Label, text: "It asks for", tone: .Soft }) }
+    for f in a.fields {
+        let extra = if f.secret && f.optional { " (kept hidden, optional)" } else if f.secret { " (kept hidden)" } else if f.optional { " (optional)" } else { "" }
+        out.push(Block { kind: .Item, text: "${show_hidden(f.label)}$extra", mark: "\u{2022}" })
+    }
+    if (a.kind is .Queued) && (a.can_answer || a.why_text == "One moment") {
+        // The queue is dealt with right here: what is offered are keys.
+        if a.can_answer { out.push(Block { kind: .Keys { row: false }, text: std.text.join([show_hidden(o.label) for o in a.options], NEXT), keys: std.text.join(["queue$PART${a.id}$PART${o.id}" for o in a.options], NEXT) }) }
+        else { out.push(Block { kind: .Quiet, text: a.why_text.clone(), tone: .Soft }) }
+        return out
+    }
+    for c in a.options { push_choice(mut out, c) }
+    if !a.complete { out.push(Block { kind: .Quiet, text: "Part of this request is missing here. Read all of it in T3 before you answer.", tone: .Bad }) }
+    let (head, why) = elsewhere(a, machine)
+    out.push(Block { kind: .Elsewhere, text: head, mark: why, tone: .Accent })
+    out
+}
+
+priv fn push_question(mut out: Vec<Block>, q: threet.model.Question, at: u64, of: u64) {
+    let how = if !q.options.is_empty() {
+        if q.multi { if q.min > 0 { "choose at least ${q.min}" } else { "choose any" } } else { "choose one" }
+    } else { "in your own words" }
+    let optional = if q.required { "" } else { ", optional" }
+    let count = if of > 1 { "$at of $of  \u{B7}  " } else { "" }
+    let head = if q.header.is_empty() { "" } else { "${q.header}  \u{B7}  " }
+    out.push(Block { kind: .Label, text: "$count$head$how$optional", tone: .Soft })
+    out.append_move(parse_markdown(q.text, true))
+    for c in q.options { push_choice(mut out, c) }
+    if !q.initial.is_empty() { out.push(Block { kind: .Quiet, text: "Suggested: ${q.initial}", tone: .Soft }) }
+    if q.custom && !q.options.is_empty() { out.push(Block { kind: .Quiet, text: "Or an answer in your own words.", tone: .Faint }) }
+}
+
+priv fn push_choice(mut out: Vec<Block>, c: threet.model.Choice) {
+    let notes: Vec<str> = []
+    if !c.text.is_empty() { notes.push(show_hidden(c.text)) }
+    if !c.preview.is_empty() { notes.push(show_hidden(c.preview)) }
+    if !c.warning.is_empty() { notes.push(show_hidden(c.warning)) }
+    if c.project_wide && c.warning.is_empty() { notes.push("Holds for the whole project.") }
+    if c.needs_words { notes.push("Asks for a reason.") }
+    let risky = c.project_wide || !c.warning.is_empty()
+    out.push(Block { kind: .Choice, text: show_hidden(if c.label.is_empty() { c.id } else { c.label }), mark: std.text.join(notes, "\n"), tone: if risky { .Bad } else { .Ink } })
+}
+
+/// What to do instead, and why.
+pub fn elsewhere(a: threet.model.Ask, machine: str) -> (str, str) {
+    let place = if machine.is_empty() { "" } else { " Look for it on $machine." }
+    let own = if a.why_text.is_empty() { "" } else { "${a.why_text}." }
+    match a.why {
+        .NothingToAnswer => ("Nothing to answer here", "The agent notices by itself when it is done.")
+        .NotPending => ("No longer waiting", own)
+        .NotResumable => ("This can no longer be answered", "The agent that asked is gone. Write to the thread instead.")
+        .OtherDevice => ("Answer this on another device", if own.is_empty() { "It needs a keyboard or a browser.$place" } else { "$own$place" })
+        .Offline => ("Answer this on another device", "This machine is not connected to the headset now.")
+        .Scope => ("This login may only read", "Pair again with a link that allows sending, or answer it on another device.")
+        .NotAllowed => ("Not from this headset now", "The app was started for other threads.$place")
+        .Incomplete => ("Answer this on another device", "Not all of it could be shown here.$place")
+        .Unsupported => ("Answer this on another device", "This version does not know how to answer it.$place")
+        .ReadOnly | .Nothing => ("Answer this on another device", "The app was started for reading only.$place")
+    }
+}
+
+/// One line for a request that is over.
+pub fn ask_result(a: threet.model.Ask) -> str {
+    let end = match a.state {
+        .Pending => "waiting"
+        .Answered => if a.result.is_empty() { "answered" } else { a.result.clone() }
+        .Expired => "expired"
+        .Cancelled => "cancelled"
+        .Other => "over"
+    }
+    let by = if a.result_by.is_empty() { "" } else { ", by ${a.result_by}" }
+    let name = if a.title.is_empty() { ask_word(a) } else { a.title.clone() }
+    "$name: $end$by"
+}

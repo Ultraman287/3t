@@ -1,0 +1,141 @@
+{
+ "type": "mcp-app",
+ "about": "A tool result that carries an interactive MCP app (HTML).",
+ "shell": [],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 161,
+   "event": {
+    "id": "event-161",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-mcp-app",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "completed",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": "2026-12-24T20:00:00.000Z",
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "dynamic_tool",
+     "toolName": "mcp__charts__show_chart",
+     "input": {
+      "series": "latency"
+     },
+     "output": {
+      "content": [
+       {
+        "type": "text",
+        "text": "Latency chart"
+       }
+      ],
+      "t3McpApp": {
+       "attachmentId": "attachment-app-1",
+       "server": "charts",
+       "tool": "show_chart",
+       "resourceUri": "ui://charts/latency.html",
+       "prefersBorder": true
+      }
+     }
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "mcp-app.tool-info",
+   "method": "mcpApps.toolInfo",
+   "scope": [
+    "orchestration:read"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "itemId": "item-mcp-app",
+    "name": "set_range"
+   },
+   "success": {
+    "callable": true,
+    "readOnly": true,
+    "title": "Set range"
+   }
+  },
+  {
+   "name": "mcp-app.call-tool",
+   "method": "mcpApps.callTool",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "itemId": "item-mcp-app",
+    "name": "set_range",
+    "arguments": {
+     "hours": 24
+    }
+   },
+   "success": {
+    "content": [
+     {
+      "type": "text",
+      "text": "ok"
+     }
+    ]
+   }
+  },
+  {
+   "name": "mcp-app.read-resource",
+   "method": "mcpApps.readResource",
+   "scope": [
+    "orchestration:read"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "itemId": "item-mcp-app",
+    "uri": "ui://charts/latency.html"
+   },
+   "success": {
+    "contents": []
+   }
+  },
+  {
+   "name": "mcp-app.model-context",
+   "method": "mcpApps.updateModelContext",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "itemId": "item-mcp-app",
+    "conversationThreadId": "thread-1",
+    "content": [
+     {
+      "type": "text",
+      "text": "The user is looking at the last 24 hours."
+     }
+    ]
+   }
+  }
+ ],
+ "outcomes": {},
+ "refusals": [
+  {
+   "method": "mcpApps.callTool",
+   "error": {
+    "_tag": "McpAppRequestError",
+    "threadId": "thread-1",
+    "reason": "session-stopped"
+   }
+  }
+ ]
+}

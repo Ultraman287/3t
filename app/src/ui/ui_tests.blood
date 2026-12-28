@@ -1,0 +1,447 @@
+/// Pure parts of the interface: geometry, Markdown and what the strip says.
+namespace threet.ui
+
+fn near(a: f32, b: f32) -> bool { let d = a - b; d < 0.01 && d > -0.01 }
+
+test "a panel's pose looks back at the angles it was given" {
+    for slot in 0..SLOTS {
+        let a = slot_area(slot)
+        let pl = a.place()
+        let (az, el) = ray_angles(pl.pose)
+        assert near(az, a.az) && near(el, a.el)
+        let p = pl.pose
+        assert near((p.px * p.px + p.py * p.py + p.pz * p.pz).sqrt(), DISTANCE_M)
+    }
+}
+
+test "drawn cards and hit areas are the same rectangles" {
+    let regions = threet.targeting.default_regions(true)
+    for r in regions {
+        let a = if r.slot.to_u64() < SLOTS { slot_area(r.slot.to_u64()) } else { reader_area() }
+        assert near(r.rect.x0, a.az - a.w / 2.0) && near(r.rect.x1, a.az + a.w / 2.0)
+        assert near(r.rect.y0, a.el - a.h / 2.0) && near(r.rect.y1, a.el + a.h / 2.0)
+    }
+}
+
+test "moving in the panel's plane keeps to it" {
+    let p = Area { az: 0.0, el: 0.0, w: 34.0, h: 36.0 }.place().pose.moved(0.2, -0.1)
+    assert near(p.px, 0.2) && near(p.py, -0.1) && near(p.pz, -DISTANCE_M)
+}
+
+test "markdown becomes blocks" {
+    let b = parse_markdown("# Title\n\nOne **bold**\nline with `code` and [a link](http://x.y).\n- first\n  more\n- second\n12. twelfth\n\n> quoted\n---\n| a | b |\n|---|:-:|\n| 1 | 2 |", false)
+    assert b.len() == 9
+    assert b[0].kind is .Heading && b[0].text == "Title"
+    assert b[1].text == "One bold line with code and a link."
+    assert b[2].kind is .Item && b[2].text == "first more"
+    assert b[4].mark == "12." && b[4].text == "twelfth"
+    assert b[5].kind is .Quote && b[6].kind is .Rule
+    assert b[7].kind == .Row { header: true } && b[8].text == "1\u{1F}2"
+}
+
+test "code keeps its lines and splits when long" {
+    let src = "```c\n"
+    for i in 0..25 { src.push("  line $i\n") }
+    let b = parse_markdown(src, false)
+    assert b.len() == 3
+    assert b[0].kind == .Code { first: true, last: false } && b[2].kind == .Code { first: false, last: true }
+    assert std.text.starts_with(b[0].text, "  line 0\n") && std.text.ends_with(b[2].text, "  line 24")
+}
+
+test "a half-streamed answer never traps" {
+    let src = "## Größe — `a`\n- **x** [l](u) ✓\n```py\na = \"|\"\n```\n| ä | b\n1. é"
+    for n in 0..src.len() + 1 {
+        if src.is_char_boundary(n) { let _ = parse_markdown(src[0..n], n % 2 == 0) }
+    }
+}
+
+test "long paragraphs are cut between words, or between characters, and lose nothing" {
+    let words = std.text.trim(std.text.repeat("word ", 2000))
+    let cut = parse_markdown(words, false)
+    assert cut.len() > 4 && cut[1].kind == .More
+    assert std.text.join([b.text.clone() for b in cut], " ") == words
+    let solid = std.text.repeat("\u{65E5}", 3000)
+    assert std.text.join([b.text.clone() for b in parse_markdown(solid, false)], "") == solid
+}
+
+test "brackets that are no link stay, wide tables end in an ellipsis" {
+    assert plain("a [b [c](d) e") == "a b [c e"
+    assert plain("[[1,2],[3]] (x) [y](z") == "[[1,2],[3]] (x) [y](z"
+    let row = parse_markdown(std.text.repeat("|a", 40), false)
+    assert std.text.count(row[0].text, "\u{1F}") == 11
+    assert std.text.ends_with(row[0].text, "\u{2026}")
+}
+
+test "people keep their line breaks" {
+    assert parse_markdown("a\nb", true)[0].text == "a\nb"
+    assert parse_markdown("a\nb", false)[0].text == "a b"
+}
+
+// The timeline
+
+priv fn it(id: str, turn: str, body: threet.model.Body, title: str, text: str) -> threet.model.Item {
+    threet.model.Item { id: id.clone(), at_ms: 0, turn: turn.clone(), title: title.clone(), text: text.clone(), body: body.clone() }
+}
+priv fn tool(kind: threet.model.ToolKind) -> threet.model.Body { .Tool { tool: kind, detail: "", more: false, exited: false, exit_code: 0, files: 0, added: 0, removed: 0 } }
+priv fn asked(id: str, kind: threet.model.AskKind) -> threet.model.Ask {
+    threet.model.Ask { id: id.clone(), kind, state: .Pending, created_ms: 0, title: "Run a command", text: "rm x", complete: true, digest: "d", why: .ReadOnly }
+}
+
+test "a finished turn folds to its answer, a running one keeps its remarks" {
+    let items = [
+        it("u", "1", .User { from: "person", from_name: "", intent: "start" }, "", "Do it"),
+        it("t1", "1", tool(.Read), "a.ts", ""), it("a1", "1", .Agent { phase: .Commentary }, "", "Looking"), it("t2", "1", tool(.Command), "npm test", ""),
+        it("a2", "1", .Agent { phase: .Final }, "", "Done"),
+        it("t3", "2", tool(.Read), "b.ts", ""), it("t4", "2", tool(.Command), "npm run build", ""), it("a3", "2", .Agent { phase: .Commentary }, "", "Next"),
+    ]
+    let out = fold(items, [], [])
+    assert [e.id.clone() for e in out] == ["u", "steps t1", "a2", "steps t3", "a3"]
+    assert if out[1].source is .Steps { text, .. } { text == "3 steps" } else { false }
+    assert if out[3].source is .Steps { text, .. } { text == "2 steps  \u{B7}  Run  npm run build" } else { false }
+}
+
+test "items of an unknown kind are shown with what they carry" {
+    let i = it("x", "", .Other { type: "hologram" }, "A cube", "{\"shape\":1}")
+    let b = item_blocks(i, [], [])
+    assert std.text.contains(b[0].text, "hologram") && b[1].text == "A cube" && (b[2].kind is .Code { .. })
+}
+
+test "a waiting request ends the timeline and is not repeated as an item" {
+    let place = it("i", "", .Ask { ask: "r" }, "", "")
+    let last = fold([place.clone()], [asked("r", .Approval)], [])
+    assert last.len() == 1 && (last[0].source is .Asked { .. })
+    // Further up, its place points down to it.
+    let out = fold([place, it("n", "", .Notice { level: .Info, what: "" }, "Later", "")], [asked("r", .Approval)], [])
+    assert out.len() == 3 && (out[2].source is .Asked { .. })
+    assert ask_line("r", it("i", "", .Sent, "", ""), [asked("r", .Approval)]) == "Asked: Run a command. It waits below."
+}
+
+test "every kind of request says what to do instead" {
+    let kinds: [threet.model.AskKind; 14] = [.Approval, .Question, .Secret, .LinkMachine, .Handoff, .Feedback, .SignIn, .Outside, .App, .Plan, .Queued, .Guest, .Workflow, .Other]
+    for k in kinds {
+        let b = ask_blocks(asked("r", k), "Desk")
+        assert b[b.len() - 1].kind is .Elsewhere
+        assert std.text.contains(b[b.len() - 1].mark, "Desk") && ((k is .Queued) || std.text.contains(b[1].text, "Run a command"))
+    }
+}
+
+test "a command shows its invisible characters by name" {
+    assert show_hidden("rm\u{202E} -rf\u{A0}x\ty\nz") == "rm\u{27E8}U+202E\u{27E9} -rf\u{27E8}U+00A0\u{27E9}x\u{27E8}U+0009\u{27E9}y\nz"
+    assert show_hidden("Größe 日本 \u{1F680}") == "Größe 日本 \u{1F680}"
+    assert show_hidden("\u{E0041}") == "\u{27E8}U+E0041\u{27E9}"
+}
+
+// Cards
+
+priv fn row(id: str, status: threet.model.ThreadStatus, group: str) -> threet.model.ThreadRow {
+    threet.model.ThreadRow { id: id.clone(), rev: 1, title: "Title $id", project: "p", project_name: "Search", group: group.clone(), group_name: "Release", status, section: .Active, updated_ms: 60_000 }
+}
+priv fn at(env: str, r: threet.model.ThreadRow) -> threet.model.Place { threet.model.Place { env: env.clone(), row: r.clone(), gone: false } }
+priv fn machine(id: str, phase: threet.model.EnvPhase) -> threet.model.Env { threet.model.Env { id: id.clone(), name: "Desk $id", phase } }
+
+priv fn page(places: Vec<threet.model.Place>, envs: Vec<threet.model.Env>) -> threet.model.State {
+    let s = threet.model.State.new("t", [])
+    s.core = .Ready
+    s.envs_known = true
+    s.laid_out = true
+    s.places = places.clone()
+    s.listings = [threet.model.Listing { env: e.id.clone(), sync: .Live, answered: true } for e in envs]
+    s.envs = envs.clone()
+    // As they come here: these rows have no order of T3's.
+    s.nav.entries = [threet.model.Entry.Thread { key: p.key() } for p in places]
+    s
+}
+
+test "a machine is named only when there are several, with its state when away" {
+    let one = tiles(page([at("a", row("1", .Ready, ""))], [machine("a", .Online)]), 0)
+    assert if one[0].clone() is .Some(x) { x.machine.is_empty() } else { false }
+    let e = machine("b", .Offline)
+    e.away_is_normal = true
+    let two = tiles(page([at("b", row("1", .Ready, ""))], [machine("a", .Online), e]), 0)
+    assert if two[0].clone() is .Some(x) { x.machine == "Desk b, away" && !x.live } else { false }
+}
+
+test "what an absent machine last asked is told apart from what waits now" {
+    let places: Vec<threet.model.Place> = [at("a", row("1", .Approval, "")), at("b", row("2", .Input, "")), at("b", row("3", .Failed, ""))]
+    let s = page(places, [machine("a", .Online), machine("b", .Offline)])
+    let t = s.tally()
+    assert t.needs_you == 1 && t.needed_you == 1 && t.failed == 0 && t.threads == 3
+    assert list_title(s) == "1 needs you"
+}
+
+test "a thread that comes back from Snooze says so until something newer is said" {
+    let r = row("1", .Ready, "")
+    r.woke = true
+    assert row_word(r) == "Woke"
+    r.unread = true
+    assert row_word(r) == "Done"
+}
+
+test "a waiting plan stands once in the reader, and a turn without changes says nothing about files" {
+    let plan = threet.model.Item { id: "p", at_ms: 1, text: "Do it", body: .Plan { plan: "plan", plan_state: "active" } }
+    let none = threet.model.Item { id: "c", at_ms: 2, title: "0 files changed", body: .Tool { tool: .Changes, detail: "", more: false, exited: false, exit_code: 0, files: 0, added: 0, removed: 0 } }
+    let ask = threet.model.Ask { id: "plan", item: "p", kind: .Plan, state: .Pending, created_ms: 1, title: "A plan is ready", complete: true, digest: "d", why: .ReadOnly }
+    assert fold([plan.clone(), none], [ask], []).len() == 1
+    assert fold([plan], [], []).len() == 1
+}
+
+// Pairing
+
+priv fn look_and_press(mut e: Entry, label: str, now: i64) -> Option<str> {
+    let keys = e.keys()
+    let k = keys.find_index({ k => k.label == label }) ?? 999
+    assert k != 999
+    e.look(KEY_SLOT + k.to_i32(), now)
+    e.press(now + 300)
+}
+
+test "an address and a code become T3's link" {
+    let e = Entry.new()
+    let now: i64 = 1000
+    for l in ["192.168.", "1", ".", "2", "0", "Next", "A", "B", "C", "D", "2", "3", "4", "5", "W", "X", "Y"] { assert look_and_press(mut e, l, now).is_none(); now += 1000 }
+    assert e.keys().find_index({ k => k.label == "Pair" }).is_none()
+    let _ = look_and_press(mut e, "Z", now)
+    assert look_and_press(mut e, "Pair", now + 1000) == .Some("http://192.168.1.20:3773/pair#token=ABCD2345WXYZ")
+    assert e.code.is_empty()
+}
+
+test "names on a tailnet are encrypted, local ones are not, and the wearer can say otherwise" {
+    let e = Entry.new()
+    e.address = "desk.example.ts.net"
+    assert e.base() == "https://desk.example.ts.net"
+    e.address = "desk.local"
+    assert e.base() == "http://desk.local:3773"
+    e.secure = .Some(true)
+    assert e.base() == "https://desk.local"
+}
+
+test "a press just after the eyes moved on types the key they left" {
+    let e = Entry.new()
+    e.look(KEY_SLOT + 0, 1000)
+    e.look(KEY_SLOT + 1, 1400)
+    let _ = e.press(1460)
+    assert e.address == "1"
+    e.look(KEY_SLOT + 2, 2000)
+    let _ = e.press(2200)
+    assert e.address == "13"
+}
+
+test "keys never overlap, stay on their panel and are large enough" {
+    for p in [Page.Digits, .Letters, .Code, .Ways, .Scan, .Found, .Tail] {
+        let e = Entry { page: p, address: "10.0", code: "ABCDEFGHJKLM", ..Entry.new() }
+        let r = e.regions()
+        let a = entry_area()
+        for i in 0..r.len() {
+            let x = r[i].rect
+            assert x.x1 - x.x0 > 4.6 && x.y1 - x.y0 > 5.8
+            assert x.x0 >= a.az - a.w / 2.0 && x.x1 <= a.az + a.w / 2.0 && x.y0 >= a.el - a.h / 2.0
+            for j in 0..i { assert x.x0 > r[j].rect.x1 - 0.01 || x.x1 < r[j].rect.x0 + 0.01 || x.y0 > r[j].rect.y1 - 0.01 || x.y1 < r[j].rect.y0 + 0.01 }
+        }
+    }
+}
+
+test "a failed pairing goes back to where the mistake is" {
+    let e = Entry.new()
+    e.failed("used", "")
+    assert e.page is .Digits
+    e.address = "desk.local"
+    e.page = .Code
+    e.failed("unreachable", "")
+    assert e.page is .Letters && !e.problem.is_empty()
+    e.failed("used", "")
+    assert e.page is .Code && e.address == "desk.local"
+}
+
+test "a developer may paste T3's link, or an address and a code" {
+    assert pasted_link(" https://t3.example/pair#token=EXAMPLE\n") == .Some("https://t3.example/pair#token=EXAMPLE")
+    assert pasted_link("192.0.2.10 EXAMPLE") == .Some("http://192.0.2.10:3773/pair#token=EXAMPLE")
+    assert pasted_link("https://t3.example EXAMPLE") == .Some("https://t3.example/pair#token=EXAMPLE")
+    assert pasted_link("only-one-word").is_none()
+}
+
+// What the state leads to
+
+test "each recovery state says what happened and offers pairing only where it helps" {
+    let s = page([], [])
+    assert center_for(s).button() == "Pair a machine"
+    let e = machine("a", .Blocked)
+    e.reason = .Revoked
+    e.fix = .Pair
+    s.envs = [e]
+    assert center_for(s).button() == "Pair Desk a again"
+    s.core = .Broken
+    assert (center_for(s) is .Trouble { .. }) && center_for(s).button().is_empty()
+}
+
+test "a workflow's question, which no card counts, has a row in the list and is shown in its thread" {
+    let s = page([at("a", row("t", .Ready, ""))], [machine("a", .Online)])
+    let q = threet.model.Ask { title: "Ship it?", owner: "t", ..asked("w", .Workflow) }
+    s.asks.push(threet.model.AskList { thread: threet.model.Key { env: "a", id: "" }, items: [q] })
+    assert list_lines(s, [], 0).any({ l => (l.of is .Waiting { .. }) && l.title == "Ship it?" })
+    assert s.asks_shown(threet.model.Key { env: "a", id: "t" }).len() == 1
+    assert s.asks_shown(threet.model.Key { env: "b", id: "t" }).is_empty() && s.asks_of(threet.model.Key { env: "a", id: "t" }).is_empty()
+}
+
+test "a login that may only read says how to change that" {
+    let s = page([at("a", row("t", .Ready, ""))], [machine("a", .Online)])
+    s.writes = true
+    s.reach = .All
+    assert !list_lines(s, [], 0).any({ l => std.text.contains(l.text, "allows sending") })
+    for i in 0..s.envs.len() { s.envs[i].scopes = ["orchestration:read"] }
+    assert list_lines(s, [], 0).any({ l => std.text.contains(l.text, "allows sending") && l.press == .Pair })
+}
+
+test "the strip names a target only when the state has one" {
+    let s = page([at("a", row("1", .Ready, ""))], [machine("a", .Online)])
+    let out: Vec<threet.model.Effect> = []
+    assert strip_for(s, true) is .None
+    s.step(.TalkDown { aim: .Ambiguous }, 1000, mut out)
+    assert strip_for(s, true) is .ListeningOpen
+    assert locked_slot(s).is_none()
+    s.step(.Cancel, 2000, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 0 } }, 3000, mut out)
+    assert if strip_for(s, true) is .Listening { title, .. } { title == "Title 1" } else { false }
+    assert locked_slot(s) == .Some(0)
+}
+
+// Pages and pictures
+
+priv fn file(state: threet.model.AssetState) -> threet.model.AssetFile {
+    threet.model.AssetFile { env: "e", ref: "r", state, path: "/x", mime: "text/html", width: 0, height: 0, text: "T3 no longer has it" }
+}
+/// Title and button of what is said in a page's or picture's place.
+priv fn told_of(c: Scene) -> str { match c { .Words { title, button, .. } => "$title|$button", .Page => "page", .Picture => "picture", .Link { host, .. } => "link $host" } }
+
+priv fn page_says(s: PageState) -> str {
+    let files: Vec<threet.model.AssetFile> = [file(.Ready)]
+    told_of(scene_of(.Page, s, files.get_view(0), .NotYet))
+}
+
+test "every way a page can be is said in words, with what can be done" {
+    let files: Vec<threet.model.AssetFile> = [file(.Ready), file(.Failed), file(.Loading)]
+    assert told_of(scene_of(.Page, PageState {}, .None, .NotYet)) == "It is not here any more|Load it again"
+    assert told_of(scene_of(.Page, PageState {}, files.get_view(2), .NotYet)) == "Loading|"
+    assert if scene_of(.Page, PageState {}, files.get_view(1), .NotYet) is .Words { detail, button, .. } { detail == "T3 no longer has it" && button == "Try again" } else { false }
+    assert page_says(PageState { browser: .Missing { total_mb: 130 } }) == "Pages need a browser|Download 130 MB"
+    assert page_says(PageState { browser: .Installing { percent: 40, done_mb: 52, total_mb: 130 } }) == "Downloading the browser|Stop"
+    assert page_says(PageState { browser: .Failed }) == "The browser did not arrive|Continue"
+    assert page_says(PageState { state: .Loading }) == "Opening|"
+    assert page_says(PageState { state: .Loading, trouble: "it took too long" }) == "Opening again|"
+    assert page_says(PageState { state: .Failed, trouble: "it used too much memory" }) == "This page does not run here|Try again"
+    assert page_says(PageState { state: .Shown }) == "page"
+    assert page_says(PageState { state: .Shown, link: "https://t3.example@evil.example/x" }) == "link evil.example"
+}
+
+test "a picture that cannot be decoded says so" {
+    let f: Vec<threet.model.AssetFile> = [file(.Ready)]
+    assert told_of(scene_of(.Picture, PageState {}, f.get_view(0), .Ready { w: 10.0, h: 10.0 })) == "picture"
+    assert std.text.starts_with(told_of(scene_of(.Picture, PageState {}, f.get_view(0), .Failed)), "This picture cannot be shown here")
+}
+
+test "a point on the centre panel survives the way to an angle and back" {
+    for x in 0..6 { for y in 0..6 {
+        let at = (x.to_f32() * 200.0, y.to_f32() * 200.0)
+        let d = point_angles(at)
+        let back = centre_point(d.0, d.1)
+        assert (back.0 - at.0).abs() < 0.1 && (back.1 - at.1).abs() < 0.1
+    } }
+}
+
+test "a hand points where its ray meets the panel" {
+    let mid = ray_point(threet.tx.Pose.identity())
+    let straight = centre_point(0.0, 0.0)
+    assert if mid is .Some(p) { near(p.0, straight.0) && near(p.1, straight.1) } else { false }
+    let back = threet.tx.Pose.identity()
+    back.qy = 1.0
+    back.qw = 0.0
+    assert ray_point(back).is_none()
+    // A hand further right and lower points further right and lower.
+    let low = threet.tx.Pose.identity()
+    low.px = 0.1
+    low.py = -0.1
+    assert if ray_point(low) is .Some(p) { p.0 > straight.0 && p.1 > straight.1 } else { false }
+}
+
+test "the page begins below its header" {
+    assert on_page((500.0, HEAD_H - 1.0)).is_none()
+    assert on_page((500.0, HEAD_H + 1.0)) == .Some((500.0, 1.0))
+    assert on_page((-1.0, 500.0)).is_none()
+    // Close stays clear of the page even with the room given to eyes.
+    assert CLOSE.y + CLOSE.h + EYE_PAD <= HEAD_H + EYE_PAD
+}
+
+// The easier ways in
+
+priv fn scanned_as(text: str) -> str { if scanned_link(text) is .Some(l) { "${if l.secure { "s" } else { "-" }} ${l.address} ${l.code}" } else { "none" } }
+
+test "only a T3 pairing link is taken from a code, in every form T3 gives it" {
+    for c in [
+        ("http://192.0.2.10:3773/pair#token=ABCDEFGHJKLM", "- 192.0.2.10:3773 ABCDEFGHJKLM"),
+        ("https://desk.example.ts.net/pair#token=ABCDEFGHJKLM", "s desk.example.ts.net ABCDEFGHJKLM"),
+        ("http://desk.local/pair#token=ABCDEFGHJKLM", "- desk.local:80 ABCDEFGHJKLM"),
+        ("https://desk.example/pair/?token=ABCDEFGHJKLM", "s desk.example ABCDEFGHJKLM"),
+        ("https://app.example/pair?host=https%3A%2F%2Fdesk.example.ts.net%2F#token=ABCDEFGHJKLM", "s desk.example.ts.net ABCDEFGHJKLM"),
+        ("t3code://pair?pairingUrl=http%3a%2f%2f192.0.2.10%3A3773%2Fpair%23token%3DABCDEFGHJKLM", "- 192.0.2.10:3773 ABCDEFGHJKLM"),
+        ("t3code-nightly://pair?pairingUrl=https%3A%2F%2Fdesk.example%2Fpair%23token%3DABCDEFGHJKLM", "s desk.example ABCDEFGHJKLM"),
+        // Everything else that a code may hold.
+        ("", "none"), ("WIFI:T:WPA;S:home;P:secret;;", "none"), ("https://desk.example/", "none"),
+        ("https://desk.example/pair", "none"), ("https://desk.example/pair#token=", "none"),
+        ("https://desk.example/other#token=ABCDEFGHJKLM", "none"), ("ftp://desk.example/pair#token=ABCDEFGHJKLM", "none"),
+        ("https://desk.example@evil.example/pair#token=ABCDEFGHJKLM", "none"), ("https://desk.example\\@evil.example/pair#token=ABCDEFGHJKLM", "none"),
+        ("https://app.example/pair?host=https%3A%2F%2Fa%40b%2F#token=ABCDEFGHJKLM", "none"), ("https://app.example/pair?host=javascript%3Ax#token=ABCDEFGHJKLM", "none"),
+        ("https://d\u{E9}sk.example/pair#token=ABCDEFGHJKLM", "none"), ("https://desk.example/pair#token=ABC DEFGHJKLM", "none"), ("https://desk.example/pair#token=ABC%00DEFGH", "none"),
+        ("https://desk.example/pair#token=%4", "none"), ("https:///pair#token=ABCDEFGHJKLM", "none"),
+        ("t3codex://pair?pairingUrl=https%3A%2F%2Fdesk.example%2Fpair%23token%3DABCDEFGHJKLM", "none"),
+    ] { std.test.assert_eq(c.0, scanned_as(c.0), c.1) }
+}
+
+test "the addresses that need Tailscale are told from the others" {
+    for a in ["100.64.0.1:3773", "100.127.9.9", "desk.example.ts.net", "[fd7a:115c:a1e0::5]:3773"] { assert is_tailnet(a) }
+    for a in ["100.63.0.1", "100.128.0.1:3773", "10.0.0.1", "192.168.1.2", "desk.example", "ts.net.example", "100.7.1.1"] { assert !is_tailnet(a) }
+}
+
+test "a scanned link is shown first, and only a press lets it go" {
+    let e = Entry { page: .Scan, ..Entry.new() }
+    e.saw("https://desk.example/pair")
+    assert e.page is .Scan && !e.problem.is_empty()
+    e.saw("http://192.0.2.10:3773/pair#token=ABCDEFGHJKLM")
+    assert e.page is .Found && e.base() == "http://192.0.2.10:3773"
+    let at = e.keys().find_index({ k => k.act is .Pair }) ?? 99
+    e.look(KEY_SLOT + at.to_i32(), 1000)
+    assert e.press(2000) == .Some("http://192.0.2.10:3773/pair#token=ABCDEFGHJKLM")
+    e.failed("expired", "")
+    assert e.page is .Ways && e.code.is_empty() && !e.problem.is_empty()
+}
+
+test "an address that cannot work from here is not offered to pair" {
+    for a in ["http://127.0.0.1:3773", "http://localhost:3773"] {
+        let e = Entry { page: .Scan, ..Entry.new() }
+        e.saw("$a/pair#token=ABCDEFGHJKLM")
+        assert e.page is .Found && !e.keys().any({ k => k.act is .Pair })
+    }
+    let e = Entry { page: .Scan, ..Entry.new() }
+    e.tail.state = .Off
+    e.saw("http://100.64.0.9:3773/pair#token=ABCDEFGHJKLM")
+    assert !e.keys().any({ k => k.act is .Pair }) && e.keys().any({ k => k.act is .Turn { to: .Tail } })
+    e.page = .Tail
+    // Signed in meanwhile: back to the link that waited.
+    e.tail.state = .On
+    e.back()
+    assert e.page is .Found && e.keys().any({ k => k.act is .Pair })
+}
+
+test "Tailscale has a page only where it is installed, and says where to sign in" {
+    let e = Entry { page: .Ways, ..Entry.new() }
+    assert e.keys().len() == 3
+    e.tail.state = .Off
+    assert e.keys().len() == 4
+    e.page = .Tail
+    let before = e.key()
+    assert e.keys().any({ k => k.act is .Tail { on: true } })
+    e.tail.state = .SignIn
+    e.tail.url = "https://login.tailscale.com/a/EXAMPLE"
+    assert e.key() != before && e.keys().any({ k => k.act is .Tail { on: false } })
+    e.failed("needs_tailnet", "Only through Tailscale")
+    assert e.page is .Tail && e.problem == "Only through Tailscale"
+    assert "https://login.tailscale.com/a/EXAMPLE"[last_slash("https://login.tailscale.com/a/EXAMPLE")..37] == "EXAMPLE"
+}

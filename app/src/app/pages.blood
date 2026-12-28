@@ -1,0 +1,164 @@
+/// The page on show and the hand that points at it. `Ui.page_source` says which page and draws all around it; this runs the browser
+/// (shim/web.c), tells the interface how the page is doing, and passes pointing, pressing and scrolling on, but only while the page
+/// is what is pointed at. Whatever a page sends back is a stranger's text.
+namespace threet.app
+
+/// T3's default dark theme, as its own viewer passes it on. The app has no other yet.
+priv const THEME: str = "{\"appearance\":\"dark\",\"variables\":{\"--background\":\"#0a0a0a\",\"--foreground\":\"#f5f5f5\",\"--muted\":\"#111111\",\"--muted-foreground\":\"#818181\",\"--card\":\"#111111\",\"--card-foreground\":\"#f5f5f5\",\"--popover\":\"#111111\",\"--popover-foreground\":\"#f5f5f5\",\"--secondary\":\"#111111\",\"--secondary-foreground\":\"#f5f5f5\",\"--border\":\"#191919\",\"--input\":\"#1e1e1e\",\"--ring\":\"#346bf1\",\"--primary\":\"#346bf1\",\"--primary-foreground\":\"#ffffff\",\"--accent\":\"#346bf1\",\"--accent-foreground\":\"#ffffff\",\"--accent-surface\":\"#141414\",\"--accent-surface-foreground\":\"#f5f5f5\",\"--destructive\":\"#fb414a\",\"--destructive-foreground\":\"#ff6467\",\"--destructive-surface\":\"#301214\",\"--warning\":\"#fe9a00\",\"--warning-foreground\":\"#ffb900\",\"--warning-surface\":\"#312108\",\"--success\":\"#10b981\",\"--success-foreground\":\"#34d399\",\"--info\":\"#3b82f6\",\"--info-foreground\":\"#60a5fa\",\"--code-background\":\"#111111\",\"--code-foreground\":\"#f5f5f5\",\"--chart-1\":\"#346bf1\",\"--chart-2\":\"#2dd4bf\",\"--chart-3\":\"#fbbf24\",\"--chart-4\":\"#c084fc\",\"--chart-5\":\"#fb7185\",\"--chart-6\":\"#a3e635\",\"--radius\":\"0.625rem\",\"--font-sans\":\"\\\"Liberation Sans\\\", Arimo, Arial, Helvetica, sans-serif\",\"--font-mono\":\"\\\"Liberation Mono\\\", Cousine, Menlo, Consolas, monospace\"}}"
+
+/// A hand counts from when it moves this far, in pixels of the centre panel, until it has rested this long. Else the eyes point:
+/// a controller in the lap often aims at something too.
+priv const HAND_MOVES: f32 = 30.0
+priv const HAND_RESTS_NS: i64 = 2_500_000_000
+/// The eye is never still. Smaller moves are not worth a frame of the page.
+priv const EYE_MOVES: f32 = 5.0
+
+/// The hand that points at the centre panel, if one does.
+pub struct Hand {
+    priv anchor: Option<(f32, f32)> = .None
+    priv moved_ns: i64 = 0
+    /// Where, in the panel's pixels.
+    pub at: Option<(f32, f32)> = .None
+}
+
+pub fn Hand.follow(mut h: Hand, i: threet.tx.Input) {
+    let right: Option<(f32, f32)> = if i.has(threet.tx.AIM_R) { threet.ui.ray_point(i.aim_r) } else { .None }
+    let hit: Option<(f32, f32)> = if right.is_some() { right } else if i.has(threet.tx.AIM_L) { threet.ui.ray_point(i.aim_l) } else { .None }
+    h.at = .None
+    let .Some(p) = hit else { return }
+    if if h.anchor is .Some(o) { far(p, o, HAND_MOVES) } else { true } {
+        h.anchor = .Some(p)
+        h.moved_ns = i.now_ns
+    }
+    if i.now_ns - h.moved_ns < HAND_RESTS_NS || i.is_down(threet.tx.SELECT) { h.at = .Some(p) }
+}
+
+priv fn far(a: (f32, f32), b: (f32, f32), by: f32) -> bool {
+    let (dx, dy) = (a.0 - b.0, a.1 - b.1)
+    dx * dx + dy * dy >= by * by
+}
+
+pub struct Pages {
+    /// The page the browser was given, "" when none.
+    priv ref: str = ""
+    priv asked: bool = false
+    priv visible: bool = true
+    /// The pointer as the page knows it. None: it is not on the page.
+    priv at: Option<(f32, f32)> = .None
+    /// A press that began on the page, where it began, and whether a hand made it: only a hand can drag.
+    priv held: Option<(f32, f32)> = .None
+    /// From `Ui.press_at`, for the next `step`.
+    pub press: threet.ui.Pressed = .No
+    priv zoom: f32 = 1.0
+    /// The picture that was shown last.
+    priv fed: str = ""
+    /// To type into the field with the cursor.
+    pub words: str = ""
+    /// Words were typed, and nothing else has happened in the page since.
+    priv typed: bool = false
+    /// A picture of the page: its thread and where it goes. `saved` once it is there, "" when it could not be made.
+    pub save_to: str = ""
+    priv save_for: Option<threet.model.Key> = .None
+    pub saved: Option<(threet.model.Key, str)> = .None
+}
+
+/// `at` is where the person points, in the centre panel's pixels; None while pointing means something else. `scroll` is in
+/// pixels, across and up: above 0 towards the right and the top.
+pub fn Pages.step(mut p: Pages, mut ui: threet.ui.Ui, s: threet.model.State, i: threet.tx.Input, focused: bool, at: Option<(f32, f32)>, by_hand: bool, scroll: (f32, f32))
+    needs { threet.web.Raw } {
+    let press = std.mem.replace(mut p.press, .No)
+    let panel = ui.page_panel()
+    // The first question starts web.c, which then looks at the browser's files: before anyone waits for a page.
+    if !p.asked && ui.has_pages() { p.asked = true; let _ = threet.web.browser() }
+    if press is .Install { threet.web.install() }
+    if press is .StopInstall { threet.web.stop_install() }
+    let shows = ui.shows_page(s)
+    if ui.viewer.is_some() { ui.of_page.browser = threet.web.browser() }
+    let .Some((ref, source)) = ui.page_source(s) else {
+        if !p.ref.is_empty() { threet.web.close(panel); p.ref = ""; p.at = .None; p.held = .None }
+        return
+    }
+    if !(ui.of_page.browser is .Ready) { return }
+    if p.ref != ref {
+        p.at = .None
+        p.held = .None
+        p.visible = true
+        p.zoom = 1.0
+        p.fed = ""
+        p.typed = false
+        let (page, scale) = match source {
+            .File { path } => (threet.web.file(path), threet.ui.PAGE_SCALE)
+            .Site { url } => (threet.web.site(url), threet.ui.PAGE_SCALE)
+            .Pictures { .. } => (threet.web.view(), 1.0f32)
+        }
+        let ok = if page is .Some(g) { threet.web.open(panel, g, THEME, scale) } else { false }
+        ui.of_page.state = .Starting
+        p.ref = ref.clone()
+        if !ok { ui.of_page.trouble = "it could not be opened"; ui.of_page.state = .Failed; return }
+    }
+    loop {
+        match threet.web.event(panel) {
+            .None => break,
+            .Some(.Loaded) => { ui.of_page.trouble = "" }
+            .Some(.Link(url)) => { ui.of_page.link = url }
+            .Some(.Crashed(why)) => { ui.of_page.trouble = why }
+            .Some(.GaveUp(why)) => { ui.of_page.trouble = why }
+            .Some(.At(url)) => { ui.of_page.at = url; ui.of_page.lost = false; p.typed = false }
+            .Some(.Lost(url)) => { ui.of_page.at = url; ui.of_page.lost = true }
+            .Some(.Saved(path)) => { if std.mem.replace(mut p.save_for, .None) is .Some(k) { p.saved = .Some((k, path)) } }
+        }
+    }
+    let info = threet.web.info(panel)
+    if !(info.is() is .Closed) { ui.of_page.state = info.is() }
+    ui.of_page.errors = info.console_errors
+    ui.of_page.back = info.back > 0
+    ui.of_page.busy = info.busy != 0
+    ui.of_page.field = info.field_of()
+    if !p.words.is_empty() {
+        // More words continue those before.
+        let words = std.mem.replace(mut p.words, "")
+        threet.web.write(panel, if p.typed { " $words" } else { words })
+        p.typed = true
+    }
+    if source is .Pictures { path } { if path != p.fed { p.fed = path.clone(); threet.web.show(panel, path) } }
+    if ui.of_page.zoom != p.zoom { p.zoom = ui.of_page.zoom; threet.web.zoom(panel, p.zoom) }
+    for act in std.mem.take(mut ui.of_page.todo) {
+        match act {
+            .Back => threet.web.back(panel)
+            .Enter => { p.typed = false; threet.web.key(panel, .Enter) }
+            .DeleteWord => threet.web.key(panel, .DeleteWord)
+            .Save => { p.save_for = s.open.clone(); threet.web.save(panel, p.save_to) }
+        }
+    }
+    // Behind a link's address, or with the headset off, the page rests.
+    let want = focused && ui.of_page.link.is_empty()
+    if want != p.visible { p.visible = want; threet.web.visible(panel, want) }
+
+    let on: Option<(f32, f32)> = if shows && want { if at is .Some(q) { threet.ui.on_page(q) } else { .None } } else { .None }
+    if !i.is_down(threet.tx.SELECT) && p.held is .Some(h) {
+        // It ends where the hand is now, or where it began: an eye has moved on long before the finger lets go.
+        let end: Option<(f32, f32)> = if by_hand { on } else { .Some(h) }
+        if end is .Some(e) { threet.web.point(panel, e.0, e.1, false) } else { threet.web.leave(panel) }
+        p.held = .None
+        p.at = end
+    }
+    if press is .OnPage { x, y } {
+        if shows && want {
+            threet.web.point(panel, x, y, false)
+            threet.web.point(panel, x, y, true)
+            p.held = .Some((x, y))
+            p.typed = false
+            p.at = .Some((x, y))
+        }
+    } else if on is .Some(q) {
+        let moved = if p.at is .Some(o) { far(q, o, if by_hand { 1.0 } else { EYE_MOVES }) } else { true }
+        if moved && (by_hand || p.held.is_none()) {
+            p.at = .Some(q)
+            threet.web.point(panel, q.0, q.1, p.held.is_some())
+        }
+        if scroll.0 != 0.0 || scroll.1 != 0.0 { threet.web.scroll(panel, q.0, q.1, scroll.0, 0.0 - scroll.1) }
+    } else if p.at.is_some() && p.held.is_none() {
+        p.at = .None
+        threet.web.leave(panel)
+    }
+}

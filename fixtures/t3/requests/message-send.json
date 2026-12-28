@@ -1,0 +1,148 @@
+{
+ "type": "message-send",
+ "about": "A spoken message: the three ways it can join a running turn.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 173,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "running",
+    "activeRunId": "run-1",
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [],
+ "answers": [
+  {
+   "name": "message-send.auto",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-message-send.auto",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-message-send.auto",
+    "attachments": [],
+    "text": "Also check the query plan",
+    "deliveryIntent": "auto",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "message-send.queue",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-message-send.queue",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-message-send.queue",
+    "attachments": [],
+    "text": "Also check the query plan",
+    "dispatchMode": {
+     "type": "queue_after_active"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "message-send.steer",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-message-send.steer",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-message-send.steer",
+    "attachments": [],
+    "text": "Also check the query plan",
+    "deliveryIntent": "steer",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "message-send.restart",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-message-send.restart",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-message-send.restart",
+    "attachments": [],
+    "text": "Stop that, check the query plan",
+    "deliveryIntent": "restart",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "arrived": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 174,
+     "event": {
+      "id": "event-174",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "message.updated",
+      "payload": {
+       "createdBy": "user",
+       "creationSource": "web",
+       "id": "message-message-send.auto",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "role": "user",
+       "text": "Also check the query plan",
+       "attachments": [],
+       "streaming": false,
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "updatedAt": "2026-12-24T20:00:00.000Z"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": []
+}

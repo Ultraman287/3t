@@ -1,0 +1,157 @@
+/// Everything there is, as rows: machines that want something, then T3's sections with their groups, then the rest.
+/// Pure. The order is T3's; docs/NAVIGATION.md, section 3.
+namespace threet.ui
+
+/// `unfolded` are the groups and sections that are open. Everything else that folds is folded.
+pub fn list_lines(s: threet.model.State, unfolded: Vec<LineOf>, now_ms: i64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for e in s.envs { if is_wanting(e) { out.push(machine_line(s, e)) } }
+    for l in s.asks {
+        if !l.thread.id.is_empty() { continue }
+        for a in l.items {
+            if !(a.state is .Pending) { continue }
+            let at = s.env_name(l.thread.env)
+            out.push(Line { of: .Waiting { env: l.thread.env.clone(), ask: a.id.clone() }, refusal: "Answer it in T3 on $at.", mood: .NeedsYou, title: one_line(a.title), text: "$at asks. Answer it in T3.", since_ms: a.created_ms })
+        }
+    }
+    let same = same_titles(s)
+    let several = s.envs.len() > 1
+    let home = home_of(s)
+    let order = s.in_t3_order()
+    let k: u64 = 0
+    while k < order.len() {
+        let section = s.places[order[k]].row.section
+        let end = k
+        while end < order.len() && s.places[order[end]].row.section == section { end += 1 }
+        let name = section_name(section)
+        let aside = section is .Snoozed | .Settled
+        let depth: u64 = 0
+        if aside {
+            let of: LineOf = .Section { section }
+            let open = unfolded.contains(of)
+            out.push(Line { of, press: if open { .Fold } else { .Unfold }, title: name, right: count_of(end - k, "thread") })
+            if !open { k = end; continue }
+            depth = 1
+            name = ""
+        }
+        let from = k
+        let begun: Vec<str> = []
+        while k < end {
+            let p: view threet.model.Place = s.places[order[k]]
+            let first = out.len()
+            if p.row.group.is_empty() { out.push(thread_line(s, p, depth, home, same, now_ms)); k += 1 } else {
+                // Its members stand together in T3's order.
+                let id = p.row.group.clone()
+                let of: LineOf = .Group { section, id: id.clone() }
+                let open = unfolded.contains(of)
+                if !begun.contains(id) {
+                    begun.push(id.clone())
+                    out.push(group_line(s, id, section, depth, open))
+                }
+                while k < end && s.places[order[k]].row.group == id {
+                    if open { out.push(thread_line(s, s.places[order[k]], depth + 1, home, same, now_ms)) }
+                    k += 1
+                }
+            }
+            if from == 0 || first < out.len() { if !name.is_empty() && first < out.len() { out[first].eyebrow = name.clone(); name = "" } }
+        }
+    }
+    // Machines that go on by themselves, and only where there is more to say than that one is there.
+    for e in s.envs { if !is_wanting(e) && (several || !(e.phase is .Online) || only_shows(s, e)) { out.push(machine_line(s, e)) } }
+    let hidden: u64 = 0
+    let over: u64 = 0
+    for e in s.envs { hidden += e.hidden; over += e.over_limit }
+    if over > 0 { out.push(note("${count_of(over, "older thread")} only counted here")) }
+    if hidden > 0 { out.push(note("${count_of(hidden, "thread")} hidden by your tags")) }
+    out.push(Line { of: .Pair, press: .Pair, title: "Pair another machine" })
+    out
+}
+
+pub fn note(text: str) -> Line { Line { of: .Note { text: text.clone() }, title: text.clone() } }
+
+priv fn section_name(s: threet.model.Section) -> str { match s { .Pinned => "Pinned", .Active => "Active", .Working => "Working", .Snoozed => "Snoozed", .Settled => "Settled" } }
+
+/// It will not come back without a person.
+priv fn is_wanting(e: threet.model.Env) -> bool { (e.phase is .Blocked) || (e.fix is .Pair) || (e.reason is .ApprovalPending) }
+
+priv fn machine_line(s: threet.model.State, e: threet.model.Env) -> Line {
+    let of: LineOf = .Machine { env: e.id.clone() }
+    let title = s.env_name(e.id)
+    let calm = e.phase is .Online | .Connecting | .Syncing
+    if only_shows(s, e) { return Line { of, press: .Pair, title, text: "It may only be read. Pair again with a link that allows sending.", right: "Read only" } }
+    if calm { return Line { of, title, mood: if e.phase is .Online { .Quiet } else { .Waiting }, text: if e.phase is .Online { "Connected" } else { "Loading its threads" } } }
+    let press: Press = if e.fix is .Pair { .Pair } else { .Retry }
+    Line { of, press, title, mood: if is_wanting(e) { .Failed } else { .Away }, text: if tailscale_waits(s) { TAILSCALE } else { env_help(e) }, right: env_word(e) }
+}
+
+/// It would take what one says if its login allowed that.
+priv fn only_shows(s: threet.model.State, e: threet.model.Env) -> bool { s.is_live(e.id) && s.barred(threet.model.Key { env: e.id.clone(), id: "" }) == .Some(.Scope) }
+
+/// Titles that more than one thread on show has.
+priv fn same_titles(s: threet.model.State) -> Vec<u64> {
+    let all: Vec<u64> = [std.hash.wyhash(p.row.title, 0) for p in s.places if !p.gone]
+    all.sort()
+    [all[i] for i in 1..all.len() if all[i] == all[i - 1]]
+}
+
+/// The machine with the most threads. It goes without saying; the others are named.
+priv fn home_of(s: threet.model.State) -> str {
+    let best = ""
+    let most: u64 = 0
+    for e in s.envs { let n = s.places.filter({ p => !p.gone && p.env == e.id }).len(); if n > most { most = n; best = e.id.clone() } }
+    best
+}
+
+priv fn thread_line(s: threet.model.State, p: threet.model.Place, depth: u64, home: str, same: Vec<u64>, now_ms: i64) -> Line {
+    let r: view threet.model.ThreadRow = p.row
+    let live = s.is_live(p.env)
+    let mood = mood_of(r.status, r.unread)
+    let twin = same.contains(std.hash.wyhash(r.title, 0))
+    let place = if p.env != home { s.env_name(p.env) } else if twin { if s.envs.len() > 1 { s.env_name(p.env) } else { r.project_name.clone() } } else { "" }
+    Line {
+        of: .Thread { thread: p.key() }, press: .Open, depth, mood, title: one_line(r.title), text: row_text(r, now_ms), right: place,
+        since_ms: if (mood is .Busy) && r.run_since_ms > 0 { r.run_since_ms } else { r.updated_ms }, old: !live,
+    }
+}
+
+/// What a thread is at, in one line: who waits, what it does, or its last words.
+priv fn row_text(r: threet.model.ThreadRow, now_ms: i64) -> str {
+    let mood = mood_of(r.status, r.unread)
+    if (mood is .NeedsYou) && !r.waiter_title.is_empty() { return waiter_line(r) }
+    let (line, _) = line_of(r, now_ms)
+    let word = if mood is .Quiet { if r.woke && !r.unread { "Woke" } else { "" } } else { row_word(r) }
+    if r.agents > 0 { word = facts([if word.is_empty() { row_word(r) } else { word }, count_of(r.agents, "agent")]) }
+    if word.is_empty() { line } else if line.is_empty() || line == word { word } else { "$word: $line" }
+}
+
+priv fn group_line(s: threet.model.State, id: str, section: threet.model.Section, depth: u64, open: bool) -> Line {
+    let t = standing(s, id, .Some(section))
+    let calm = t.mood is .Quiet | .Away
+    Line {
+        of: .Group { section, id: id.clone() }, press: if open { .Fold } else { .Unfold }, depth, mood: t.mood, title: group_title(s, id),
+        text: facts([if calm && t.live { "" } else { t.word.clone() }, if t.agents > 0 { "${count_of(t.agents, "agent")} at work" } else { "" }]),
+        right: count_of(t.shown, "thread"), old: !t.live,
+    }
+}
+
+/// What the header says: what waits, else what goes on.
+pub fn list_title(s: threet.model.State) -> str {
+    if s.nav.group is .Some(g) { if s.group(g).is_none() { return "Nothing live in ${group_title(s, g)}" } }
+    let t = s.tally()
+    if t.threads == 0 { return if s.envs.any({ e => e.phase is .Connecting | .Syncing }) { "Loading your threads" } else { "No threads yet" } }
+    if !s.envs.any({ e => s.is_live(e.id) }) { return "As last seen" }
+    let parts: Vec<str> = []
+    if t.needs_you > 0 { parts.push(if t.needs_you == 1 { "1 needs you" } else { "${t.needs_you} need you" }) }
+    if t.working > 0 { parts.push("${t.working} working") }
+    if t.failed > 0 { parts.push("${t.failed} failed") }
+    if t.done > 0 && parts.len() < 3 { parts.push("${t.done} done") }
+    if parts.is_empty() && t.needed_you > 0 { return "${t.needed_you} needed you when last seen" }
+    if parts.is_empty() { "All quiet" } else { std.text.join(parts, ", ") }
+}
+
+/// The machine whose list is still coming, or what to do where nothing is.
+pub fn list_note(s: threet.model.State) -> str {
+    for e in s.envs { if e.phase is .Connecting | .Syncing { return "${s.env_name(e.id)} is loading" } }
+    if s.tally().threads == 0 { return if s.can_start() { "Start one here or in T3 Code" } else { "Start one in T3 Code" } }
+    ""
+}

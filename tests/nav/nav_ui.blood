@@ -1,0 +1,188 @@
+/// Attacks on what the interface says and what a press in it means. tests/nav/run.sh puts this beside ui_tests.blood and
+/// nav_tests.blood, whose helpers it uses.
+/// These drive the whole `Ui`, frame by frame, as `App.frame` does. On a PC text has no size, so nothing here is about looks.
+namespace threet.ui
+
+priv fn same(what: str, got: str, want: str) needs { std.test.Asserts } {
+    if got == want { return }
+    let _ = dbg("$what: got \"$got\", want \"$want\"")
+    std.test.assert_eq(what, got, want)
+}
+
+priv struct Rig { u: Ui, s: threet.model.State, now: i64, eyes: Option<(f32, f32)>, done: Vec<threet.model.Effect> }
+
+priv fn Rig.new(move s: threet.model.State) -> Rig needs { threet.tx.Raw } fails { threet.tx.Error } {
+    Rig { u: Ui.new()?, s: move s, now: 100_000, eyes: .None, done: [] }
+}
+priv fn Rig.does(mut r: Rig, move e: threet.model.Event) { let now = r.now; r.s.step(move e, now, mut r.done) }
+/// One frame at 72 Hz.
+priv fn Rig.frame(mut r: Rig) needs { threet.tx.Raw } {
+    r.now += 14
+    r.does(.Tick)
+    r.u.show(r.s, Look { highlight: if r.eyes.is_some() { threet.targeting.READER_SLOT } else { -1 }, point: r.eyes }, r.now)
+    if r.u.take_extent() is .Some(max) { r.does(.ReaderExtent { max }) }
+    if r.u.take_landing() is .Some(l) { r.does(.Landed { scroll: l.0, found: l.1 }) }
+}
+priv fn Rig.frames(mut r: Rig, n: u64) needs { threet.tx.Raw } { for _ in 0..n { r.frame() } }
+/// SELECT with the eyes on the centre.
+priv fn Rig.press(mut r: Rig) needs { threet.tx.Raw } {
+    let out: Vec<threet.model.Event> = []
+    let now = r.now
+    if !r.u.press(r.s, threet.targeting.READER_SLOT, now, mut out) { out.push(.Select { aim: .Reader }) }
+    for e in move out { r.does(move e) }
+}
+priv fn row_eyes(row: u64) -> Option<(f32, f32)> { .Some(towards(500.0, row_top(row) + ROW_PX / 2.0)) }
+priv fn key_eyes(k: u64) -> Option<(f32, f32)> { .Some((11.5 * (k.to_f32() - 1.0), -21.4)) }
+
+priv fn k(id: str) -> threet.model.Key { threet.model.Key { env: "a", id: id.clone() } }
+priv fn said_by(move message: threet.model.FromCore) -> threet.model.Event { .Net { event: .Said { message } } }
+priv fn threads(n: u64) -> threet.model.State {
+    let s = page([at("a", row("$i", .Ready, "")) for i in 0..n], [machine("a", .Online)])
+    s.features = ["older", "lineage"]
+    s
+}
+/// `n` answers, as many entries.
+priv fn answers(id: str, n: u64) -> threet.model.Event {
+    said_by(.Items { thread: k(id), first: true, last: true, items: [threet.model.Item { id: "$id-$i", at_ms: 1000 + i.to_i64(), text: "words", body: .Agent { phase: .Plain } } for i in 0..n] })
+}
+priv fn live_view(id: str) -> threet.model.Event { said_by(.View { thread: k(id), state: .Live, has_older: true, text: "" }) }
+
+// ui.blood, `locked_slot`: the index into `State.places`, which is in no order since groups have cards, was taken for a slot.
+test "NAVUI the frame that says where words go is on the card of their thread" {
+    let s = threads(4)
+    // As they stand after the rows came in another order than T3's, or a group stands among them.
+    s.nav.entries = [.Thread { key: k("3") }, .Thread { key: k("2") }, .Thread { key: k("1") }, .Thread { key: k("0") }]
+    let out: Vec<threet.model.Effect> = []
+    s.step(.TalkDown { aim: .Slot { index: 0 } }, 3000, mut out)
+    same("words for", if s.live() is .Some(u) { if u.target is .Some(t) { t.id.clone() } else { "?" } } else { "" }, "3")
+    same("frame on place", if locked_slot(s) is .Some(i) { "$i" } else { "none" }, "0")
+}
+
+// foot.blood, `back_to`: the last crumb's title, although `step_back` skips a crumb that was deleted. Both ask `step_before` now.
+test "NAVUI back names the thread it leads to when the one before was deleted" {
+    let s = threads(4)
+    let out: Vec<threet.model.Effect> = []
+    for id in ["0", "1", "2"] { s.step(.Go { thread: k(id), mark: .None }, 3000, mut out) }
+    s.step(said_by(.RowGone { env: "a", id: "1" }), 4000, mut out)
+    let says = foot_for(s).left.note.clone()
+    s.step(.Back, 5000, mut out)
+    same("back says", says, "to ${if s.open is .Some(o) { "Title ${o.id}" } else { "all threads" }}")
+}
+
+priv fn two_agents() -> threet.model.Event {
+    let nodes: Vec<threet.model.Node> = [threet.model.Node { id: "n$i", order: "$i", kind: .Subagent, title: "Agent $i", state: .Running, opens: true, talks: true, thread: .Some(k("$i")) } for i in 1..3]
+    said_by(.Tree { thread: k("0"), state: .Live, first: true, last: true, over_limit: 0, items: nodes, text: "" })
+}
+
+// overview.blood, `Ui.mark`: the reader still held the child, for the agents page never laid out its own thread's text.
+test "NAVUI the reading place outlives a second agent opened from the same page" {
+    provide { threet.tx.Raw } { try {
+        let r = Rig.new(threads(4))?
+        r.does(.Go { thread: k("0"), mark: .None })
+        r.does(answers("0", 60)); r.does(live_view("0")); r.frames(40)
+        r.does(.Scroll { by: 700.0 })
+        r.frames(4)
+        let was = r.u.mark(r.s)
+        same("scrolled", "${was.is_some()}", "true")
+        r.does(.Turn { face: .Agents }); r.does(two_agents())
+        r.frames(40)
+        r.eyes = row_eyes(0); r.frames(40); r.press()
+        same("first agent", if r.s.open is .Some(o) { o.id.clone() } else { "" }, "1")
+        r.does(answers("1", 60)); r.does(live_view("1")); r.eyes = .None; r.frames(40)
+        r.does(.Back); r.does(answers("0", 60)); r.does(live_view("0")); r.does(two_agents()); r.frames(90)
+        r.eyes = row_eyes(1); r.frames(40); r.press()
+        same("second agent", if r.s.open is .Some(o) { o.id.clone() } else { "" }, "2")
+        let mark = r.s.nav.trail[0].mark.clone()
+        same("place kept", if mark is .Some(m) { m.item.clone() } else { "newest" }, if was is .Some(m) { m.item.clone() } else { "" })
+    } catch { threet.tx.Error { .. } => { assert false } } }
+}
+
+// overview.blood, `show_foot`: while the key was lit it kept its thread, also when that thread was opened by it.
+test "NAVUI after a press on what needs you the key goes on to the next, not to the thread that is open" {
+    provide { threet.tx.Raw } { try {
+        let s = threads(5)
+        for i in 0..3 { s.places[i].row.status = .Input; s.places[i].row.updated_ms = 1000 + i.to_i64() }
+        let r = Rig.new(s)?
+        r.does(.Go { thread: k("4"), mark: .None })
+        r.eyes = key_eyes(2); r.frames(60); r.press()
+        same("first", if r.s.open is .Some(o) { o.id.clone() } else { "" }, "0")
+        // The person answers it with the eyes where they are, and presses on.
+        r.frames(100); r.press()
+        same("second", if r.s.open is .Some(o) { o.id.clone() } else { "" }, "1")
+    } catch { threet.tx.Error { .. } => { assert false } } }
+}
+
+// Attacks that ought to hold
+
+priv struct Dice { seed: u64 }
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 { d.seed = std.hash.mix64(d.seed.wrapping_add(0x9E3779B97F4A7C15)); (d.seed >> 20) % n }
+
+/// What stands in a row or on the third key, by identity and by what a press does.
+priv fn stands(r: Rig, place: u64) -> str {
+    if place == ROWS { return if r.u.nav.foot.right.act is .Need { thread } { "need ${thread.id}" } else { "-" } }
+    if r.u.nav.rows().at(place) is .Some(l) { if l.of is .Thread { thread } { "need ${thread.id}" } else { "other ${l.title}" } } else { "-" }
+}
+
+// The eyes rest on one row or key while threads come, go, regroup and change. A press takes a fifth of a second to decide:
+// it opens what stood there when it was decided, or nothing.
+test "NAVUI random lives of the list: a press opens what the eyes saw, or nothing" {
+    provide { threet.tx.Raw } { try {
+        let opened: u64 = 0
+        for seed in 0..12 {
+            let d = Dice { seed: seed * 7919 + 11 }
+            let r = Rig.new(threads(12))?
+            r.frames(5)
+            for turn in 0..40 {
+                let place = d.roll(ROWS + 1)
+                r.eyes = if place == ROWS { key_eyes(2) } else { row_eyes(place) }
+                let past: Vec<str> = []
+                let frames = 25 + d.roll(60)
+                for _ in 0..frames {
+                    if d.roll(12) == 0 {
+                        let x = row("${d.roll(16)}", [threet.model.ThreadStatus.Ready, .Working, .Input, .Approval][d.roll(4)], ["", "", "g", "h"][d.roll(4)])
+                        x.order = "${100 + d.roll(800)}"
+                        x.updated_ms = d.roll(90_000).to_i64()
+                        if d.roll(4) == 0 { r.does(said_by(.RowGone { env: "a", id: x.id.clone() })) } else { r.does(said_by(.RowIs { env: "a", item: x })) }
+                    }
+                    r.frame()
+                    past.push(stands(r, place))
+                }
+                r.press()
+                if r.s.open is .Some(o) {
+                    opened += 1
+                    let seen = past[past.len() - 15].clone()
+                    // A row that went blank and was filled by the same thread again is not a wrong one.
+                    if !(seen == "-" && past.contains("need ${o.id}")) { same("seed $seed turn $turn place $place opened", "need ${o.id}", seen) }
+                    while r.s.open.is_some() { r.does(.Back) }
+                }
+                if d.roll(5) == 0 { r.does(.Back) }
+                if d.roll(4) == 0 { let now = r.now; for _ in 0..d.roll(30) { let _ = r.u.push(r.s, if turn % 2 == 0 { -1.0 } else { 1.0 }, 0.014, now); r.frame() } }
+            }
+        }
+        let _ = dbg("opened $opened")
+        assert opened > 60
+    } catch { threet.tx.Error { .. } => { assert false } } }
+}
+
+test "NAVUI a circle of threads above each other can be walked for ever, and its path stays short" {
+    let s = threads(3)
+    let out: Vec<threet.model.Effect> = []
+    for i in 0..200 {
+        let id = "${i % 3}"
+        s.step(.Go { thread: k(id), mark: .None }, 3000 + i.to_i64(), mut out)
+        s.step(said_by(.LineageIs { thread: k(id), lineage: threet.model.Lineage { up: [threet.model.Ancestor { thread: k("${j % 3}"), title: "Title ${j % 3}", opens: true } for j in 0..60], talks: true, live: 0 } }), 3000 + i.to_i64(), mut out)
+        assert path_of(s, k(id)).len() < 200
+    }
+    assert s.nav.trail.len() <= 32
+    for _ in 0..40 { s.step(.Back, 9000, mut out) }
+    assert s.open.is_none()
+}
+
+test "NAVUI two machines with the same names: the list, the foot and the card tell them apart" {
+    let s = page([at("a", row("1", .Input, "")), at("b", row("1", .Input, ""))], [machine("a", .Online), machine("b", .Online)])
+    let l = [x.clone() for x in list_lines(s, [], NOW) if x.of is .Thread { .. }]
+    assert l.len() == 2 && l[0].of != l[1].of && l[0].right != l[1].right
+    let t = tiles(s, 0)
+    let names: Vec<str> = [if x is .Some(c) { c.machine.clone() } else { "" } for x in t]
+    assert names[0] != names[1]
+}

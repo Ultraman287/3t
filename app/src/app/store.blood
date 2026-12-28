@@ -1,0 +1,75 @@
+/// The disk, on its own thread, and the order it guarantees: an action leaves only after the save before it is durable.
+namespace threet.app
+
+pub enum Job {
+    /// Replaces the saved state.
+    Save { text: str },
+    /// Passed on to the network once every earlier Save is on disk. If one failed, a Do is refused instead.
+    Pass { command: threet.model.ToCore },
+    /// Writes any other private file.
+    Write { path: str, text: str },
+    /// Keeps a picture that goes with a message. Without it the message is refused, so failing here loses nothing.
+    Copy { from: str, to: str },
+}
+
+/// It never left the headset, so it is certain that nothing happened.
+priv fn unsaved(u: str) -> threet.model.FromNet {
+    .Said { message: .Ack { u: u.clone(), state: .Refused, reason: "other", text: "The headset could not save it first" } }
+}
+
+/// Durable, by rename, readable by the user only.
+fn put_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn copy_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(to, std.sys.Fs.read(from)?)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Deletes the pictures that no message waits for any more.
+pub fn tidy_pictures(dir: str, wanted: Vec<str>) needs { std.sys.Fs } {
+    let names = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for n in names { if !wanted.contains("$dir/$n") { try { std.sys.Fs.remove("$dir/$n")? } catch { std.sys.IoError { .. } => {} } } }
+}
+
+/// Serves until `jobs` is closed and empty.
+pub fn run_store(path: str, jobs: std.sync.Channel<Job>, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = true
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match move job {
+            .Save { text } => {
+                saved = put_file(path, text)
+                if !saved { std.sys.Stdio.eprintln("could not write $path") }
+            },
+            .Write { path: to, text } => { if !put_file(to, text) { std.sys.Stdio.eprintln("could not write $to") } },
+            .Copy { from, to } => { if !copy_file(from, to) { std.sys.Stdio.eprintln("could not keep a picture") } },
+            .Pass { command } => {
+                if !saved && command is .Do { u, .. } { let _ = events.send(unsaved(u)) } else { let _ = commands.send(move command) }
+            },
+        }
+    }
+}
+
+/// The saved state, or a new one. A save that cannot be read is set aside, never overwritten.
+pub fn load_state(path: str, session: str, allow: Vec<threet.model.Key>, now_ms: i64) -> threet.model.State needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "?" }
+    if text.is_empty() { return threet.model.State.new(session, allow) }
+    if threet.model.State.restore(text, session, allow, now_ms) is .Some(s) { return s }
+    let aside = "$path.unreadable-${std.time.wall_ns() / 1_000_000_000}"
+    std.sys.Stdio.eprintln("the saved state could not be read; it is now $aside")
+    try { std.sys.Fs.rename(path, aside)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("and could not be moved") }
+    threet.model.State.new(session, allow)
+}
+
+/// The person's pointing error from the last cued trial, in degrees.
+pub fn load_bias(path: str) -> threet.targeting.Deg needs { std.sys.Fs } {
+    let none = threet.targeting.Deg { x: 0.0, y: 0.0 }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return none, std.Malformed { .. } => return none }
+    let w = std.text.split_views(text.trim(), " ")
+    if w.len() != 2 { return none }
+    let x = std.num.parse_f32(w[0]) ?? 0.0
+    let y = std.num.parse_f32(w[1]) ?? 0.0
+    if x.is_finite() && y.is_finite() && x.abs() <= 3.0 && y.abs() <= 3.0 { threet.targeting.Deg { x, y } } else { none }
+}

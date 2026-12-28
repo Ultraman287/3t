@@ -1,0 +1,12 @@
+#!/bin/bash
+# tools/fsh < script.sh      run a script on the headset
+# tools/fsh 'command'        run one command there (stdin passes through)
+# It uses the host `frame` of your ~/.ssh/config. For any other way in, such as through a second machine, put a line
+#   FRAME_SSH='ssh -o ... frame'      and, if needed,  FRAME_VIA='ssh other-machine'
+# into tools/fsh.local, which git ignores, or into the environment.
+here=$(dirname "$0"); [ -f "$here/fsh.local" ] && . "$here/fsh.local"
+F=${FRAME_SSH:-ssh frame}
+if [ -n "${FRAME_VIA:-}" ]; then
+  if [ $# -eq 0 ]; then $FRAME_VIA "tr -d '\r' | $F bash -s"; else $FRAME_VIA "$F $(printf '%q' "$*")"; fi
+elif [ $# -eq 0 ]; then tr -d '\r' | $F bash -s
+else $F "$*"; fi

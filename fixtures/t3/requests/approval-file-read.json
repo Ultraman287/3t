@@ -1,0 +1,342 @@
+{
+ "type": "approval-file-read",
+ "about": "An agent asks to read a file outside its workspace.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 50,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "waiting",
+    "pendingRuntimeRequest": {
+     "id": "request-approval-file-read",
+     "kind": "file-read",
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "blocking": true
+    },
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 51,
+   "event": {
+    "id": "event-51",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "runtime-request.updated",
+    "payload": {
+     "id": "request-approval-file-read",
+     "nodeId": "node-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeRequestRef": null,
+     "kind": "file-read",
+     "status": "pending",
+     "responseCapability": {
+      "type": "live",
+      "providerSessionId": "provider-session-1"
+     },
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "resolvedAt": null
+    }
+   }
+  },
+  {
+   "kind": "event",
+   "sequence": 52,
+   "event": {
+    "id": "event-52",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-approval-file-read",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "approval_request",
+     "requestId": "request-approval-file-read",
+     "requestKind": "file-read",
+     "prompt": "C:/Projects/search/config/index.json",
+     "options": [
+      {
+       "decision": "accept",
+       "label": "Allow"
+      },
+      {
+       "decision": "acceptForSession",
+       "label": "Allow for this session"
+      },
+      {
+       "decision": "decline",
+       "label": "Deny"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "approval-file-read.accept",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-approval-file-read.accept",
+    "threadId": "thread-1",
+    "requestId": "request-approval-file-read",
+    "decision": "accept"
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "approval-file-read.decline",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-approval-file-read.decline",
+    "threadId": "thread-1",
+    "requestId": "request-approval-file-read",
+    "decision": "decline"
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "accepted": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 53,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "status": "running",
+      "pendingRuntimeRequest": null,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ],
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 54,
+     "event": {
+      "id": "event-54",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-file-read",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "file-read",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "decision": "accept"
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 55,
+     "event": {
+      "id": "event-55",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-approval-file-read",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "approval_request",
+       "requestId": "request-approval-file-read",
+       "requestKind": "file-read",
+       "prompt": "C:/Projects/search/config/index.json",
+       "options": [
+        {
+         "decision": "accept",
+         "label": "Allow"
+        },
+        {
+         "decision": "acceptForSession",
+         "label": "Allow for this session"
+        },
+        {
+         "decision": "decline",
+         "label": "Deny"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "declined": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 56,
+     "event": {
+      "id": "event-56",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-file-read",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "file-read",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "decision": "decline"
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 57,
+     "event": {
+      "id": "event-57",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-approval-file-read",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "approval_request",
+       "requestId": "request-approval-file-read",
+       "requestKind": "file-read",
+       "prompt": "C:/Projects/search/config/index.json",
+       "options": [
+        {
+         "decision": "accept",
+         "label": "Allow"
+        },
+        {
+         "decision": "acceptForSession",
+         "label": "Allow for this session"
+        },
+        {
+         "decision": "decline",
+         "label": "Deny"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "expired": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 58,
+     "event": {
+      "id": "event-58",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-file-read",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "file-read",
+       "status": "expired",
+       "responseCapability": {
+        "type": "not_resumable",
+        "reason": "The server restarted before this runtime request was resolved."
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-approval-file-read.accept",
+    "commandType": "runtime-request.respond",
+    "message": "Runtime request request-approval-file-read is resolved."
+   }
+  }
+ ]
+}

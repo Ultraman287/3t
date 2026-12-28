@@ -1,0 +1,359 @@
+/// Scores the targeting engine. See tools/score.sh for the modes.
+namespace score
+
+/// Tuning may only look at TRAIN. HELD is for reporting and must never drive a change.
+const TRAIN: u64 = 1
+const HELD: u64 = 5_000_001
+const TUNE_PEOPLE: u64 = 600
+const HELD_PEOPLE: u64 = 600
+
+struct Tally {
+    trials: u32, wrong: u32, asked: u32, meant: u32
+    shown_trials: u32, shown_wrong: u32, flashes: u32, extra: u32
+    never: u32
+    from_cue: Vec<f32>, from_land: Vec<f32>
+    by_kind: [u32; 12]                       // for each kind: trials, wrong, asked
+    why: [u32; 6]
+}
+
+fn Tally.new() -> Tally {
+    Tally { trials: 0, wrong: 0, asked: 0, meant: 0, shown_trials: 0, shown_wrong: 0, flashes: 0, extra: 0, never: 0, from_cue: [], from_land: [], by_kind: [0; 12], why: [0; 6] }
+}
+
+fn kind_row(k: threet.targeting.Kind) -> u64 { match k { .Plain => 0, .Edge => 1, .LookAway => 2, .Nothing => 3 } }
+fn why_row(w: threet.targeting.Why) -> u64 {
+    match w { .NoFreshSample => 0, .SourceChanged => 1, .NoCard => 2, .Contested => 3, .NearEdge => 4, .NotShown => 5 }
+}
+
+fn Tally.add(mut t: Tally, r: threet.targeting.Record, landed_ns: i64) {
+    let k = kind_row(r.cue.kind) * 3
+    t.trials += 1
+    t.by_kind[k] += 1
+    if r.wrong() { t.wrong += 1; t.by_kind[k + 1] += 1 }
+    t.flashes += r.wrong_shown
+    if r.cue.kind == .Nothing { if r.asked() { t.by_kind[k + 2] += 1 }; return }
+    t.meant += 1
+    if r.why is .Some(w) { t.asked += 1; t.by_kind[k + 2] += 1; t.why[why_row(w)] += 1 }
+    if r.cue.kind != .LookAway {
+        t.shown_trials += 1
+        if r.changes > 1 { t.extra += r.changes - 1 }
+        if r.shown_at_press != r.cue.slot && r.shown_at_press != threet.targeting.NO_SLOT { t.shown_wrong += 1 }
+    }
+    if r.stable_ns == 0 { t.never += 1; return }
+    t.from_cue.push(((r.stable_ns - r.cue_ns) / 1000).to_f32() * 0.001)
+    // The highlight may come on during the end of the saccade, so this can be slightly negative.
+    if landed_ns != 0 { t.from_land.push(((r.stable_ns - landed_ns) / 1000).to_f32() * 0.001) }
+}
+
+fn quantile(mut v: Vec<f32>, q: f32) -> f32 {
+    if v.len() == 0 { return 9999.0 }
+    v.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    v[((v.len() - 1).to_f32() * q).round().to_u64()]
+}
+
+@derive(Copy)
+enum How {
+    /// The engine as shipped.
+    Engine,
+    /// As shipped, after a first block of trials was used to measure the person's bias.
+    Calibrated,
+    /// For comparison: the card under the newest sample, no memory, no asking.
+    RawRay,
+}
+
+fn run(mut t: Tally, s: Session, cfg: threet.targeting.Config, how: How) {
+    let e = threet.targeting.Engine.new(cfg, s.regions.clone())
+    let j = threet.targeting.Judge.new(0, threet.targeting.NOTHING, 0)
+    let live = false
+    let landed: i64 = 0
+    let first: Vec<threet.targeting.Record> = []
+    let raw_slot = threet.targeting.NO_SLOT
+    let measured = !(how is .Calibrated)
+    for st in s.steps {
+        let now = st.input.now_ns
+        if st.mark is .Cue { index, cue } { j = threet.targeting.Judge.new(index, cue, now); live = true; landed = 0 }
+        if st.mark is .Landed { landed = now }
+        let h = e.step(st.input)
+        if how is .RawRay {
+            if st.input.gaze is .Some(g) {
+                let p = threet.targeting.pick(s.regions, g, threet.targeting.NO_SLOT, 0.0)
+                raw_slot = if p.d <= cfg.pad { p.slot } else { threet.targeting.NO_SLOT }
+            }
+            h = threet.targeting.Highlight { slot: raw_slot, ..h }
+        }
+        if !live { continue }
+        j.see(now, h)
+        if st.mark is .Press {
+            let l = e.lock(now)
+            if how is .RawRay {
+                l = if raw_slot == threet.targeting.NO_SLOT { .Ask { why: .NoCard, best: raw_slot, second: raw_slot } }
+                    else { .Target { slot: raw_slot, confidence: 1.0, source: .Gaze, at: threet.targeting.Deg { x: 0.0, y: 0.0 } } }
+            }
+            let r = j.press(now, h, l)
+            live = false
+            if !measured {
+                first.push(r)
+                if first.len() == 20 {
+                    if threet.targeting.measure_bias(first) is .Some(b) { e.bias = b }
+                    measured = true
+                }
+                continue
+            }
+            if how is .Calibrated { if r.index < 20 { continue } }
+            t.add(r, landed)
+            // The app confirms when the person accepts the card. A wrong one is cancelled, so it teaches nothing.
+            if !r.wrong() { e.confirm(l) }
+        }
+    }
+}
+
+fn score_one(s: Session, cfg: threet.targeting.Config, how: How) -> Tally {
+    let t = Tally.new()
+    run(mut t, s, cfg, how)
+    t
+}
+
+fn score_all(set: [Session], cfg: threet.targeting.Config, how: How) -> Tally needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(set, 4) { s => score_one(s, cfg, how) }
+    let t = Tally.new()
+    for p in parts {
+        t.trials += p.trials; t.wrong += p.wrong; t.asked += p.asked; t.meant += p.meant
+        t.shown_trials += p.shown_trials; t.shown_wrong += p.shown_wrong; t.flashes += p.flashes; t.extra += p.extra
+        t.never += p.never
+        for x in p.from_cue { t.from_cue.push(x) }
+        for x in p.from_land { t.from_land.push(x) }
+        for i in 0..12u64 { t.by_kind[i] += p.by_kind[i] }
+        for i in 0..6u64 { t.why[i] += p.why[i] }
+    }
+    t
+}
+
+fn pct(a: u32, b: u32) -> f32 { if b == 0 { 0.0 } else { 100.0 * a.to_f32() / b.to_f32() } }
+
+/// Lower is better. Wrong locks dominate: one costs as much as 60 needless questions.
+fn Tally.cost(move t: Tally) -> f32 {
+    let time = quantile(mut t.from_land, 0.5) + 0.5 * quantile(mut t.from_land, 0.95)
+    60.0 * pct(t.wrong, t.trials) + 2.0 * pct(t.shown_wrong, t.shown_trials) + pct(t.asked, t.meant) + pct(t.never, t.meant) + 0.2 * pct(t.extra, t.shown_trials) + 0.1 * time
+}
+
+fn f1(x: f32) -> str { std.text.fmt_f32_fixed(x, 1) }
+fn f2(x: f32) -> str { std.text.fmt_f32_fixed(x, 2) }
+
+fn Tally.print(move t: Tally, name: str) needs { std.sys.Stdio } {
+    let c50 = quantile(mut t.from_cue, 0.5)
+    let c95 = quantile(mut t.from_cue, 0.95)
+    let l50 = quantile(mut t.from_land, 0.5)
+    let l95 = quantile(mut t.from_land, 0.95)
+    std.sys.Stdio.eprintln("$name")
+    std.sys.Stdio.eprintln("  wrong lock      ${t.wrong} of ${t.trials} (${f2(pct(t.wrong, t.trials))} %)   asked ${f1(pct(t.asked, t.meant))} %")
+    std.sys.Stdio.eprintln("  wrong outline   ${f2(pct(t.shown_wrong, t.shown_trials))} % at the press; ${t.flashes} other cards outlined for 100 ms or more; ${f2(pct(t.extra, t.shown_trials) * 0.01)} extra changes a trial")
+    std.sys.Stdio.eprintln("  to steady right outline: from cue p50 ${f1(c50)} p95 ${f1(c95)} ms; from the eye landing ${if t.from_land.len() == 0 { "unknown" } else { "p50 ${f1(l50)} p95 ${f1(l95)} ms" }}; never ${t.never}")
+    let names: [str; 4] = ["plain", "edge", "away", "nothing"]
+    for k in 0..4u64 {
+        std.sys.Stdio.eprintln("    ${names[k]}: ${t.by_kind[k * 3]} trials, ${t.by_kind[k * 3 + 1]} wrong, ${t.by_kind[k * 3 + 2]} asked")
+    }
+    std.sys.Stdio.eprintln("    asked because: no fresh sample ${t.why[0]}, source changed ${t.why[1]}, no card ${t.why[2]}, contested ${t.why[3]}, near edge ${t.why[4]}, not shown ${t.why[5]}")
+}
+
+fn sessions(first: u64, people: u64) -> Vec<Session> { [session(first + i, 2) for i in 0..people] }
+
+// ---- hill climb ----
+
+const KNOBS: u64 = 13
+
+fn knob(c: threet.targeting.Config, k: u64) -> f32 {
+    let v: [f32; 13] = [c.pad, c.hyst, c.break_deg, c.settle, c.smooth, c.reopen_ms, c.clear_ms, c.lag_ms, c.spread_ms, c.share, c.margin, c.learn, c.fresh_ms]
+    v[k]
+}
+
+const LIMITS: [(f32, f32, f32); 13] = [
+    // The pad is capped by judgement: no trial looks at the empty space beside a card, so the score cannot limit it.
+    (0.5, 3.5, 0.5), (0.0, 3.0, 0.25), (1.0, 6.0, 0.4), (1.0, 4.0, 1.0), (2.0, 30.0, 3.0), (14.0, 80.0, 10.0), (30.0, 300.0, 30.0),
+    (20.0, 260.0, 15.0), (15.0, 200.0, 10.0), (0.5, 0.95, 0.05), (0.0, 3.0, 0.2), (0.0, 0.5, 0.1), (60.0, 60.0, 0.0),
+]
+
+fn with_knob(c: threet.targeting.Config, k: u64, raw: f32) -> threet.targeting.Config {
+    let (lo, hi, _) = LIMITS[k]
+    let x = raw.clamp(lo, hi)
+    let o = c
+    if k == 0 { o.pad = x } else if k == 1 { o.hyst = x } else if k == 2 { o.break_deg = x } else if k == 3 { o.settle = x }
+    else if k == 4 { o.smooth = x } else if k == 5 { o.reopen_ms = x } else if k == 6 { o.clear_ms = x } else if k == 7 { o.lag_ms = x }
+    else if k == 8 { o.spread_ms = x } else if k == 9 { o.share = x } else if k == 10 { o.margin = x } else if k == 11 { o.learn = x }
+    o
+}
+
+fn show(c: threet.targeting.Config) -> str {
+    let names: [str; 13] = ["pad", "hyst", "break_deg", "settle", "smooth", "reopen_ms", "clear_ms", "lag_ms", "spread_ms", "share", "margin", "learn", "fresh_ms"]
+    let s = ""
+    for k in 0..KNOBS { s.push("${names[k]}: ${f2(knob(c, k))}, ") }
+    s
+}
+
+/// Coordinate descent with a shrinking step. Stops at `end_ns`.
+fn climb(set: [Session], from: threet.targeting.Config, end_ns: u64, mut tries: u32) -> (threet.targeting.Config, f32) needs { std.tasks.Tasks } {
+    let best = from
+    let best_cost = score_all(set, best, .Engine).cost()
+    let scale: f32 = 2.0
+    while scale > 0.2 {
+        let better = false
+        for k in 0..KNOBS - 1 {
+            for sign in [1.0f32, -1.0f32] {
+                let (_, _, step) = LIMITS[k]
+                let c = with_knob(best, k, knob(best, k) + sign * (if k == 3 { step } else { step * scale }))
+                if knob(c, k) == knob(best, k) { continue }
+                if std.perf.now_ns() > end_ns { return (best, best_cost) }
+                tries += 1
+                let cost = score_all(set, c, .Engine).cost()
+                if cost < best_cost - 0.005 { best = c; best_cost = cost; better = true; break }
+            }
+        }
+        if !better { scale *= 0.5 }
+    }
+    (best, best_cost)
+}
+
+/// Climbs from the shipped Config, then from random kicks of the best one until the time is up.
+fn tune(limit_ms: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let end_ns = std.perf.now_ns() + limit_ms * 1_000_000
+    let set = sessions(TRAIN, TUNE_PEOPLE)
+    let tries: u32 = 0
+    std.sys.Stdio.eprintln("training people, shipped Config: cost ${f2(score_all(set, threet.targeting.Config {}, .Engine).cost())}")
+    let (best, best_cost) = climb(set, threet.targeting.Config {}, end_ns, mut tries)
+    std.sys.Stdio.eprintln("  climbed to ${f2(best_cost)}")
+    let r = std.rand.seeded(TRAIN)
+    while std.perf.now_ns() < end_ns {
+        let c = best
+        for k in 0..KNOBS - 1 {
+            let (_, _, step) = LIMITS[k]
+            if r.unit_f32() < 0.4 { c = with_knob(c, k, knob(c, k) + (if k == 3 { 1.0 } else { 3.0 * step }) * r.range_f32(-1.0, 1.0).round()) }
+        }
+        let (d, cost) = climb(set, c, end_ns, mut tries)
+        if cost < best_cost { best = d; best_cost = cost; std.sys.Stdio.eprintln("  kicked to ${f2(cost)}") }
+    }
+    score_all(set, best, .Engine).print("training people (not a result)")
+    std.sys.Stdio.eprintln("$tries tries. Copy into Config:")
+    std.sys.Stdio.eprintln(show(best))
+}
+
+// ---- traces ----
+
+fn to_trace(s: Session) -> str {
+    let out = ""
+    threet.targeting.write_header(mut out, s.regions, threet.targeting.Deg { x: 0.0, y: 0.0 })
+    let none = threet.targeting.Ray.towards(threet.targeting.Deg { x: 0.0, y: 0.0 })
+    for st in s.steps {
+        let i = st.input
+        if st.mark is .Cue { index, cue } { threet.targeting.write_event(mut out, .Cue { now_ns: i.now_ns, index: index, cue: cue }) }
+        threet.targeting.write_event(mut out, .Frame(threet.targeting.Frame {
+            now_ns: i.now_ns, display_ns: i.now_ns + 22_000_000, gaze_ns: i.gaze_ns,
+            head_valid: i.head is .Some(_), gaze_valid: i.gaze is .Some(_), press: st.mark is .Press,
+            head: if i.head is .Some(h) { threet.targeting.Ray.towards(h) } else { none },
+            gaze: if i.gaze is .Some(g) { threet.targeting.Ray.towards(g) } else { none },
+        }))
+    }
+    out
+}
+
+/// Every wrong lock with the 400 ms of gaze before it.
+fn print_wrong(s: Session, seed: u64, cfg: threet.targeting.Config) needs { std.sys.Stdio } {
+    let e = threet.targeting.Engine.new(cfg, s.regions.clone())
+    let c = threet.targeting.NOTHING
+    for k in 0..s.steps.len() {
+        let st = s.steps[k]
+        if st.mark is .Cue { cue, .. } { c = cue }
+        let h = e.step(st.input)
+        if st.mark is .Press {
+            let l = e.lock(st.input.now_ns)
+            let .Target { slot, at, confidence, .. } = l else { continue }
+            if slot == c.slot { e.confirm(l); continue }
+            std.sys.Stdio.eprintln("person $seed: cue ${c.slot} ${c.kind.name()} dot ${f1(c.dot.x)} ${f1(c.dot.y)}, locked $slot at ${f1(at.x)} ${f1(at.y)} confidence ${f2(confidence)}, outline ${h.slot}")
+            let line = "   "
+            let last: i64 = 0
+            for j in std.num.max(k, 50) - 50..k + 1 {
+                let i = s.steps[j].input
+                let age = (st.input.now_ns - i.gaze_ns) / 1_000_000
+                if i.gaze_ns == last || age > 400 { continue }
+                last = i.gaze_ns
+                if i.gaze is .Some(g) { line.push(" $age:${f1(g.x)},${f1(g.y)}") } else { line.push(" $age:-") }
+            }
+            std.sys.Stdio.eprintln(line)
+        }
+    }
+}
+
+/// The trace written and read back must give the same trials as the session it came from.
+fn same(s: Session, text: str) -> bool {
+    let cfg = threet.targeting.Config { learn: 0.0 }
+    let trace = try { threet.targeting.read_trace(text)? } catch { threet.targeting.BadTrace { .. } => { return false } }
+    let live = score_one(s, cfg, .Engine)
+    let back = Tally.new()
+    for r in threet.targeting.replay(trace, cfg) { back.add(r, 0) }
+    live.trials == back.trials && live.trials == 20 && live.wrong == back.wrong && live.by_kind == back.by_kind && live.why == back.why && live.from_cue == back.from_cue
+}
+
+fn replay_file(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => { std.sys.Stdio.eprintln("$path: cannot read"); return false } }
+    let trace = try { threet.targeting.read_trace(text)? } catch { threet.targeting.BadTrace { line } => { std.sys.Stdio.eprintln("$path: bad line $line"); return false } }
+    let t = Tally.new()
+    let late: u32 = 0
+    let records = threet.targeting.replay(trace, threet.targeting.Config {})
+    for r in records { if r.late() { late += 1 } else { t.add(r, 0) } }
+    t.print(path)
+    if late > 0 { std.sys.Stdio.eprintln("    $late look-away trials left out: pressed too long after the second dot") }
+    if threet.targeting.measure_bias(records) is .Some(b) { std.sys.Stdio.eprintln("    bias left over: ${f2(b.x)} ${f2(b.y)} degrees") }
+    true
+}
+
+fn one_core(s: Session, cfg: threet.targeting.Config) -> u64 {
+    let e = threet.targeting.Engine.new(cfg, s.regions.clone())
+    let t0 = std.perf.now_ns()
+    let acc: i64 = 0
+    for st in s.steps { acc += e.step(st.input).slot.to_i64() }
+    let _ = acc.black_box()
+    (std.perf.now_ns() - t0) / s.steps.len()
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { go() } }
+
+fn go() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let args = std.os.args()
+    let mode = if args.len() > 0 { args[0].clone() } else { "score" }
+    if mode == "tune" { tune(45_000); return 0 }
+    if mode == "fixtures" {
+        for k in 0..3u64 {
+            let s = session(9_000_001 + k, 1)
+            let text = to_trace(s)
+            if !same(s, text) { std.sys.Stdio.eprintln("replay $k differs from the live run"); return 1 }
+            try { std.sys.write_text("synthetic-$k.trace", text)? } catch { _ => { std.sys.Stdio.eprintln("cannot write"); return 1 } }
+        }
+        return 0
+    }
+    if mode == "dev" {
+        // For changing the logic: training seeds, so the held-out ones stay unseen.
+        let cfg = threet.targeting.Config {}
+        let set = sessions(TRAIN, TUNE_PEOPLE)
+        for i in 0..set.len() { print_wrong(set[i], TRAIN + i, cfg) }
+        score_all(set, cfg, .Engine).print("engine, training people")
+        return 0
+    }
+    if mode == "score" {
+        std.sys.Stdio.eprintln("SYNTHETIC EYE. This tests the logic; it says nothing about how well the headset tracks a real eye.")
+        let set = sessions(HELD, HELD_PEOPLE)
+        let cfg = threet.targeting.Config {}
+        let n: u64 = 0
+        for s in set { n += s.steps.len() }
+        let t0 = std.perf.now_ns()
+        let n_cards = HELD_PEOPLE * 36
+        let main = score_all(set, cfg, .Engine)
+        let took = std.perf.now_ns() - t0
+        std.sys.Stdio.eprintln("  ${took / n} ns of wall time per frame over all cores; one core: ${one_core(set[0], cfg)} ns a frame")
+        main.print("engine, $HELD_PEOPLE held-out people, no calibration")
+        std.sys.Stdio.eprintln("  (15 % of the trials glance at another card on purpose, so about ${n_cards * 15 / 100} such outlines are right)")
+        score_all(set, cfg, .Calibrated).print("engine after 20 calibration trials (second block only)")
+        score_all(set, threet.targeting.Config { fresh_ms: 160.0 }, .Engine).print("if a press up to 160 ms into a blink were accepted (SPEC says ask)")
+        score_all(set, cfg, .RawRay).print("comparison: newest ray, no filtering, never asks when on a card")
+    }
+    let ok = true
+    for k in 1..args.len() { if !args[k].ends_with("*.trace") { if !replay_file(args[k]) { ok = false } } }
+    if ok { 0 } else { 1 }
+}

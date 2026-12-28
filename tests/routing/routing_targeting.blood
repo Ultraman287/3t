@@ -1,0 +1,29 @@
+/// Routing attacks on the engine. tests/routing/run.sh puts this beside targeting_tests.blood, whose rig it uses.
+namespace threet.targeting
+
+/// A lock needs to have seen the eye about when the choice was made, `lag_ms` before the press.
+test "ROUTING a long gap that hides a change of card asks, like a short one" {
+    let named_after = ""
+    for g in 1..21 {
+        let gap = g.to_i64() * 50
+        let r = rig()
+        let _ = r.look(.Some(LEFT_MID), 800)
+        let _ = r.look(.None, gap)
+        let _ = r.look(.Some(RIGHT_MID), 90)
+        if named(r.e.lock(r.now)) == 4 { named_after = "$named_after $gap" }
+    }
+    is_same("gaps in ms after which 90 ms of gaze name another card", named_after, "")
+}
+
+test "ROUTING the first instants after a recentre ask" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 800)
+    r.e.forget()
+    let _ = r.look(.Some(RIGHT_MID), 60)
+    is_same("lock", "${named(r.e.lock(r.now))}", "-9")
+}
+
+priv fn is_same(what: str, got: str, want: str) needs { std.test.Asserts } {
+    let _ = dbg("$what: got \"$got\", want \"$want\"")
+    std.test.assert_eq(what, got, want)
+}

@@ -1,0 +1,378 @@
+{
+ "type": "approval-push-hooks",
+ "about": "T3 Code itself asks before running a repository's push hooks.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 86,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "waiting",
+    "pendingRuntimeRequest": {
+     "id": "request-approval-push-hooks",
+     "kind": "mcp-elicitation",
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "blocking": true
+    },
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 87,
+   "event": {
+    "id": "event-87",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "runtime-request.updated",
+    "payload": {
+     "id": "request-approval-push-hooks",
+     "nodeId": "node-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeRequestRef": null,
+     "kind": "mcp-elicitation",
+     "status": "pending",
+     "responseCapability": {
+      "type": "live",
+      "providerSessionId": "provider-session-1"
+     },
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "resolvedAt": null
+    }
+   }
+  },
+  {
+   "kind": "event",
+   "sequence": 88,
+   "event": {
+    "id": "event-88",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-approval-push-hooks",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "approval_request",
+     "requestId": "request-approval-push-hooks",
+     "requestKind": "mcp-elicitation",
+     "prompt": "Run this repository's push hooks for fix/indexing?",
+     "pushHooks": {
+      "branch": "fix/indexing",
+      "files": [
+       ".husky/pre-push"
+      ],
+      "commands": [
+       {
+        "name": "lint",
+        "command": "npm run lint"
+       }
+      ]
+     },
+     "options": [
+      {
+       "decision": "cancel",
+       "label": "Cancel"
+      },
+      {
+       "decision": "decline",
+       "label": "Decline"
+      },
+      {
+       "decision": "accept",
+       "label": "Approve"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "approval-push-hooks.accept",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-approval-push-hooks.accept",
+    "threadId": "thread-1",
+    "requestId": "request-approval-push-hooks",
+    "decision": "accept"
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "approval-push-hooks.decline",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-approval-push-hooks.decline",
+    "threadId": "thread-1",
+    "requestId": "request-approval-push-hooks",
+    "decision": "decline"
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "accepted": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 89,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "status": "running",
+      "pendingRuntimeRequest": null,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ],
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 90,
+     "event": {
+      "id": "event-90",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-push-hooks",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "mcp-elicitation",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "decision": "accept"
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 91,
+     "event": {
+      "id": "event-91",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-approval-push-hooks",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "approval_request",
+       "requestId": "request-approval-push-hooks",
+       "requestKind": "mcp-elicitation",
+       "prompt": "Run this repository's push hooks for fix/indexing?",
+       "pushHooks": {
+        "branch": "fix/indexing",
+        "files": [
+         ".husky/pre-push"
+        ],
+        "commands": [
+         {
+          "name": "lint",
+          "command": "npm run lint"
+         }
+        ]
+       },
+       "options": [
+        {
+         "decision": "cancel",
+         "label": "Cancel"
+        },
+        {
+         "decision": "decline",
+         "label": "Decline"
+        },
+        {
+         "decision": "accept",
+         "label": "Approve"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "declined": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 92,
+     "event": {
+      "id": "event-92",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-push-hooks",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "mcp-elicitation",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "decision": "decline"
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 93,
+     "event": {
+      "id": "event-93",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-approval-push-hooks",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "approval_request",
+       "requestId": "request-approval-push-hooks",
+       "requestKind": "mcp-elicitation",
+       "prompt": "Run this repository's push hooks for fix/indexing?",
+       "pushHooks": {
+        "branch": "fix/indexing",
+        "files": [
+         ".husky/pre-push"
+        ],
+        "commands": [
+         {
+          "name": "lint",
+          "command": "npm run lint"
+         }
+        ]
+       },
+       "options": [
+        {
+         "decision": "cancel",
+         "label": "Cancel"
+        },
+        {
+         "decision": "decline",
+         "label": "Decline"
+        },
+        {
+         "decision": "accept",
+         "label": "Approve"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "expired": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 94,
+     "event": {
+      "id": "event-94",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-push-hooks",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "mcp-elicitation",
+       "status": "expired",
+       "responseCapability": {
+        "type": "not_resumable",
+        "reason": "The server restarted before this runtime request was resolved."
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-approval-push-hooks.accept",
+    "commandType": "runtime-request.respond",
+    "message": "Runtime request request-approval-push-hooks is resolved."
+   }
+  }
+ ]
+}

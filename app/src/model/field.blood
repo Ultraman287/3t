@@ -1,0 +1,61 @@
+/// What a page or picture on show asks of the model: words for a field of a page, a picture that goes with the next message,
+/// and an agent's browser tab that is being watched.
+namespace threet.model
+
+/// Words for a field. They pass through here only to be written down: never a draft, never under review, never saved.
+priv fn talk_field(mut s: State, page: str, host: str, now_ms: i64, mut out: Vec<Effect>) {
+    if s.live_index().is_some() { refuse(mut s, .Busy, now_ms, mut out); return }
+    if s.voice.clone() is .Missing { why } { refuse(mut s, .VoiceFailed { reason: why }, now_ms, mut out); return }
+    let id = new_utterance(mut s, .None, .Field { page: page.clone(), host: host.clone() }, .Recording, now_ms)
+    s.notice = .None
+    out.push(.MicStart { utterance_id: id })
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+/// A field takes a name or a search more often than a sentence: a lone full stop at the end was not meant.
+pub fn field_words(text: str) -> str {
+    let t = text.trim()
+    let marks = std.text.count(t, ".") + std.text.count(t, "?") + std.text.count(t, "!") + std.text.count(t, ",")
+    if t.len() <= 80 && marks == 1 && t.ends_with(".") { t[0..t.len() - 1].clone() } else { t.clone() }
+}
+
+/// Puts a picture with a thread's draft, or with "" takes it out. A draft of nothing is none.
+priv fn add_picture(mut s: State, thread: Key, project: str, path: str) {
+    if path.is_empty() { return }
+    if s.draft_in(thread, project) is .Some(i) { s.drafts[i].picture = path.clone() } else {
+        s.drafts.push(Draft { thread: thread.clone(), text: "", project: project.clone(), picture: path.clone() })
+    }
+}
+
+/// One picture goes along at most: another takes its place.
+priv fn attach(mut s: State, thread: Key, path: str, now_ms: i64, mut out: Vec<Effect>) {
+    if path.is_empty() {
+        if s.draft_index(thread) is .Some(i) { s.drafts[i].picture = "" }
+        s.drafts.retain({ d => !d.text.is_empty() || !d.picture.is_empty() })
+        say(mut s, .Settled { good: true, title: "The picture is taken out", detail: "" }, now_ms)
+    } else {
+        add_picture(mut s, thread, "", path)
+        say(mut s, .Settled { good: true, title: "The picture goes with your next message", detail: "Hold the grip and say what it is about." }, now_ms)
+    }
+    out.push(.Persist)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+/// The picture that waits to go to a thread, "" for none.
+pub fn State.picture_for(s: State, thread: Key) -> str { if s.draft_index(thread) is .Some(i) { s.drafts[i].picture.clone() } else { "" } }
+
+/// Files of pictures that are still to be sent, or that a lost answer may ask about.
+pub fn State.pictures(s: State) -> Vec<str> {
+    let out = [d.picture.clone() for d in s.drafts if !d.picture.is_empty()]
+    for u in s.utterances { if !u.picture.is_empty() { out.push(u.picture.clone()) } }
+    out
+}
+
+priv fn watch(mut s: State, ref: str, mut out: Vec<Effect>) {
+    if s.tab.clone() is .Some(t) { if s.core == .Ready { out.push(.Core { command: .Watch { env: t.env, ref: t.ref, on: false } }) } }
+    s.tab = .None
+    let .Some(k) = s.open.clone() else { return }
+    if ref.is_empty() || s.core != .Ready { return }
+    s.tab = .Some(Watched { env: k.env.clone(), ref: ref.clone() })
+    out.push(.Core { command: .Watch { env: k.env.clone(), ref: ref.clone(), on: true } })
+}

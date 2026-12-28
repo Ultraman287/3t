@@ -1,0 +1,101 @@
+/// Routing attacks on the reducer. tests/routing/run.sh puts this beside model_tests.blood, whose helpers it uses.
+namespace threet.model
+
+/// Opens slot 0, dictates to it and presses SELECT. Returns the utterance id.
+priv fn send_to_open(mut s: State, mut out: Vec<Effect>) -> str {
+    s.step(.Select { aim: .Slot { index: 0 } }, 1000, mut out)
+    let u = dictate(mut s, .Slot { index: 0 }, "delete the old index", 2000, mut out)
+    s.step(.Select { aim: .Words }, 5000, mut out)
+    u
+}
+
+test "ROUTING words that turn out to have arrived after a refusal are not offered again" {
+    let s = ready(8, ["t0"])
+    let out: Vec<Effect> = []
+    let u = send_to_open(mut s, mut out)
+    s.step(ack(u, .Refused), 5100, mut out)
+    is_same("draft after the refusal", draft_of(s, "t0"), "delete the old index")
+    s.step(ack(u, .Recorded), 5200, mut out)
+    is_same("draft after the arrival", draft_of(s, "t0"), "")
+    s.step(.Select { aim: .Reader }, 6000, mut out)
+    s.step(.Select { aim: .Reader }, 7000, mut out)
+    is_same("sends", "${sends(out)}", "1")
+}
+
+test "ROUTING a restored review is sent under an id of the new run" {
+    let s = ready(8, ["t0"])
+    let out: Vec<Effect> = []
+    let _ = dictate(mut s, .Slot { index: 0 }, "hello", 1000, mut out)
+    let .Some(r) = State.restore(s.save(), "second-run", [key("t0")], 0) else { assert false; return }
+    let _ = connect(mut r, "core-2", 10)
+    r.step(live(rows(8)), 10, mut out)
+    out.clear()
+    r.step(.Select { aim: .Words }, 1000, mut out)
+    let id = ""
+    for e in out { if e is .Core { command: .Do { u, .. } } { id = u.clone() } }
+    is_same("id", if id.starts_with("second-run.") { "of this run" } else { id }, "of this run")
+}
+
+test "ROUTING a second CANCEL does not throw away a message whose fate is unknown" {
+    let s = ready(8, ["t0"])
+    let out: Vec<Effect> = []
+    let u = send_to_open(mut s, mut out)
+    s.step(ack(u, .Unknown), 5100, mut out)
+    let _ = dictate(mut s, .Slot { index: 3 }, "never mind", 6000, mut out)
+    s.step(.Cancel, 9000, mut out)
+    s.step(.Cancel, 9250, mut out)                                  // a double click
+    is_same("utterances left", "${s.utterances.len()}", "1")
+}
+
+test "ROUTING a thread that appears under a look is not what the look meant" {
+    let s = ready(5, [])
+    let out: Vec<Effect> = []
+    s.step(one(row("new", 9999)), 5000, mut out)
+    // The engine judges a press by the gaze 146 ms before it, give or take 25: here 5 ms to 55 ms before the change.
+    s.step(.TalkDown { aim: .Slot { index: 5 } }, 5151, mut out)
+    is_same("target", live_target(s), "?")
+}
+
+test "ROUTING the same id on two machines is two threads" {
+    let s = ready(1, ["t0"])
+    let out: Vec<Effect> = []
+    s.step(core_says(.EnvIs { item: machine("f", .Online) }), 1000, mut out)
+    s.step(list("f", .Live, rows(1)), 1000, mut out)
+    let _ = dictate(mut s, .Slot { index: 1 }, "for the other one", 2000, mut out)
+    s.step(.Select { aim: .Words }, 5000, mut out)
+    is_same("sends to a machine that is not on the list", "${sends(out)}", "0")
+    let held = if s.live() is .Some(u) { u.target == .Some(on("f", "t0")) } else { false }
+    is_same("the words still wait for the other machine", "$held", "true")
+    is_same("draft here", draft_of(s, "t0"), "")
+}
+
+test "ROUTING words for a card go to it, whatever is opened, turned to or left meanwhile" {
+    let s = ready(3, ["t0"])
+    let out: Vec<Effect> = []
+    s.step(one(ThreadRow { group: "g", group_name: "G", ..row("m", 1) }), 1000, mut out)
+    let _ = dictate(mut s, .Slot { index: 0 }, "for t0", 2000, mut out)
+    s.step(.Go { thread: key("t1"), mark: .None }, 4500, mut out)
+    s.step(.Turn { face: .Agents }, 4600, mut out)
+    // A group is another card.
+    s.step(.Select { aim: .Slot { index: 3 } }, 5000, mut out)
+    is_same("sends elsewhere", "${sends(out)}", "0")
+    s.step(.Select { aim: .Words }, 6000, mut out)
+    is_same("sends", "${sends(out)}", "1")
+    for e in out { if e is .Core { command: .Do { thread, .. } } { is_same("target", thread.id, "t0") } }
+}
+
+test "ROUTING a group is never the target, however it is looked at" {
+    let s = ready(1, ["m"])
+    let out: Vec<Effect> = []
+    s.step(one(ThreadRow { group: "g", group_name: "G", ..row("m", 1) }), 1000, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 1 } }, 2000, mut out)
+    is_same("recording", "${s.live().is_some()}", "false")
+    let _ = dictate(mut s, .Nothing, "words", 3000, mut out)
+    for i in 0..4 { s.step(.Select { aim: .Slot { index: 1 } }, 6000 + 1000 * i.to_i64(), mut out); s.step(.Back, 6500 + 1000 * i.to_i64(), mut out) }
+    is_same("sends", "${sends(out)}", "0")
+}
+
+priv fn is_same(what: str, got: str, want: str) needs { std.test.Asserts } {
+    let _ = dbg("$what: got \"$got\", want \"$want\"")
+    std.test.assert_eq(what, got, want)
+}

@@ -1,0 +1,539 @@
+/// The sheet: choosing by looking and pressing, then a separate Send on the bar. A look alone does nothing, nothing is chosen
+/// beforehand, and a sheet is bound to what it shows: if that changes, its choices are void.
+namespace threet.model
+
+/// One choice on a sheet.
+pub struct Offer {
+    label: str,
+    text: str = "",
+    warning: str = "",
+    picked: bool = false,
+    /// The agent's own suggestion. It is only marked, never chosen.
+    suggested: bool = false,
+}
+
+/// The bar at the foot of a sheet.
+pub enum BarState {
+    /// Choosing is all there is to do here.
+    None,
+    /// `why` says what is missing.
+    Locked { why: str },
+    /// Nothing is missing and nothing has to be pressed: `label` can be changed there.
+    Also { label: str, note: str },
+    /// Says what a press does. `hold`: the trigger has to be held.
+    Ready { label: str, hold: bool },
+}
+
+// What a sheet offers
+
+priv fn is_no(id: str) -> bool { id == "decline" || id == "deny" || id == "reject" }
+
+/// What a request without questions offers here. Declining comes first, so that nothing worse lies under a hasty press.
+priv fn options_of(a: Ask) -> Vec<Choice> {
+    let no: Vec<Choice> = [o.clone() for o in a.options if is_no(o.id)]
+    if no.is_empty() && a.can_decline { no.push(Choice { id: "decline", label: "Decline" }) }
+    if a.can_answer { for o in a.options { if !is_no(o.id) { no.push(o.clone()) } } }
+    no
+}
+
+priv fn Form.new(list: Key, ask: Ask, dismiss: bool) -> Form {
+    Form { list: list.clone(), ask: ask.clone(), options: options_of(ask), picks: [Pick {} for _ in ask.questions], dismiss }
+}
+
+pub fn Form.question(f: Form) -> Option<view Question> { f.ask.questions.get_view(f.at) }
+
+priv fn Form.chosen(f: Form) -> Option<view Choice> {
+    if f.options.find_index({ o => o.id == f.option }) is .Some(i) { f.options.get_view(i) } else { .None }
+}
+
+/// Speech has a place on the page that is on show.
+pub fn Form.takes_words(f: Form) -> bool {
+    if f.dismiss { return false }
+    if f.question() is .Some(q) { return q.custom || q.options.is_empty() }
+    if !f.ask.questions.is_empty() { return false }
+    if f.chosen() is .Some(o) { o.needs_words } else { f.options.is_empty() && f.ask.can_answer }
+}
+
+/// The question has what it needs.
+pub fn is_answered(q: Question, p: Pick) -> bool {
+    let n = p.values.len() + if p.words.is_empty() { 0 } else { 1 }
+    if n == 0 { !q.required } else { n >= q.min }
+}
+
+/// All that was spoken into it.
+pub fn Sheet.said(sheet: Sheet) -> str {
+    let .Ask { form } = sheet.page else { return "" }
+    let all = ""
+    for p in form.picks { all = join_text(all, p.words) }
+    join_text(all, form.words)
+}
+
+pub fn State.offers(s: State) -> Vec<Offer> {
+    let .Some(sheet) = s.sheet else { return [] }
+    match sheet.page {
+        .Menu { actions } => [Offer { label: a.name(), text: a.about() } for a in actions],
+        .More { .. } | .Models { .. } | .Efforts { .. } | .Later => steer_offers(s, sheet),
+        .Stop { .. } | .Aside => [],
+        .Start { places, at, .. } => [Offer {
+            label: places[i].title.clone(), text: s.env_name(places[i].env), picked: at == .Some(i),
+            warning: if s.draft_in(Key { env: places[i].env.clone(), id: "" }, places[i].project).is_some() { "Draft kept" } else { "" },
+        } for i in 0..places.len()],
+        .Ask { form } => {
+            if form.dismiss { return [] }
+            if form.question() is .Some(q) {
+                return [Offer {
+                    label: o.label.clone(), text: more_than(o.label, o.text), warning: o.warning.clone(), picked: form.picks[form.at].values.contains(o.id),
+                    suggested: !q.initial.is_empty() && (q.initial == o.id || q.initial == o.label),
+                } for o in q.options]
+            }
+            [Offer {
+                label: o.label.clone(), text: o.text.clone(), picked: form.option == o.id,
+                warning: if o.project_wide { join_text("For the whole project.", o.warning) } else { o.warning.clone() },
+            } for o in form.options]
+        },
+    }
+}
+
+priv fn Action.name(a: Action) -> str {
+    match a { .Answer { title, .. } => title.clone(), .Dismiss { .. } => "Take back", .Draft => "Your draft", .Stop { .. } => "Stop the run" }
+}
+priv fn Action.about(a: Action) -> str {
+    match a {
+        .Answer { .. } => "Waits for your answer", .Dismiss { title, .. } => "Without an answer: $title",
+        .Draft => "Look at it again, then send", .Stop { .. } => "Asks once more before it does",
+    }
+}
+
+/// How many choices are on show at once.
+pub fn State.on_show(s: State) -> u64 { if s.bar() is .None { CHOICES_ALONE } else { CHOICES } }
+
+/// What the bar would do now, or why it does nothing.
+pub fn State.bar(s: State) -> BarState {
+    let .Some(sheet) = s.sheet else { return .None }
+    match sheet.page {
+        .Menu { .. } | .More { .. } | .Models { .. } | .Efforts { .. } | .Later => .None,
+        .Aside => .Locked { why: if s.barred(sheet.thread.machine()).is_some() { "No thread can be started there" } else { "Hold the grip and ask" } },
+        .Start { places, at, with, .. } => {
+            if start_with(s, places, at, with) is .Some(w) { return .Also { label: w.name.clone(), note: "Hold the grip and say what to do, or press here for another model" } }
+            .Locked { why: if places.is_empty() { "No project here" } else if at.is_some() { "Now hold the grip and say what to do" } else { "Choose a project first" } }
+        },
+        .Stop { run } => {
+            if blocked(s, sheet.thread) is .Some(why) { return .Locked { why } }
+            if s.is_under_way(sheet.thread, .Stop { run: run.clone() }) { return .Locked { why: "Already on its way" } }
+            .Ready { label: "Stop the run", hold: true }
+        },
+        .Ask { form } => form_bar(s, sheet, form),
+    }
+}
+
+/// Agents often send a choice's own name as its description.
+priv fn more_than(label: str, text: str) -> str { if text == label { "" } else { text.clone() } }
+
+priv fn blocked(s: State, thread: Key) -> Option<str> {
+    if s.barred(thread).is_some() { return .Some("Sending is not allowed there") }
+    if !s.is_live(thread.env) || !(s.view is .Live) { return .Some("Waiting for the machine") }
+    .None
+}
+
+priv fn form_bar(s: State, sheet: Sheet, f: Form) -> BarState {
+    if blocked(s, sheet.thread) is .Some(why) { return .Locked { why } }
+    // After a restart of the core the request has to be seen again before it can be answered.
+    if !s.asks_of(f.list).any({ a => a.id == f.ask.id && a.digest == f.ask.digest && (a.state is .Pending) }) { return .Locked { why: "Waiting for the request" } }
+    if s.is_under_way(sheet.thread, .Answer { ask: f.ask.id.clone(), digest: "", question: "", brief: false }) { return .Locked { why: "Your answer is on its way" } }
+    let hold = f.ask.confirm is .Hold
+    if f.dismiss { return if f.ask.can_dismiss { .Ready { label: "Take it back", hold: true } } else { .Locked { why: "It cannot be taken back" } } }
+    let n = f.ask.questions.len()
+    if n > 0 {
+        if !f.ask.can_answer { return .Locked { why: "It cannot be answered here" } }
+        if f.question() is .Some(q) {
+            if !is_answered(q, f.picks[f.at]) { return .Locked { why: if q.min > 1 { "Choose at least ${q.min}" } else if f.takes_words() && !q.options.is_empty() { "Choose, or hold the grip and say it" } else if q.options.is_empty() { "Hold the grip and say it" } else { "Choose first" } } }
+            return if n == 1 { .Ready { label: "Send the answer", hold } } else { .Ready { label: "Next", hold: false } }
+        }
+        return .Ready { label: "Send all $n answers", hold }
+    }
+    let label = ""
+    let last_hold = hold
+    if f.chosen() is .Some(o) {
+        if o.needs_words && f.words.is_empty() { return .Locked { why: "Hold the grip and say why" } }
+        // T3 wants a right for it that a headset never gets.
+        if o.project_wide { return .Locked { why: "Only possible on another device" } }
+        label = o.label.clone()
+        if (f.ask.kind is .Queued) && o.id == "cancel" { last_hold = true }
+        if !is_no(o.id) && last_hold && !sheet.read { return .Locked { why: "Scroll to the end first" } }
+    } else if f.ask.kind is .Plan {
+        if !sheet.read { return .Locked { why: "Scroll to the end first" } }
+        label = if f.words.is_empty() { "Build this plan" } else { "Build it, with your words" }
+    } else {
+        if !f.options.is_empty() { return .Locked { why: "Choose first" } }
+        if f.words.is_empty() { return .Locked { why: "Hold the grip and say it" } }
+        label = "Send the answer"
+    }
+    .Ready { label, hold: last_hold }
+}
+
+/// What can be done about a thread now, what waits longest first.
+pub fn State.actions(s: State, k: Key) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let last: Vec<Action> = []
+    let can = s.barred(k).is_none() && s.is_live(k.env) && s.is_present(k)
+    if can { for list in [k.clone(), k.machine()] { for a in s.asks_of(list) {
+        if !(a.state is .Pending) || (list.id.is_empty() && a.owner != k.id) { continue }
+        if is_answering(s, k, a.id) { continue }
+        if a.can_answer || a.can_decline {
+            let it: Action = .Answer { list: list.clone(), ask: a.id.clone(), title: a.title.clone() }
+            if a.kind is .Queued { last.push(move it) } else { out.push(move it) }
+        }
+        if a.can_dismiss { last.push(.Dismiss { list: list.clone(), ask: a.id.clone(), title: a.title.clone() }) }
+    } } }
+    if s.draft_index(k).is_some() { out.push(.Draft) }
+    let run = s.run_of(k)
+    if can && !run.is_empty() && !s.is_under_way(k, .Stop { run: run.clone() }) { out.push(.Stop { run }) }
+    for a in last { out.push(a.clone()) }
+    out
+}
+
+// Opening and closing
+
+/// Something else stands in the centre: presses there are dead for a moment.
+priv fn show_page(mut s: State, thread: Key, move page: Page, now_ms: i64) {
+    s.sheet = .Some(Sheet { thread: thread.clone(), page })
+    s.centre_ms = now_ms
+}
+
+/// Closes the sheet. Answers put together so far wait for the same request to be opened again.
+priv fn close_sheet(mut s: State, now_ms: i64) {
+    let .Some(old) = s.sheet.clone() else { return }
+    s.sheet = .None
+    s.centre_ms = now_ms
+    if old.page is .Ask { form } {
+        if form.picks.any({ p => !p.values.is_empty() || !p.words.is_empty() }) || !form.words.is_empty() {
+            keep_said(mut s)
+            s.aside = .Some(old)
+        }
+    }
+}
+
+/// The words of an answer that is given up become a draft of its thread.
+priv fn keep_said(mut s: State) {
+    if s.aside.clone() is .Some(old) {
+        s.aside = .None
+        if !old.said().is_empty() { add_draft(mut s, old.thread, "", old.said(), false) }
+    }
+}
+
+/// A press on the reader: does the one thing there is to do, or asks which.
+priv fn act_on(mut s: State, k: Key, now_ms: i64, mut out: Vec<Effect>) {
+    let all = s.actions(k)
+    if all.is_empty() {
+        let wants = s.asks_shown(k).any({ a => a.state is .Pending }) || !s.run_of(k).is_empty()
+        if wants && s.barred(k) is .Some(why) { refuse(mut s, .NotAllowed { why }, now_ms, mut out) } else { out.push(.Haptic { pulse: .Refuse }) }
+        return
+    }
+    if all.len() == 1 { take_action(mut s, k, all[0], now_ms, mut out) } else {
+        show_page(mut s, k, .Menu { actions: all }, now_ms)
+        out.push(.Haptic { pulse: .Confirm })
+    }
+}
+
+priv fn take_action(mut s: State, k: Key, a: Action, now_ms: i64, mut out: Vec<Effect>) {
+    match a {
+        .Draft => { s.sheet = .None; s.centre_ms = now_ms; recall_draft(mut s, k, .Message { queue: false }, now_ms, mut out); return },
+        .Stop { run } => { show_page(mut s, k, .Stop { run: run.clone() }, now_ms) },
+        .Answer { list, ask, .. } => { if !open_ask(mut s, k, list, ask, false, now_ms) { out.push(.Haptic { pulse: .Refuse }); return } },
+        .Dismiss { list, ask, .. } => { if !open_ask(mut s, k, list, ask, true, now_ms) { out.push(.Haptic { pulse: .Refuse }); return } },
+    }
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+priv fn open_ask(mut s: State, k: Key, list: Key, id: str, dismiss: bool, now_ms: i64) -> bool {
+    let all = s.asks_of(list)
+    let .Some(i) = all.find_index({ a => a.id == id }) else { return false }
+    let form = Form.new(list, all[i], dismiss)
+    if !dismiss { if s.aside.clone() is .Some(old) { if old.page is .Ask { form: before } {
+        if before.ask.id == id && before.ask.digest == all[i].digest && old.thread == k {
+            // What was chosen of several answers comes back; what one press decides never does.
+            // An equal digest means equal questions, so the picks fit.
+            form.picks = before.picks.clone()
+            form.words = before.words.clone()
+            s.aside = .None
+        }
+    } } }
+    show_page(mut s, k, .Ask { form }, now_ms)
+    true
+}
+
+/// Where a new thread may be started now: on machines that are there and let us. In an open group, as in T3, only where it
+/// has a thread already.
+priv fn start_places(s: State) -> Vec<StartPlace> {
+    let places: Vec<StartPlace> = []
+    for p in s.projects {
+        if !takes_new(s, p.0) { continue }
+        for x in p.1 { if in_open_group(s, p.0, x.id) { places.push(StartPlace { env: p.0.clone(), project: x.id.clone(), title: x.title.clone() }) } }
+    }
+    places
+}
+
+priv fn takes_new(s: State, env: str) -> bool { s.is_live(env) && s.barred(Key { env: env.clone(), id: "" }).is_none() }
+
+/// Without an open group, everywhere.
+priv fn in_open_group(s: State, env: str, project: str) -> bool {
+    let .Some(g) = s.nav.group else { return true }
+    s.places.any({ p => !p.gone && p.row.group == g && p.env == env && p.row.project == project })
+}
+
+pub fn State.can_start(s: State) -> bool { s.projects.any({ p => takes_new(s, p.0) && p.1.any({ x => in_open_group(s, p.0, x.id) }) }) }
+
+priv fn new_thread(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    if s.live_index().is_some() { out.push(.Haptic { pulse: .Refuse }); return }
+    let places = start_places(s)
+    if places.is_empty() {
+        let detail = if s.nav.group.is_some() { "This group has none that is connected. Go back to all threads and start there." } else { "Add one in T3 on your computer." }
+        refuse(mut s, .Settled { good: false, title: "No project to start in", detail }, now_ms, mut out)
+        return
+    }
+    close_sheet(mut s, now_ms)
+    show_page(mut s, Key { env: "", id: "" }, .Start { places, at: .None, group: s.nav.group.clone() ?? "" }, now_ms)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+// Pressing
+
+priv fn press_sheet(mut s: State, aim: Aim, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(sheet) = s.sheet.clone() else { return }
+    if now_ms - s.centre_ms < DEAD_MS { out.push(.Haptic { pulse: .Refuse }); return }
+    match aim {
+        .Choice { index } => {
+            let i = sheet.first + index
+            if index >= s.on_show() || i >= s.offers().len() { out.push(.Haptic { pulse: .Refuse }); return }
+            choose(mut s, move sheet, i, now_ms, mut out)
+        },
+        .Bar => {
+            // The hand that chose is still coming back.
+            if now_ms - sheet.picked_ms < DEAD_MS { out.push(.Haptic { pulse: .Refuse }); return }
+            match s.bar() {
+                .None | .Locked { .. } => { out.push(.Haptic { pulse: .Refuse }) },
+                .Also { .. } => { start_models(mut s, sheet, now_ms, mut out) },
+                .Ready { hold: true, .. } => {
+                    sheet.holding_ms = .Some(now_ms)
+                    s.sheet = .Some(move sheet)
+                },
+                .Ready { .. } => { confirm(mut s, move sheet, now_ms, mut out) },
+            }
+        },
+        _ => { out.push(.Haptic { pulse: .Refuse }) },
+    }
+}
+
+/// The trigger has been held long enough. The bar must still say the same thing: `mind_sheet` ends the hold if not.
+priv fn held(mut s: State, now_ms: i64, mut out: Vec<Effect>) -> bool {
+    let .Some(sheet) = s.sheet.clone() else { return false }
+    let .Some(since) = sheet.holding_ms else { return false }
+    if now_ms - since < HOLD_MS { return false }
+    sheet.holding_ms = .None
+    s.sheet = .Some(sheet.clone())
+    if s.bar() is .Ready { hold: true, .. } { confirm(mut s, move sheet, now_ms, mut out) } else { out.push(.Haptic { pulse: .Refuse }) }
+    true
+}
+
+priv fn let_go(mut s: State) {
+    if s.sheet.clone() is .Some(sheet) { if sheet.holding_ms.is_some() {
+        sheet.holding_ms = .None
+        s.sheet = .Some(sheet)
+    } }
+}
+
+priv fn choose(mut s: State, move sheet: Sheet, i: u64, now_ms: i64, mut out: Vec<Effect>) {
+    let page = sheet.page.clone()
+    match page {
+        .Menu { actions } => { take_action(mut s, sheet.thread, actions[i], now_ms, mut out); return },
+        .More { .. } | .Models { .. } | .Efforts { .. } | .Later => { choose_steer(mut s, sheet, i, now_ms, mut out); return },
+        .Stop { .. } | .Aside => { return },
+        .Start { places, group, .. } => {
+            let at = places[i].clone()
+            let target = Key { env: at.env.clone(), id: "" }
+            if s.draft_in(target, at.project).is_some() {
+                s.sheet = .None
+                s.centre_ms = now_ms
+                recall_draft(mut s, target, launch_goal(s, at, group, .None), now_ms, mut out)
+                return
+            }
+            sheet.page = .Start { places: places.clone(), at: .Some(i), group: group.clone() }
+        },
+        .Ask { form } => {
+            let f = form.clone()
+            if f.question() is .Some(q) {
+                let id = q.options[i].id.clone()
+                if !q.multi { f.picks[f.at] = Pick { values: [id] } }
+                else if f.picks[f.at].values.contains(id) { f.picks[f.at].values.retain({ v => v != id }) }
+                else { f.picks[f.at].values.push(id) }
+            } else {
+                f.option = f.options[i].id.clone()
+            }
+            sheet.page = .Ask { form: f }
+        },
+    }
+    sheet.picked_ms = now_ms
+    sheet.holding_ms = .None
+    s.sheet = .Some(sheet)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+/// The bar was pressed, or held, while it was ready.
+priv fn confirm(mut s: State, move sheet: Sheet, now_ms: i64, mut out: Vec<Effect>) {
+    let page = sheet.page.clone()
+    match page {
+        .Stop { run } => { depart(mut s, sheet.thread, .Stop { run: run.clone() }, "", .Stop { run: run.clone() }, now_ms, mut out) },
+        .Ask { form: f } => {
+            let n = f.ask.questions.len()
+            if !f.dismiss && n > 1 && f.at < n { go_to(mut s, move sheet, f.at + 1, now_ms); out.push(.Haptic { pulse: .Confirm }); return }
+            let op: Op = if f.dismiss { .Dismiss { ask: f.ask.id.clone(), digest: f.ask.digest.clone() } }
+                else { .Answer {
+                    ask: f.ask.id.clone(), digest: f.ask.digest.clone(), option: f.option.clone(), feedback: f.words.clone(),
+                    answers: [Answered { question: f.ask.questions[i].id.clone(), values: f.picks[i].all() } for i in 0..n if !f.picks[i].all().is_empty()],
+                } }
+            depart(mut s, sheet.thread, .Answer { ask: f.ask.id.clone(), digest: f.ask.digest.clone(), question: "", brief: f.dismiss || (f.ask.kind is .Queued) }, sheet.said(), move op, now_ms, mut out)
+        },
+        _ => {},
+    }
+    close_sheet(mut s, now_ms)
+}
+
+priv fn Pick.all(p: Pick) -> Vec<str> {
+    let all = p.values.clone()
+    if !p.words.is_empty() { all.push(p.words.clone()) }
+    all
+}
+
+priv fn go_to(mut s: State, move sheet: Sheet, at: u64, now_ms: i64) {
+    if sheet.page.clone() is .Ask { form } {
+        let f = form.clone()
+        f.at = at
+        show_page(mut s, sheet.thread, .Ask { form: f }, now_ms)
+    }
+}
+
+/// NEXT and PREV on a sheet: the other choices, then the question before.
+priv fn turn_sheet(mut s: State, forward: bool, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(sheet) = s.sheet.clone() else { return }
+    let step = s.on_show()
+    if forward && sheet.first + step < s.offers().len() { sheet.first += step }
+    else if !forward && sheet.first >= step { sheet.first -= step }
+    else {
+        if sheet.page.clone() is .Ask { form } {
+            if !forward && form.at > 0 { go_to(mut s, move sheet, form.at - 1, now_ms); return }
+            if forward && form.at < form.ask.questions.len() { if s.bar() is .Ready { label: "Next", .. } { go_to(mut s, move sheet, form.at + 1, now_ms); return } }
+        }
+        out.push(.Haptic { pulse: .Refuse })
+        return
+    }
+    sheet.holding_ms = .None
+    s.sheet = .Some(sheet)
+    s.centre_ms = now_ms
+}
+
+// Speaking
+
+priv fn launch_goal(s: State, p: StartPlace, group: str, with: Option<With>) -> Goal { .Launch { project: p.project.clone(), name: p.title.clone(), group: group.clone(), group_name: s.group_name(group) ?? "", with: with.clone() } }
+
+/// What words spoken at the sheet would be for, and whom.
+priv fn sheet_goal(s: State) -> Option<(Key, Goal)> {
+    let .Some(sheet) = s.sheet else { return .None }
+    match sheet.page {
+        .Aside => .Some((sheet.thread.clone(), .Aside)),
+        .Start { places, at, group, with } => {
+            let .Some(i) = at else { return .None }
+            .Some((Key { env: places[i].env.clone(), id: "" }, launch_goal(s, places[i], group, with)))
+        },
+        .Ask { form } => {
+            if !form.takes_words() { return .None }
+            let question = if form.question() is .Some(q) { q.id.clone() } else { "" }
+            .Some((sheet.thread.clone(), .Answer { ask: form.ask.id.clone(), digest: form.ask.digest.clone(), question, brief: false }))
+        },
+        _ => .None,
+    }
+}
+
+/// Puts spoken words where they were meant to go. False if that is not there any more.
+priv fn fill_in(mut s: State, thread: Key, goal: Goal, words: str, now_ms: i64) -> bool {
+    let .Answer { ask, digest, question, .. } = goal else { return false }
+    let .Some(sheet) = s.sheet.clone() else { return false }
+    let page = sheet.page.clone()
+    let .Ask { form } = page else { return false }
+    if sheet.thread != thread || form.ask.id != ask || form.ask.digest != digest { return false }
+    let f = form.clone()
+    if question.is_empty() { f.words = join_text(f.words, words) } else {
+        let .Some(i) = f.ask.questions.find_index({ q => q.id == question }) else { return false }
+        f.picks[i].words = join_text(f.picks[i].words, words)
+        if !f.ask.questions[i].multi { f.picks[i].values.clear() }
+    }
+    sheet.page = .Ask { form: f }
+    // New text on show: nobody has read it yet.
+    sheet.picked_ms = now_ms
+    s.sheet = .Some(sheet)
+    true
+}
+
+// What changed under it
+
+/// After every word from the core: a sheet about something that changed is void, and says so.
+priv fn mind_sheet(mut s: State, now_ms: i64) {
+    if s.sheet.clone() is .Some(sheet) {
+        let page = sheet.page.clone()
+        match page {
+            .Start { .. } | .More { .. } | .Models { .. } | .Efforts { .. } | .Later | .Aside => {},
+            .Stop { run } => {
+                if s.is_live(sheet.thread.env) && s.run_of(sheet.thread) != run {
+                    close_sheet(mut s, now_ms)
+                    say(mut s, .Over { text: "That run has already ended." }, now_ms)
+                }
+            },
+            .Menu { actions } => {
+                // While the machine is away there is nothing to choose, but what is there may come back.
+                if s.is_live(sheet.thread.env) && (s.view is .Live) {
+                    let now = s.actions(sheet.thread)
+                    if now.is_empty() { close_sheet(mut s, now_ms) }
+                    else if now != actions { show_page(mut s, sheet.thread, .Menu { actions: now }, now_ms) }
+                }
+            },
+            .Ask { form } => { mind_form(mut s, move sheet, form, now_ms) },
+        }
+    }
+    if s.aside.clone() is .Some(old) { if old.page is .Ask { form } {
+        // An answer on its way is settled by its own ack.
+        if !s.is_under_way(old.thread, .Answer { ask: form.ask.id.clone(), digest: "", question: "", brief: false }) {
+            if fresh(s, form) is .Some(now) { if !(now.state is .Pending) || now.digest != form.ask.digest { keep_said(mut s) } }
+        }
+    } }
+}
+
+/// The request as the core has it now; `Cancelled` if it is no longer listed, None if the core has not said.
+priv fn fresh(s: State, f: Form) -> Option<Ask> {
+    if !s.is_live(f.list.env) || (!f.list.id.is_empty() && !(s.view is .Live)) { return .None }
+    let .Some(l) = s.asks.find_index({ a => a.thread == f.list }) else { return .None }
+    if s.asks[l].items.find_index({ a => a.id == f.ask.id }) is .Some(i) { return .Some(s.asks[l].items[i].clone()) }
+    .Some(Ask { state: .Cancelled, ..f.ask.clone() })
+}
+
+priv fn mind_form(mut s: State, move sheet: Sheet, f: Form, now_ms: i64) {
+    let .Some(now) = fresh(s, f) else { let_go(mut s); return }
+    let lost = sheet.said()
+    if !(now.state is .Pending) {
+        s.sheet = .None
+        s.centre_ms = now_ms
+        let who = if now.result_by.is_empty() { "" } else { " by ${now.result_by}" }
+        say(mut s, .Over { text: if now.state is .Answered { "It was answered$who." } else { "It no longer waits for an answer." } }, now_ms)
+    } else if now.digest != f.ask.digest {
+        show_page(mut s, sheet.thread, .Ask { form: Form.new(f.list, now, f.dismiss) }, now_ms)
+        say(mut s, .Changed, now_ms)
+    } else {
+        if now.can_answer != f.ask.can_answer || now.can_decline != f.ask.can_decline || now.can_dismiss != f.ask.can_dismiss {
+            let g = f.clone()
+            g.options = options_of(now)
+            g.ask = now
+            g.option = ""
+            show_page(mut s, sheet.thread, .Ask { form: g }, now_ms)
+        }
+        return
+    }
+    if !lost.is_empty() { add_draft(mut s, sheet.thread, "", lost, false) }
+}

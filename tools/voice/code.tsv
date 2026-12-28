@@ -1,0 +1,16 @@
+c01	Why does the celery worker lose its redis connection after the retry?	Why does the Celery worker lose its Redis connection after the retry?	Celery,Redis
+c02	Check celery and redis in the docker compose file before you touch the queue.	Check Celery and Redis in the Docker Compose file before you touch the queue.	Celery,Redis,Docker
+c03	Open voice hex dot blood and move the retry into state dot connect.	Open voice_hex.blood and move the retry into State.connect.	voice_hex.blood
+c04	The bug is in reduce dot blood, not in words dot blood.	The bug is in reduce.blood, not in words.blood.	reduce.blood,words.blood
+c05	Look at core slash source slash session dot t s and tell me what flush does.	Look at core/src/session.ts and tell me what flush does.	core/src/session.ts
+c06	Run git push dash dash force with lease on the branch next slash speak.	Run git push --force-with-lease on the branch next/speak.	--force-with-lease,next/speak
+c07	Rename talk underscore down to start underscore talk and run the tests.	Rename talk_down to start_talk and run the tests.	talk_down,start_talk
+c08	Use pea npm install dash dash frozen lockfile in the docker file.	Use pnpm install --frozen-lockfile in the Dockerfile.	pnpm,--frozen-lockfile
+c09	Does parakeet hear Tailscale, Neo four J and Lang Chain correctly now?	Does Parakeet hear Tailscale, Neo4j and LangChain correctly now?	Parakeet,Tailscale,Neo4j,LangChain
+c10	The web hook handler in stripe webhooks dot p y swallows the signature error.	The webhook handler in stripe_webhooks.py swallows the signature error.	stripe_webhooks.py
+c11	Add a zod schema for the use thread search hook in the next JS app.	Add a Zod schema for the useThreadSearch hook in the Next.js app.	Zod,useThreadSearch,Next.js
+c12	Set hex boost to strong and measure version three point nine point one again.	Set hex boost to strong and measure version 3.9.1 again.	3.9.1
+n01	What is the salary for this job, and does it include dental?	What is the salary for this job, and does it include dental?	
+n02	We slashed the budget, and the dot on the map is wrong.	We slashed the budget, and the dot on the map is wrong.	
+n03	Please dash to the store and read this before you talk down to anyone.	Please dash to the store and read this before you talk down to anyone.	
+n04	I connected the lamp, reduced the words, and he read us the letter in one session.	I connected the lamp, reduced the words, and he read us the letter in one session.	

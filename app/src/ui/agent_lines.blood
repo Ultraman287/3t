@@ -1,0 +1,198 @@
+/// The agents of the open thread as rows: where it comes from, then its agents as a tree, what waits for the person first.
+/// Finished ones are one row under what started them. Pure. docs/NAVIGATION.md, section 4.
+namespace threet.ui
+
+/// One node with what its place in the order needs.
+priv struct Known {
+    /// Index of the node it stands under.
+    parent: Option<u64>,
+    /// Of itself and everything under it: 0 waits for the person, 1 at work, 2 to come, 3 idle, 9 finished.
+    rank: u64,
+    placed: bool,
+}
+
+pub fn agent_lines(s: threet.model.State, unfolded: Vec<LineOf>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let t: view threet.model.Tree = s.nav.tree
+    if t.lineage is .Some(l) { origin_lines(s, l, mut out) }
+    let old = if s.open is .Some(k) { !s.is_live(k.env) } else { true } || (t.state is .Cached)
+    let known = known_of(t.nodes)
+    let origins = out.len()
+    level(s, t.nodes, mut known, .None, 0, old, unfolded, mut out)
+    // What a circle keeps from the top still has a row.
+    for i in 0..t.nodes.len() { if !known[i].placed && known[i].rank == 9 { known[i].placed = true } }
+    if out.len() > origins && out[origins].eyebrow.is_empty() { out[origins].eyebrow = "Agents" }
+    if t.over_limit > 0 { out.push(note("${t.over_limit} more finished")) }
+    match t.state {
+        .Loading => out.push(note(if t.nodes.is_empty() { "Loading the agents" } else { "Loading the finished ones" }))
+        .Failed => out.push(Line { of: .Note { text: "failed" }, press: .Retry, title: "Finished ones could not be loaded", text: if t.text.is_empty() { "Press to try again" } else { "${one_line(t.text)}. Press to try again" } })
+        _ => {}
+    }
+    if t.nodes.is_empty() && (t.state is .Live) { out.push(note("It started no agents")) }
+    out
+}
+
+priv fn origin_lines(s: threet.model.State, l: threet.model.Lineage, mut out: Vec<Line>) {
+    for i in 0..l.up.len() {
+        // How the next one down, or the open one, came from it.
+        let rel = if i + 1 < l.up.len() { l.up[i + 1].rel } else { l.rel }
+        let eyebrow = if i == 0 && l.up_cut { "Comes from, with more above" } else if i == 0 && l.up.len() > 1 { "Comes from" } else { from_word(rel) }
+        out.push(origin_line(s, l.up[i], if i == 0 || (rel is .Delegated | .Fork | .Moved | .SideChat) { eyebrow } else { "" }, i))
+    }
+    if l.from is .Some(a) { out.push(origin_line(s, a, from_word(if a.rel is .Other { l.rel } else { a.rel }), 0)) }
+}
+
+priv fn from_word(r: threet.model.Rel) -> str { match r { .Fork => "Forked from", .Moved => "Moved from", .Delegated => "Delegated by", .SideChat => "Side chat of", _ => "Comes from" } }
+
+priv fn origin_line(s: threet.model.State, a: threet.model.Ancestor, eyebrow: str, depth: u64) -> Line {
+    let machine = machine_of(s, a.thread.env, a.machine)
+    let row = s.row_of(a.thread)
+    let (mood, text) = if row is .Some(r) { (mood_of(r.status, r.unread), row_word(r)) } else { (Mood.Quiet, "") }
+    Line {
+        of: .Above { thread: a.thread.clone() }, press: if a.opens { .Open } else { .Nothing }, refusal: if a.opens { "" } else { bar_words(.NotPaired, machine) },
+        depth, eyebrow: eyebrow.clone(), mood, title: if a.title.is_empty() { "A thread without a name" } else { one_line(a.title) }, text, right: machine_beside(s, a.thread.env, machine),
+    }
+}
+
+priv fn machine_of(s: threet.model.State, env: str, given: str) -> str { if !given.is_empty() { given.clone() } else if env.is_empty() { "" } else { s.env_name(env) } }
+
+/// Only when it is another than that of the open thread.
+priv fn machine_beside(s: threet.model.State, env: str, name: str) -> str { if s.open is .Some(k) { if k.env == env || env.is_empty() { return "" } }; name.clone() }
+
+priv fn own_rank(n: threet.model.Node) -> u64 {
+    if n.asks() { return 0 }
+    match n.state { .Running | .Waiting => 1, .Pending => 2, .Idle => 3, _ => 9 }
+}
+
+priv fn known_of(nodes: [threet.model.Node]) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for n in nodes {
+        let parent = if n.under.is_empty() || n.under == n.id { Option<u64>.None } else { nodes.find_index({ x => x.id == n.under }) }
+        out.push(Known { parent, rank: own_rank(n), placed: false })
+    }
+    // A circle hangs from nothing, so nobody would see it: its first member goes to the top.
+    for i in 0..out.len() {
+        let at = out[i].parent
+        let steps: u64 = 0
+        while at is .Some(p) && steps <= out.len() { at = out[p].parent; steps += 1 }
+        if steps > out.len() { out[i].parent = .None }
+    }
+    // Whoever has someone at work under them is at work.
+    for i in 0..out.len() {
+        let rank = out[i].rank
+        let at = out[i].parent
+        while at is .Some(p) {
+            if rank < out[p].rank { out[p].rank = rank }
+            at = out[p].parent
+        }
+    }
+    out
+}
+
+/// Agents, then side chats, then forks.
+priv fn family(k: threet.model.NodeKind) -> u64 { match k { .SideChat => 1, .Fork => 2, _ => 0 } }
+
+priv const QUEUE: u64 = 3
+
+priv fn level(s: threet.model.State, nodes: [threet.model.Node], mut known: Vec<Known>, under: Option<u64>, depth: u64, old: bool, unfolded: Vec<LineOf>, mut out: Vec<Line>) {
+    let here: Vec<u64> = [i for i in 0..nodes.len if known[i].parent == under && !known[i].placed]
+    here.sort_by({ a, b => {
+        let kind = family(nodes[a].kind).cmp(family(nodes[b].kind))
+        if kind != .Equal { return kind }
+        let rank = known[a].rank.cmp(known[b].rank)
+        if rank != .Equal { return rank }
+        nodes[a].order.cmp(nodes[b].order)
+    } })
+    let done: Vec<u64> = [i for i in here if known[i].rank == 9]
+    let coming: Vec<u64> = [i for i in here if known[i].rank == 2]
+    // A long queue says little by its names.
+    let queue = coming.len() > QUEUE
+    let queued = false
+    let told = done.is_empty()
+    let last_family: u64 = 0
+    let phase = ""
+    for i in here {
+        if known[i].rank == 9 { continue }
+        if queue && known[i].rank == 2 {
+            if !queued { queued = true; folded(s, nodes, mut known, .Coming { under: id_of(nodes, under) }, "${coming.len()} to come", .Waiting, coming, depth, old, unfolded, mut out) }
+            continue
+        }
+        let f = family(nodes[i].kind)
+        if f > 0 && !told { told = true; finished(s, nodes, mut known, under, done, depth, old, unfolded, mut out) }
+        let eyebrow = if depth == 0 && f > last_family { if f == 1 { "Side chats" } else { "Forks" } } else if nodes[i].phase != phase { nodes[i].phase.clone() } else { "" }
+        last_family = f
+        phase = nodes[i].phase.clone()
+        known[i].placed = true
+        out.push(node_line(s, nodes[i], depth, eyebrow, old))
+        level(s, nodes, mut known, .Some(i), depth + 1, old, unfolded, mut out)
+    }
+    if !told { finished(s, nodes, mut known, under, done, depth, old, unfolded, mut out) }
+}
+
+/// One row for all that finished under a node, and the rows themselves when it is unfolded.
+priv fn finished(s: threet.model.State, nodes: [threet.model.Node], mut known: Vec<Known>, under: Option<u64>, done: Vec<u64>, depth: u64, old: bool, unfolded: Vec<LineOf>, mut out: Vec<Line>) {
+    let good: u64 = 0
+    let bad: u64 = 0
+    for i in done { if nodes[i].state is .Failed { bad += 1 } else if nodes[i].state is .Done { good += 1 } }
+    let rest = done.len() - good - bad
+    let parts: Vec<str> = []
+    if good > 0 { parts.push("$good done") }
+    if bad > 0 { parts.push("$bad failed") }
+    if rest > 0 { parts.push("$rest stopped") }
+    folded(s, nodes, mut known, .Finished { under: id_of(nodes, under) }, std.text.join(parts, ", "), if bad > 0 { .Failed } else { .Done }, done, depth, old, unfolded, mut out)
+}
+
+priv fn id_of(nodes: [threet.model.Node], i: Option<u64>) -> str { if i is .Some(u) { nodes[u].id.clone() } else { "" } }
+
+/// One row for several nodes, and they themselves under it when it is unfolded.
+priv fn folded(s: threet.model.State, nodes: [threet.model.Node], mut known: Vec<Known>, of: LineOf, title: str, mood: Mood, which: Vec<u64>, depth: u64, old: bool, unfolded: Vec<LineOf>, mut out: Vec<Line>) {
+    let open = unfolded.contains(of)
+    out.push(Line { of: of.clone(), press: if open { .Fold } else { .Unfold }, depth, mood, title: title.clone(), old })
+    for i in which {
+        known[i].placed = true
+        if !open { continue }
+        out.push(node_line(s, nodes[i], depth + 1, "", old))
+        level(s, nodes, mut known, .Some(i), depth + 2, old, unfolded, mut out)
+    }
+}
+
+priv fn node_mood(n: threet.model.Node) -> Mood {
+    if n.asks() { return .NeedsYou }
+    match n.state { .Running => .Busy, .Waiting | .Pending => .Waiting, .Done => .Done, .Failed => .Failed, .Cancelled | .Interrupted => .Away, .Idle => .Quiet }
+}
+
+priv fn waits_words(n: threet.model.Node) -> str {
+    let word = match n.waits { .Nothing => "", .Approval => "Waits for approval", .Input => "Asks", .Action => "Needs you elsewhere", .Request => "Has a request", .Agents => "Waits for its agents", .Tasks => "Waits for a task", .Thread => "Waits for another thread", .Other => "Waits" }
+    if word.is_empty() { "" } else if n.waits_text.is_empty() { word } else { "$word: ${one_line(n.waits_text)}" }
+}
+
+/// Why something cannot be opened. `machine` is where it is.
+priv fn bar_words(why: threet.model.Bar, machine: str) -> str {
+    match why {
+        .NotPaired => "On ${if machine.is_empty() { "a machine" } else { machine }}, which this headset does not know."
+        .NoThread => "It has no thread of its own."
+        .Provider => "It lives inside the provider's session."
+        _ => "It cannot be opened here."
+    }
+}
+
+priv fn node_line(s: threet.model.State, n: threet.model.Node, depth: u64, eyebrow: str, old: bool) -> Line {
+    let env = if n.thread is .Some(k) { k.env.clone() } else { "" }
+    let machine = machine_of(s, env, n.machine)
+    let away = machine_beside(s, env, machine)
+    let waits = waits_words(n)
+    let does = if !waits.is_empty() { waits } else if !n.text.is_empty() { one_line(n.text) } else { match n.state { .Pending => "Not started", .Cancelled => "Cancelled", .Interrupted => "Interrupted", _ => "" } }
+    let agents = if n.agents > 0 && n.waits != .Agents { count_of(n.agents, "agent") } else { "" }
+    let model = std.text.trim("${n.provider} ${n.model}")
+    // The model is the least of it, so it goes where the words end.
+    let words = if n.asks() { does } else { facts([model, does, agents]) }
+    let bar = if n.opens { "" } else { bar_words(n.why, machine) }
+    let text = if words.is_empty() { bar.clone() } else { words }
+    Line {
+        of: .Agent { id: n.id.clone() }, press: if n.opens { .Open } else { .Nothing }, refusal: bar, depth, mood: node_mood(n), eyebrow: eyebrow.clone(),
+        title: if n.title.is_empty() { "An agent without a name" } else { one_line(n.title) },
+        text: move text,
+        right: if !away.is_empty() { away } else if !n.opens { "Cannot open" } else if !n.talks { "Read only" } else { "" },
+        since_ms: n.since_ms, until_ms: n.ended_ms, old: old && !n.state.is_over(),
+    }
+}

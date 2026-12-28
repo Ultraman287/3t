@@ -1,0 +1,276 @@
+/// Drives threet.voice_hex the way the app does. See run.sh.
+namespace threet.hexcheck
+
+fn show(e: threet.voice_hex.Event) -> str {
+    match e {
+        .Starting => "starting"
+        .Missing { why } => "missing: $why"
+        .Ready { .. } => "ready"
+        .Transcript { utterance_id, text, .. } => "$utterance_id: $text"
+        .Failed { utterance_id, reason } => "$utterance_id! $reason"
+    }
+}
+
+struct Seen { bad: u64 }
+
+fn check(mut seen: Seen, ok: bool, what: str) needs { std.sys.Stdio } {
+    if !ok { seen.bad += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+}
+
+fn expect(events: std.sync.Channel<threet.voice_hex.Event>, mut seen: Seen, want: str, max_ms: u64) needs { std.sys.Stdio } {
+    let t = std.perf.now_ns()
+    let got = "starting"
+    // A start is only mentioned; what follows it counts.
+    while got == "starting" { got = match events.recv_timeout(max_ms * 1_000_000) { .Ok(e) => show(e), .Err(_) => "(nothing)" } }
+    check(mut seen, got == want, "${(std.perf.now_ns() - t) / 1_000_000} ms  $got${if got == want { "" } else { "   wanted $want" }}")
+}
+
+fn tone(kind: u8, bytes: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..bytes { v.push(kind) }
+    v
+}
+
+/// A 16 kHz mono s16 WAV whose sample bytes are all `kind`.
+fn wav(path: str, kind: u8, bytes: u64) needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le((36 + bytes).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(16_000)
+    b.push_u32_le(32_000)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(bytes.to_u32())
+    b.push_bytes(tone(kind, bytes))
+    let v: Vec<u8> = []
+    for x in b.view_of() { v.push(x) }
+    try { std.sys.Fs.write(path, v)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn say(commands: std.sync.Channel<threet.voice_hex.Command>, dir: str, id: str, kind: u8) needs { std.sys.Fs } {
+    wav("$dir/$id.wav", kind, 32_000)
+    let _ = commands.send(.Transcribe { utterance_id: id.clone(), wav: "$dir/$id.wav" })
+}
+
+fn config(dir: str, engine: str) -> threet.voice_hex.Config {
+    let cfg = threet.voice_hex.Config.new("/nowhere", dir)
+    cfg.discovery = "$dir/api.json"
+    cfg.engine = engine.clone()
+    cfg.timeout_ms = 1500
+    cfg
+}
+
+fn failures(dir: str, engine: str) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let seen = Seen { bad: 0 }
+    let cfg = config(dir, engine)
+    let commands: std.sync.Channel<threet.voice_hex.Command> = std.sync.Channel.new(64)
+    let events: std.sync.Channel<threet.voice_hex.Event> = std.sync.Channel.new(64)
+    let partials: std.sync.Channel<threet.voice_hex.Partial> = std.sync.Channel.new(64)
+    let sink = events.sink()
+    let words = partials.sink()
+    scope {
+        let t = fork { threet.voice_hex.run_live(cfg, commands, sink, words) }
+        say(commands, dir, "early", 'w')
+        std.sys.Stdio.eprintln("-- a recording that is ready before Hex waits for it")
+        expect(events, mut seen, "ready", 2000)
+        expect(events, mut seen, "early: words 32000 é", 500)
+        say(commands, dir, "a", 'w')
+        expect(events, mut seen, "a: words 32000 é", 300)
+        std.sys.Stdio.eprintln("-- cancel b in flight; its late text must not appear, c must")
+        say(commands, dir, "b", 's')
+        say(commands, dir, "c", 'w')
+        std.sys.Clock.sleep(std.time.millis(100))
+        let _ = commands.send(.Cancel { utterance_id: "b" })
+        expect(events, mut seen, "b! Reason.Cancelled", 60)
+        expect(events, mut seen, "c: words 32000 é", 700)
+        let _ = commands.send(.Cancel { utterance_id: "b" })
+        say(commands, dir, "d", 'n')
+        expect(events, mut seen, "d! Reason.NoSpeech", 300)
+        say(commands, dir, "x", 'x')
+        expect(events, mut seen, "x! Reason.BadRecording", 500)
+        std.sys.Stdio.eprintln("-- files that are missing, empty, or no WAV")
+        let _ = commands.send(.Transcribe { utterance_id: "m", wav: "$dir/none.wav" })
+        expect(events, mut seen, "m! Reason.BadRecording", 100)
+        wav("$dir/zero.wav", 'w', 0)
+        let _ = commands.send(.Transcribe { utterance_id: "z", wav: "$dir/zero.wav" })
+        expect(events, mut seen, "z! Reason.NoSpeech", 100)
+        try { std.sys.Fs.write("$dir/junk.wav", tone('q', 5000))? } catch { std.sys.IoError { .. } => () }
+        let _ = commands.send(.Transcribe { utterance_id: "q", wav: "$dir/junk.wav" })
+        expect(events, mut seen, "q! Reason.BadRecording", 100)
+        std.sys.Stdio.eprintln("-- Hex never answers, drops the line, or talks rubbish")
+        say(commands, dir, "h", 'h')
+        expect(events, mut seen, "h! Reason.TimedOut", 1700)
+        say(commands, dir, "r", 'r')
+        expect(events, mut seen, "r! Reason.BadRecording", 700)
+        say(commands, dir, "g", 'g')
+        expect(events, mut seen, "g! Reason.BadRecording", 500)
+        std.sys.Stdio.eprintln("-- Hex dies: it is started again and nothing is lost")
+        say(commands, dir, "k", 'k')
+        say(commands, dir, "l", 'w')
+        expect(events, mut seen, "ready", 1400)
+        expect(events, mut seen, "k: words 32000 é", 300)
+        expect(events, mut seen, "l: words 32000 é", 300)
+
+        std.sys.Stdio.eprintln("-- live words while recording; the WAV has 200 ms that were never sent")
+        loop { if partials.try_recv() is .Err(_) { break } }
+        for _ in 0..8 {
+            let _ = commands.send(.Audio { utterance_id: "live", pcm: tone('w', 6400) })
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        let shown: Vec<str> = []
+        loop {
+            let next = partials.try_recv()
+            if move next is .Ok(p) { shown.push("${p.utterance_id}: ${p.text}") } else { break }
+        }
+        check(mut seen, shown.len() == 3 && shown[2] == "live: half \"3 secs", "partials $shown")
+        wav("$dir/live.wav", 'w', 57_600)
+        let _ = commands.send(.Transcribe { utterance_id: "live", wav: "$dir/live.wav" })
+        expect(events, mut seen, "live: words 57600 é", 200)
+        std.sys.Stdio.eprintln("-- the sent samples were not what the WAV holds: the WAV wins")
+        let _ = commands.send(.Audio { utterance_id: "odd", pcm: tone('n', 16_000) })
+        std.sys.Clock.sleep(std.time.millis(100))
+        wav("$dir/odd.wav", 'w', 32_000)
+        let _ = commands.send(.Transcribe { utterance_id: "odd", wav: "$dir/odd.wav" })
+        expect(events, mut seen, "odd: words 32000 é", 300)
+        std.sys.Stdio.eprintln("-- a dropped recording gets no answer and does not hold up the next")
+        let _ = commands.send(.Audio { utterance_id: "gone", pcm: tone('w', 16_000) })
+        std.sys.Clock.sleep(std.time.millis(60))
+        say(commands, dir, "next", 'w')
+        expect(events, mut seen, "next: words 32000 é", 300)
+        let _ = commands.send(.Cancel { utterance_id: "gone" })
+        expect(events, mut seen, "(nothing)", 100)
+        std.sys.Stdio.eprintln("-- without a file, the sent samples are the recording")
+        let _ = commands.send(.Audio { utterance_id: "ram", pcm: tone('w', 1000) })
+        let _ = commands.send(.Transcribe { utterance_id: "ram", wav: "" })
+        expect(events, mut seen, "ram: words 1000 é", 200)
+
+        say(commands, dir, "i", 's')
+        let _ = commands.send(.Quit)
+        expect(events, mut seen, "i! Reason.Cancelled", 500)
+        std.tasks.Task.join_ok(move t)
+        for f in ["early", "a", "b", "c", "d", "x", "zero", "junk", "h", "r", "g", "k", "l", "live", "odd", "next", "i"] {
+            if std.sys.Fs.exists("$dir/$f.wav") ?? true { check(mut seen, false, "$f.wav was left behind") }
+        }
+
+        std.sys.Stdio.eprintln("-- an engine that cannot start")
+        try { std.sys.Fs.write("$dir/broken", [])? } catch { std.sys.IoError { .. } => () }
+        let t2 = fork { threet.voice_hex.run(cfg, commands, sink) }
+        say(commands, dir, "u", 'w')
+        expect(events, mut seen, "u! Reason.Unavailable", 1200)
+        expect(events, mut seen, "missing: Dictation keeps failing", 100)
+        std.sys.Stdio.eprintln("-- it works again: a new recording does not wait for the next quiet attempt")
+        try { std.sys.Fs.remove("$dir/broken")? } catch { std.sys.IoError { .. } => () }
+        say(commands, dir, "v", 'w')
+        expect(events, mut seen, "ready", 1500)
+        expect(events, mut seen, "v: words 32000 é", 300)
+        let _ = commands.send(.Quit)
+        std.tasks.Task.join_ok(move t2)
+        std.sys.Stdio.eprintln("-- Hex is not installed")
+        try { std.sys.Fs.write("$dir/absent", [])? } catch { std.sys.IoError { .. } => () }
+        let t3 = fork { threet.voice_hex.run(cfg, commands, sink) }
+        expect(events, mut seen, "missing: It is not installed. Run hex.sh install on the headset", 1200)
+        commands.close()
+        std.tasks.Task.join_ok(move t3)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Sink.release(move words)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move partials)
+    seen.bad
+}
+
+/// Real Hex. `live` sends each WAV in real time, 100 ms at a time; otherwise Hex gets it whole.
+fn speech(home: str, engine: str, dir: str, src: Vec<str>, live: bool) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let seen = Seen { bad: 0 }
+    let cfg = threet.voice_hex.Config.new(home, dir)
+    cfg.engine = engine.clone()
+    let commands: std.sync.Channel<threet.voice_hex.Command> = std.sync.Channel.new(64)
+    let events: std.sync.Channel<threet.voice_hex.Event> = std.sync.Channel.new(64)
+    let partials: std.sync.Channel<threet.voice_hex.Partial> = std.sync.Channel.new(256)
+    let sink = events.sink()
+    let words = partials.sink()
+    let took: Vec<u64> = []
+    scope {
+        let t = fork { threet.voice_hex.run_live(cfg, commands, sink, words) }
+        match events.recv_timeout(30_000_000_000) {
+            .Ok(.Starting) => match events.recv_timeout(30_000_000_000) {
+                .Ok(.Ready { load_ms }) => std.sys.Stdio.eprintln("ready in $load_ms ms")
+                _ => check(mut seen, false, "no ready")
+            }
+            _ => check(mut seen, false, "no ready")
+        }
+        for k in 0..src.len() {
+            let path = cfg.wav_path(k)
+            let id = "u$k"
+            let b = std.bytes.Bytes.from_vec(try { std.sys.Fs.read(src[k])? } catch { std.sys.IoError { .. } => [] })
+            if b.len() < 44 { check(mut seen, false, "cannot read ${src[k]}"); continue }
+            try { let _ = std.sys.Fs.copy_file(src[k], path)? } catch { _ => check(mut seen, false, "cannot copy") }
+            let first: u64 = 0
+            let count: u64 = 0
+            let began = std.perf.now_ns()
+            if live {
+                let i: u64 = 44
+                while i < b.len() {
+                    let pcm: Vec<u8> = []
+                    for x in b.view_range(i, std.num.min(i + 3200, b.len())) { pcm.push(x) }
+                    i += 3200
+                    let due = began + (i - 44) / 32 * 1_000_000
+                    let now = std.perf.now_ns()
+                    if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+                    let _ = commands.send(.Audio { utterance_id: id.clone(), pcm })
+                    loop {
+                        if move partials.try_recv() is .Ok(p) {
+                            if p.utterance_id == id { count += 1; if first == 0 { first = (std.perf.now_ns() - began) / 1_000_000 } }
+                        } else { break }
+                    }
+                }
+            }
+            let a = std.perf.now_ns()
+            let _ = commands.send(.Transcribe { utterance_id: id.clone(), wav: path.clone() })
+            match events.recv_timeout(20_000_000_000) {
+                .Ok(.Transcript { utterance_id, text, audio_ms, .. }) => {
+                    let ms = (std.perf.now_ns() - a) / 1_000_000
+                    took.push(ms)
+                    if utterance_id != id { check(mut seen, false, "answer for $utterance_id") }
+                    std.sys.Stdio.eprintln("$audio_ms ms audio, final after $ms ms${if live { ", $count partials, first at $first ms" } else { "" }}: $text")
+                }
+                .Ok(e) => check(mut seen, false, show(e))
+                .Err(_) => check(mut seen, false, "nothing")
+            }
+            if std.sys.Fs.exists(path) ?? true { check(mut seen, false, "$path was left behind") }
+        }
+        let _ = commands.send(.Quit)
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Sink.release(move words)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move partials)
+    let total: u64 = 0
+    let worst: u64 = 0
+    for ms in took { total += ms; worst = std.num.max(worst, ms) }
+    if took.len() > 0 { std.sys.Stdio.eprintln("${took.len()} clips, mean ${total / took.len()} ms, worst $worst ms") }
+    seen.bad
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let bad: u64 = if args.len() == 3 && args[0] == "fake" { failures(args[1], args[2]) }
+            else if args.len() >= 5 && (args[0] == "whole" || args[0] == "live") {
+                let src: Vec<str> = []
+                for i in 4..args.len() { src.push(args[i].clone()) }
+                speech(args[1], args[2], args[3], src, args[0] == "live")
+            } else { std.sys.Stdio.eprintln("usage: fake DIR ENGINE | whole|live HOME ENGINE DIR WAV..."); 1 }
+        std.sys.Stdio.eprintln(if bad == 0 { "ok" } else { "FAILED $bad" })
+        if bad == 0 { 0 } else { 1 }
+    }
+}

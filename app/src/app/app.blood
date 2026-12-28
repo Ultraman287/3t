@@ -1,0 +1,402 @@
+/// The frame loop: input and events in, effects and panels out. It never waits except in `tx.poll`.
+namespace threet.app
+
+/// The channels to the other threads.
+///
+///     events   net, store -> app       heard    voice -> app
+///     commands app -> net              jobs     app -> store, which passes actions on to net
+///     speak    app -> voice
+pub struct App {
+    priv s: threet.model.State
+    priv eye: threet.targeting.Engine
+    priv ui: threet.ui.Ui
+    priv mic: Dictation
+    /// Events not applied yet, oldest first.
+    priv todo: Vec<threet.model.Event>
+    priv effects: Vec<threet.model.Effect>
+    /// The state changed in a way that must survive a restart.
+    priv unsaved: bool
+    priv now_ns: i64
+    priv last_ns: i64
+    // What the engine was last told.
+    /// `State.places_key` of the places it knows.
+    priv page: u64
+    /// `Ui.regions_key` of the regions it has, and whether they are the pairing keys.
+    priv regions: u64
+    priv typing: bool
+    priv head_only: bool
+    /// The cards to offer while the app asks who the words are for.
+    priv maybe: (i32, i32)
+    /// A look that opened a thread. Staying with the thread proves it was meant.
+    priv opened: Option<Opened>
+    priv battery: f32
+    priv battery_at_ns: i64
+    /// A pairing link given at the start. It goes to the core as soon as there is one, and is forgotten.
+    priv link: Option<str>
+    /// The headset was taken off, or the app stood still: the core should look at its connections.
+    priv away: bool
+    /// Since when PREV has been held on the first page. 0: it is not, or it has done its work.
+    priv prev_since_ns: i64
+    priv hand: Hand
+    priv pages: Pages
+    /// Where pictures wait that go with messages, and how many there have been.
+    pub pictures_in: str
+    priv pictures: u64
+}
+
+@derive(Copy)
+priv struct Opened { lock: threet.targeting.Lock, reader_open_ns: i64 }
+
+/// A thread that stays open this long was the one that was meant.
+priv const MEANT_NS: i64 = 4_000_000_000
+/// Network events applied in one frame at most; the rest wait in their channel.
+priv const EVENTS: u64 = 48
+priv const EVENTS_NS: u64 = 700_000
+/// Holding PREV this long on the first page lays the cards out by attention.
+priv const ARRANGE_NS: i64 = 1_000_000_000
+/// No frame for this long means that the headset slept.
+priv const SLEPT_NS: i64 = 5_000_000_000
+/// Pixels per second at full stick.
+priv const SCROLL: f32 = 1_600.0
+
+pub fn App.new(move s: threet.model.State, bias: threet.targeting.Deg, move mic: Dictation, link: Option<str>) -> App needs { threet.tx.Raw } fails { threet.tx.Error } {
+    let eye = threet.targeting.Engine.new(threet.targeting.Config {}, threet.targeting.default_regions(false))
+    eye.bias = bias
+    App {
+        s: move s, eye: move eye, ui: threet.ui.Ui.new()?, mic: move mic,
+        todo: [], effects: [], unsaved: false, now_ns: 0, last_ns: 0,
+        page: 0, regions: 0, typing: false, head_only: false, maybe: (-1, -1), opened: .None, battery: -1.0, battery_at_ns: 0,
+        link: link.clone(), away: false, prev_since_ns: 0, hand: Hand {}, pages: Pages {}, pictures_in: "", pictures: 0,
+    }
+}
+
+/// tx_input as the targeting module and its traces want it.
+pub fn eye_frame(i: threet.tx.Input, press: bool) -> threet.targeting.Frame {
+    threet.targeting.Frame {
+        now_ns: i.now_ns, display_ns: i.time_ns, gaze_ns: i.gaze_time_ns,
+        head_valid: i.has(threet.tx.HEAD), gaze_valid: i.has(threet.tx.GAZE), press,
+        head: ray(i.head), gaze: ray(i.gaze),
+    }
+}
+
+priv fn ray(p: threet.tx.Pose) -> threet.targeting.Ray {
+    threet.targeting.Ray { px: p.px, py: p.py, pz: p.pz, qx: p.qx, qy: p.qy, qz: p.qz, qw: p.qw }
+}
+
+/// What a press is about. A place that is neither a card nor in the centre is nothing: the pairing button takes no words.
+priv fn aim_of(l: threet.targeting.Lock) -> threet.model.Aim {
+    match l {
+        .Target { slot, .. } => {
+            if threet.ui.aim_at(slot) is .Some(a) { return a }
+            if slot == threet.targeting.READER_SLOT { .Reader } else if is_card(slot) { .Slot { index: slot.to_u64() } } else { .Nothing }
+        },
+        .Ask { why, .. } => if why is .NoCard { .Nothing } else { .Ambiguous },
+    }
+}
+
+priv fn is_card(slot: i32) -> bool { slot >= 0 && slot.to_u64() < threet.model.SLOTS }
+
+/// Words spoken at a sheet are for the sheet, wherever on it one looks. A look between two of its choices is clear enough.
+priv fn talk_aim(l: threet.targeting.Lock, sheet: bool) -> threet.model.Aim {
+    if sheet { if l is .Ask { why: .Contested | .NearEdge | .NotShown, best, second } { if best >= 0 && second >= 0 && !is_card(best) && !is_card(second) { return .Reader } } }
+    aim_of(l)
+}
+
+priv fn App.now_ms(a: App) -> i64 { a.now_ns / 1_000_000 }
+
+/// One frame, between `tx.poll` and `tx.submit`.
+pub fn App.frame(mut a: App, i: threet.tx.Input, state: threet.tx.State,
+    events: std.sync.Channel<threet.model.FromNet>, heard: std.sync.Channel<threet.voice_hex.Event>,
+    commands: std.sync.Channel<threet.model.ToCore>, jobs: std.sync.Channel<Job>, speak: std.sync.Channel<threet.voice_hex.Command>)
+    needs { threet.tx.Raw, threet.web.Raw, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    a.now_ns = i.now_ns
+    a.take_events(events, heard)
+    a.greet_core(state)
+    a.mic.poll(a.now_ns, speak, mut a.todo)
+    a.settle(commands, jobs, speak)
+
+    // Where the person looks, and what they pressed.
+    let f = eye_frame(i, false)
+    let seen = a.eye.step(f.input())
+    let wall_ms = std.time.wall_ns() / 1_000_000
+    if a.ui.viewer.is_some() { a.hand.follow(i) } else { a.hand.at = .None }
+    a.s.wall_ms = wall_ms - a.now_ms()
+    a.take_buttons(i, state, wall_ms)
+    a.todo.push(.Tick)
+    a.settle(commands, jobs, speak)
+    a.tell_engine()
+
+    let focused = state is .Focused
+    if a.battery_at_ns == 0 || a.now_ns - a.battery_at_ns > 60_000_000_000 {
+        a.battery = threet.tx.stats().battery
+        a.battery_at_ns = a.now_ns
+    }
+    let pointing: Option<(f32, f32)> = if seen.source is .Head && focused { if f.input().head is .Some(h) { .Some((h.x, h.y)) } else { .None } } else { .None }
+    let at: Option<(f32, f32)> = if focused { a.centre_at(seen.slot) } else { .None }
+    if a.ui.of_page.todo.contains(.Save) { a.pages.save_to = a.new_picture() }
+    a.pages.step(mut a.ui, a.s, i, focused, at, a.hand.at.is_some(), (a.pushed(i.scroll_x), a.scrolled(i)))
+    if std.mem.replace(mut a.pages.saved, .None) is .Some((k, path)) {
+        a.todo.push(if path.is_empty() { .Refused { title: "No picture was made", text: "Try again when the page stands still." } } else { .Attach { thread: k, path } })
+    }
+    if a.ui.take_keep() is .Some((k, from)) {
+        let to = a.new_picture()
+        if jobs.try_send(.Copy { from, to: to.clone() }) is .Ok(_) { a.todo.push(.Attach { thread: k, path: to }) } else { a.todo.push(.Refused { title: "", text: "" }) }
+    }
+    let watched = a.ui.watched(a.s)
+    if watched != (if a.s.tab is .Some(t) { t.ref.clone() } else { "" }) { a.todo.push(.Watch { ref: watched }) }
+    // A hand that points at a page has a dot; eyes need none.
+    if a.hand.at is .Some(p) { pointing = .Some(threet.ui.point_angles(p)) }
+    a.ui.show(a.s, threet.ui.Look {
+        highlight: seen.slot, point: if a.eye.resting() is .Some(d) { .Some((d.x, d.y)) } else { .None }, maybe_a: a.maybe.0, maybe_b: a.maybe.1, head: pointing, at,
+        mic_level: a.mic.level(), battery: a.battery, held: a.held(),
+    }, wall_ms)
+    if a.ui.take_extent() is .Some(max) { a.todo.push(.ReaderExtent { max }) }
+    if a.ui.take_review() is .Some(r) { a.todo.push(.ReviewSeen { max: r.0, from: r.1, to: r.2 }) }
+    if a.ui.take_sheet_extent() is .Some(max) { a.todo.push(.SheetExtent { max }) }
+    if a.ui.take_landing() is .Some(l) { a.todo.push(.Landed { scroll: l.0, found: l.1 }) }
+    a.settle(commands, jobs, speak)
+    a.save(jobs)
+    a.last_ns = a.now_ns
+}
+
+priv fn App.take_events(mut a: App, events: std.sync.Channel<threet.model.FromNet>, heard: std.sync.Channel<threet.voice_hex.Event>) {
+    let from = std.perf.now_ns()
+    for _ in 0..EVENTS {
+        let got = events.try_recv()
+        if move got is .Ok(event) { a.todo.push(.Net { event }) } else { break }
+        if std.perf.now_ns() - from > EVENTS_NS { break }
+    }
+    loop {
+        let got = heard.try_recv()
+        if move got is .Ok(e) { if from_voice(move e) is .Some(ev) { a.todo.push(ev) } } else { break }
+    }
+}
+
+/// Tells the core what only the app can know: a waiting pairing link, and that the headset is back.
+priv fn App.greet_core(mut a: App, state: threet.tx.State) {
+    if a.s.core == .Ready && a.s.envs_known && a.link.clone() is .Some(url) {
+        a.link = .None
+        a.todo.push(.Pair { url })
+    }
+    if a.last_ns != 0 && a.now_ns - a.last_ns > SLEPT_NS { a.todo.push(.Wake { why: .Resumed }) }
+    if state is .Idle { a.away = true } else if a.away {
+        a.away = false
+        a.todo.push(.Wake { why: .Worn })
+    }
+}
+
+priv fn App.take_buttons(mut a: App, i: threet.tx.Input, state: threet.tx.State, wall_ms: i64) needs { threet.tx.Raw } {
+    if i.was_pressed(threet.tx.RECENTER) {
+        threet.tx.recenter()
+        a.eye.forget()
+    }
+    if a.is_for_field(i) {
+        threet.model.button_events(0, i.released, .Nothing, .Nothing, mut a.todo)
+    } else if a.is_for_ui(i, wall_ms) {
+        a.opened = .None
+        a.maybe = (-1, -1)
+        // A hand that lets go always counts, whoever has the press: it is what ends a recording or a hold.
+        threet.model.button_events(0, i.released, .Nothing, .Nothing, mut a.todo)
+    } else if i.pressed & (threet.tx.SELECT | threet.tx.TALK) != 0 {
+        let lock = a.eye.lock(a.now_ns)
+        let aim = aim_of(lock)
+        let had_reader = a.s.open.clone()
+        threet.model.button_events(i.pressed, i.released, aim, talk_aim(lock, a.s.sheet.is_some()), mut a.todo)
+        a.maybe = if lock is .Ask { best, second, .. } { (best, second) } else { (-1, -1) }
+        // If this press opens another thread, the look is worth learning from once the person stays.
+        a.opened = if (lock is .Target { source: .Gaze, .. }) && (aim is .Slot { .. }) && i.was_pressed(threet.tx.SELECT) && a.names_new(aim, had_reader) {
+            .Some(Opened { lock, reader_open_ns: a.now_ns })
+        } else { .None }
+    } else if i.pressed | i.released != 0 {
+        if i.pressed != 0 { a.opened = .None }
+        threet.model.button_events(i.pressed, i.released, .Nothing, .Nothing, mut a.todo)
+    }
+    // Reordering moves every card, so it takes a deliberate hold and not a press that went one page too far.
+    // PREV may just have meant the sheet or the words in front.
+    if i.was_pressed(threet.tx.PREV) && a.s.page == 0 && !a.s.is_review() && a.s.sheet.is_none() && a.s.live().is_none() { a.prev_since_ns = a.now_ns }
+    if !i.is_down(threet.tx.PREV) { a.prev_since_ns = 0 }
+    if a.prev_since_ns != 0 && a.now_ns - a.prev_since_ns >= ARRANGE_NS {
+        a.prev_since_ns = 0
+        a.eye.forget()
+        a.todo.push(.Arrange)
+        a.effects.push(.Haptic { pulse: .Confirm })
+    }
+    // A headset taken off, or the system menu, ends the recording, and a hold on the bar.
+    if !(state is .Focused) {
+        if a.held() > 0.0 { a.todo.push(.SelectUp) }
+        let recording = if a.s.live() is .Some(u) { u.phase is .Recording } else { false }
+        if recording { a.todo.push(.TalkUp) }
+    }
+    // A sheet stands in front of everything; a page scrolls by itself. The lists need to hear of a stick at rest too.
+    let by = a.scrolled(i)
+    if a.s.sheet.is_some() { if by != 0.0 { a.todo.push(.Scroll { by }) } }
+    else if a.ui.viewer.is_none() && !a.ui.push(a.s, i.scroll, a.frame_s(), wall_ms) && by != 0.0 && a.s.open.is_some() { a.todo.push(.Scroll { by }) }
+    if a.opened is .Some(o) {
+        if a.now_ns - o.reader_open_ns > MEANT_NS {
+            if a.s.open.is_some() { a.eye.confirm(o.lock) }
+            a.opened = .None
+        }
+    }
+}
+
+/// How long the last frame took, in seconds. A pause counts as a short one.
+priv fn App.frame_s(a: App) -> f32 { if a.last_ns == 0 { 0.0 } else { std.num.clamp(((a.now_ns - a.last_ns) / 1000).to_f32() * 0.000001, 0.0f32, 0.05f32) } }
+
+/// What the stick asks for in this frame, in pixels.
+priv fn App.scrolled(a: App, i: threet.tx.Input) -> f32 { a.pushed(i.scroll) }
+priv fn App.pushed(a: App, stick: f32) -> f32 { stick * stick.abs() * SCROLL * a.frame_s() }
+
+/// The text of the open thread, or a page from it, is what stands in the centre: not its agents, a sheet or words.
+priv fn App.reads(a: App) -> bool { a.s.open.is_some() && (a.s.nav.face == .Text || a.s.nav.face == .Diff) && a.s.sheet.is_none() && a.s.live().is_none() && !a.typing }
+
+/// The place on the centre panel, unless that is on the keys under it.
+priv fn on_text(p: (f32, f32)) -> Option<(f32, f32)> { if p.1 > threet.ui.READER_PX_H { .None } else { .Some(p) } }
+
+/// Where on the open thread's panel the person points, if a press there may be about something on it.
+priv fn App.centre_at(a: App, slot: i32) -> Option<(f32, f32)> {
+    if !a.reads() { return .None }
+    if a.hand.at.is_some() { return a.hand.at }
+    if slot != threet.targeting.READER_SLOT { return .None }
+    if a.eye.point() is .Some(d) { on_text(threet.ui.centre_point(d.x, d.y)) } else { .None }
+}
+
+/// SELECT on a card in the reader, on a page or on what stands round it.
+priv fn App.is_for_viewer(mut a: App) -> bool {
+    if !a.reads() { return false }
+    let at: Option<(f32, f32)> = if a.hand.at.is_some() { a.hand.at } else if a.eye.lock(a.now_ns) is .Target { slot: threet.targeting.READER_SLOT, at: d, .. } { on_text(threet.ui.centre_point(d.x, d.y)) } else { .None }
+    let .Some(p) = at else { return false }
+    let pressed = a.ui.press_at(a.s, p, mut a.todo)
+    a.pages.press = pressed
+    if pressed is .Taken { a.effects.push(.Haptic { pulse: .Confirm }) }
+    pressed != .No
+}
+
+/// TALK while a field of the page has the cursor. The words are for that field wherever one looks, and for no thread.
+priv fn App.is_for_field(mut a: App, i: threet.tx.Input) -> bool {
+    if !i.was_pressed(threet.tx.TALK) || !a.reads() { return false }
+    let .Some((host, field)) = a.ui.field(a.s) else { return false }
+    a.todo.push(if field is .Secret { .Refused { title: "Passwords are not taken here", text: "Sign in on another device, or press beside the field to talk to the agent." } } else { .TalkField { page: a.ui.page_name(), host } })
+    true
+}
+
+/// SELECT by itself. With CANCEL, BACK or TALK it is a squeezed hand, and `button_events` keeps the other one.
+priv fn selects(pressed: u32) -> bool { pressed & threet.tx.SELECT != 0 && pressed & (threet.tx.CANCEL | threet.tx.BACK | threet.tx.TALK) == 0 }
+
+/// The pairing keys, and what stands in the centre, belong to the interface: what it takes, the model never sees.
+priv fn App.is_for_ui(mut a: App, i: threet.tx.Input, wall_ms: i64) -> bool {
+    if a.ui.is_typing(a.s) {
+        // There are more keys than a lock can weigh, so a press takes the key that is lit.
+        if i.was_pressed(threet.tx.SELECT) { let _ = a.ui.press(a.s, a.eye.highlight().slot, wall_ms, mut a.todo) }
+        if i.was_pressed(threet.tx.BACK) { let _ = a.ui.back(a.s) }
+        if i.was_pressed(threet.tx.CANCEL) { let _ = a.ui.leave(a.s) }
+        if i.was_pressed(threet.tx.MODE) { a.todo.push(.Mode) }
+        // Nothing else means anything here: no page turns behind the keys, and no recording.
+        return true
+    }
+    if i.was_pressed(threet.tx.BACK | threet.tx.CANCEL) && a.s.live().is_none() && a.ui.close_viewer(a.s) { return true }
+    if !selects(i.pressed) { return false }
+    if a.is_for_viewer() { return true }
+    let .Target { slot, .. } = a.eye.lock(a.now_ns) else { return false }
+    a.ui.press(a.s, slot, wall_ms, mut a.todo)
+}
+
+priv fn App.names_new(a: App, aim: threet.model.Aim, open: Option<threet.model.Key>) -> bool {
+    let .Slot { index } = aim else { return false }
+    if a.s.slot(index) is .Some(p) { !p.gone && open != .Some(p.key()) } else { false }
+}
+
+/// How much of a hold on the bar is done, 0 to 1.
+priv fn App.held(a: App) -> f32 {
+    let .Some(sheet) = a.s.sheet else { return 0.0 }
+    let .Some(since) = sheet.holding_ms else { return 0.0 }
+    std.num.clamp((a.now_ms() - since + 1).to_f32() / threet.model.HOLD_MS.to_f32(), 0.0f32, 1.0f32)
+}
+
+/// The engine must know when a place means something else.
+priv fn App.tell_engine(mut a: App) {
+    let key = a.ui.regions_key(a.s)
+    if key != a.regions {
+        a.regions = key
+        // The cards stay where they are when a thread opens, so the samples so far keep their meaning.
+        a.eye.regions = a.ui.regions(a.s)
+    }
+    let typing = a.ui.is_typing(a.s)
+    if typing != a.typing {
+        a.typing = typing
+        a.eye.forget()
+    }
+    if a.s.places_key() != a.page {
+        a.page = a.s.places_key()
+        a.eye.forget()
+        // "This one?" was about the cards of the other page.
+        a.maybe = (-1, -1)
+    }
+    let head = a.s.pointer is .Head
+    if head != a.head_only {
+        a.head_only = head
+        a.eye.set_head_only(head)
+    }
+}
+
+/// Applies every waiting event and carries out what the model asks for, in order.
+priv fn App.settle(mut a: App, commands: std.sync.Channel<threet.model.ToCore>, jobs: std.sync.Channel<Job>, speak: std.sync.Channel<threet.voice_hex.Command>)
+    needs { threet.tx.Raw } {
+    while !a.todo.is_empty() {
+        for ev in move std.mem.take(mut a.todo) {
+            let now = a.now_ms()
+            a.s.step(move ev, now, mut a.effects)
+            for e in move std.mem.take(mut a.effects) { a.perform(move e, commands, jobs, speak) }
+        }
+    }
+}
+
+priv fn App.perform(mut a: App, move e: threet.model.Effect, commands: std.sync.Channel<threet.model.ToCore>, jobs: std.sync.Channel<Job>, speak: std.sync.Channel<threet.voice_hex.Command>)
+    needs { threet.tx.Raw } {
+    match move e {
+        .Core { command } => {
+            if command is .Do { u, .. } {
+                let id = u.clone()
+                // The store lets it go only when the save in front of it is on disk.
+                if !a.save(jobs) || jobs.try_send(.Pass { command }) is .Err(_) { a.todo.push(.Net { event: unsaved(id) }) }
+            // Behind any Do that still waits for the disk.
+            } else if command is .Query { .. } { let _ = jobs.try_send(.Pass { command }) }
+            else { let _ = commands.try_send(move command) }
+        },
+        .MicStart { utterance_id } => {
+            // Before the words, the names they may have in them.
+            let _ = speak.try_send(.About { about: about_of(a.s) })
+            a.mic.start(utterance_id, mut a.todo)
+        },
+        .MicStop { utterance_id } => a.mic.stop(utterance_id, a.now_ns, mut a.todo),
+        .MicDrop { utterance_id } => a.mic.drop(utterance_id, a.now_ns, speak),
+        .Haptic { pulse } => {
+            let (strength, ms) = match pulse { .Confirm => (0.35f32, 25i32), .Refuse => (0.7f32, 90i32), .Ask => (0.5f32, 60i32), .Cue => (0.2f32, 60i32) }
+            // The input does not say which hand pressed.
+            threet.tx.haptic(.Left, strength, ms)
+            threet.tx.haptic(.Right, strength, ms)
+        },
+        .TypeInto { page, text } => {
+            let there = if a.ui.field(a.s) is .Some((_, field)) { (field is .Text) && a.ui.page_name() == page } else { false }
+            if there { a.pages.words = text } else { a.todo.push(.Refused { title: "Not typed: the page has moved on", text }) }
+        },
+        .Persist => { a.unsaved = true },
+    }
+}
+
+/// Hands the state to the store if it has to be saved. False when the store is so far behind that it cannot take it.
+pub fn App.save(mut a: App, jobs: std.sync.Channel<Job>) -> bool {
+    if !a.unsaved { return true }
+    if jobs.try_send(.Save { text: a.s.save() }) is .Err(_) { return false }
+    a.unsaved = false
+    true
+}
+
+/// A file for one more picture. Every run has names of its own.
+priv fn App.new_picture(mut a: App) -> str { a.pictures += 1; "${a.pictures_in}/${a.s.session}-${a.pictures}.png" }
+
+/// One line for the log.
+pub fn App.describe(a: App) -> str {
+    let core = match a.s.core { .Starting => "starting", .Ready => "ready", .Restarting => "restarting", .Broken => "broken" }
+    let online = a.s.envs.filter({ e => e.phase is .Online }).len()
+    "core $core, $online of ${a.s.envs.len()} machines online, ${a.s.tally().threads} threads, ${a.s.items.len()} items open, ${a.s.drafts.len()} drafts, ${a.s.utterances.len()} utterances, ${a.ui.drawings} drawings"
+}

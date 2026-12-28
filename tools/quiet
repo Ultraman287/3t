@@ -1,0 +1,10 @@
+#!/bin/bash
+# Is the headset free for heavy work? Exit 0 when nobody seems to wear it, 1 when someone does, 2 when it is not reachable.
+#   tools/quiet && tools/build.sh
+# It measures how busy the headset's own tracking and our live app are for three seconds. It opens no sensor.
+"$(dirname "$0")/fsh" <<'S'
+t() { for n in threet XRServiceLoopTh; do p=$(pgrep -x $n | head -1); [ -n "$p" ] && awk -v n=$n '{print n, $14+$15}' /proc/$p/stat || echo "$n 0"; done; }
+a=$(t); sleep 3; b=$(t)
+paste <(echo "$a") <(echo "$b") | awk '{ c = ($4 - $2) / 3; printf "%s %.0f%%  ", $1, c; if ($1 == "threet" && c > 4 || c > 15) w = 1 } END { print w ? "worn" : "free"; exit w }'
+S
+r=$?; [ $r -le 1 ] && exit $r || exit 2

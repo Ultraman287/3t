@@ -1,0 +1,16 @@
+# tools/deploy.sh: open a group and a thread in it, talk to another, keep the words as a draft. Real time.
+0      gaze=0,0
+1500   gaze=-28,13
+2000   down=select
+2050   down=
+2350   down=select
+2400   down=
+2500   gaze=-28,0
+3000   down=talk
+3100   gaze=28,13
+3600   down=
+4600   shot=review
+4800   down=back
+4850   down=
+5600   shot=kept
+6000   gaze=0,0

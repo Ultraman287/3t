@@ -1,0 +1,256 @@
+/// threet: threads, wiring and the command line. `run.sh` on the headset starts it.
+///
+///   threet --fake [--fake-sends]     a scripted feed, no server
+///   threet --live [--pair] [--act none|all|new|thread:ID[,ID]]
+///                                     your T3 servers, through the core that it starts. It only reads, unless --act names
+///                                     what it may write to: every thread, new threads, or these ("new" may be one of them).
+///                                     --pair reads a pairing link from standard input first
+///                                     --no-cue: nothing is said or felt when another thread needs you or is finished
+///   threet --trial [--blocks N] [--seed N]   the cued gaze test; writes a trace
+/// Any mode: [--seconds N] ends by itself, [--no-mic [WORDS]] never opens the microphone and "hears" WORDS instead.
+/// The simulator is the same program linked with sim.c (threet-sim); it reads its trace from T3_SIM_TRACE.
+namespace threet
+
+@derive(Copy, Eq)
+priv enum Mode { Fake, Live, Trial }
+
+priv struct Options {
+    mode: Mode,
+    seconds: u64 = 0,
+    blocks: u32 = 1,
+    /// The order of the cues; 0 takes the time.
+    seed: u64 = 0,
+    /// Only for the scripted feed: its invented threads accept words. A live thread never does.
+    fake_sends: bool = false,
+    script: Option<str> = .None,
+    pair: bool = false,
+    act: str = "",
+    /// Shows this project alone, with a card order and drafts of its own.
+    only: str = "",
+    cues: bool = true,
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn options() -> Option<Options> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+    let mode: Option<Mode> = .None
+    let o = Options { mode: .Fake }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let next = args.get(i + 1) ?? ""
+        i += 1
+        if a == "--fake" { mode = .Some(.Fake) }
+        else if a == "--live" { mode = .Some(.Live) }
+        else if a == "--trial" { mode = .Some(.Trial) }
+        else if a == "--fake-sends" { o.fake_sends = true }
+        else if a == "--pair" { o.pair = true }
+        else if a == "--no-cue" { o.cues = false }
+        else if a == "--act" {
+            // What the core understands too; to it, "new" is one of the ids.
+            o.act = if next == "new" { "thread:new" } else { next }
+            i += 1
+            if o.act != "none" && o.act != "all" && !(o.act.starts_with("thread:") && o.act.len() > 7) { return .None }
+        }
+        else if a == "--only" { o.only = next.clone(); i += 1; if next.is_empty() { return .None } }
+        else if a == "--no-mic" {
+            o.script = .Some("")
+            if !next.is_empty() && !next.starts_with("--") { o.script = .Some(next); i += 1 }
+        }
+        else if a == "--seconds" { o.seconds = std.text.parse_u64(next) ?? 0; i += 1; if o.seconds == 0 { return .None } }
+        else if a == "--blocks" { o.blocks = (std.text.parse_u64(next) ?? 0).to_u32(); i += 1; if o.blocks == 0 || o.blocks > 20 { return .None } }
+        else if a == "--seed" { o.seed = std.text.parse_u64(next) ?? 0; i += 1 }
+        else { return .None }
+    }
+    let .Some(m) = mode else { return .None }
+    o.mode = m
+    if o.fake_sends && !(m is .Fake) { return .None }
+    if (!o.act.is_empty() || !o.only.is_empty()) && !(m is .Live) { return .None }
+    .Some(o)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { threet.tx.Raw, threet.web.Raw } { provide { threet.net.Native } {
+            let .Some(o) = options() else {
+                say("usage: threet --fake [--fake-sends] | --live [--pair] [--act none|all|new|thread:ID,...] [--only PROJECT] | --trial [--blocks N]   [--seconds N] [--no-mic [WORDS]] [--no-cue]")
+                return 2
+            }
+            std.sys.Process.ignore_sigpipe()
+            // Before any thread exists, so that none of them takes the signal the default way.
+            let stop: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup])? } catch {
+                std.sys.IoError { .. } => { say("cannot watch for signals"); return 1 },
+            }
+            defer std.sys.Signals.close(move stop) ?? ()
+            let ok = try { threet.tx.init("3T")?; true } catch { threet.tx.Error { message, .. } => { say("cannot start: $message"); false } }
+            if !ok { return 1 }
+            let code: u8 = try {
+                if o.mode is .Trial { trial(o, stop)? } else { client(o, stop)? }
+                0
+            } catch { threet.tx.Error { message, .. } => { say("stopped: $message"); 1 } }
+            report()
+            threet.tx.mic_shutdown()
+            threet.web.shutdown()
+            threet.tx.image_shutdown()
+            threet.tx.shutdown()
+            code
+        } }
+    }
+}
+
+/// Holds `state/` and `traces/`. Tests set THREET_DIR, so that they never touch the real ones.
+priv fn data_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("THREET_DIR") ?? "${std.sys.Env.var("HOME") ?? "/home/steamos"}/3t"
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir_mode(path, 448)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// From the first line of standard input: T3's link, or an address and a code. A link on the command line would show in the process list.
+priv fn read_link() -> Option<str> needs { std.sys.Stdio } {
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(4_096))
+    let line = try { input.next_line()? } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.io.TooLong { .. } => .None }
+    if line is .Some(l) { threet.ui.pasted_link(l) } else { .None }
+}
+
+/// Asked to leave, by a signal or by the clock.
+priv fn is_over(o: Options, stop: std.sys.SignalWatcher, began: u64) -> bool needs { std.sys.Signals } {
+    let signal: Option<std.sys.Signal> = std.sys.Signals.try_recv(stop) ?? .None
+    signal.is_some() || (o.seconds > 0 && std.perf.now_ns() - began > o.seconds * 1_000_000_000)
+}
+
+/// The app's own half of --act. The core has the same list and has to agree.
+priv fn reach_of(act: str) -> threet.model.Reach {
+    if act == "all" { return .All }
+    if act.starts_with("thread:") { return .These { ids: [id.clone() for id in std.text.split(act[7..act.len()].clone(), ",") if !id.is_empty()] } }
+    .Listed
+}
+
+priv fn client(o: Options, stop: std.sys.SignalWatcher)
+    needs { threet.tx.Raw, threet.web.Raw, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Process, threet.net.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { threet.tx.Error } {
+    let live = o.mode is .Live
+    let dir = "${data_dir()}/state"
+    private_dir(dir)
+    let path = if !o.only.is_empty() { "$dir/only.json" } else if live { "$dir/live.json" } else { "$dir/fake.json" }
+    let session = try { std.Uuid.v4()?.text() } catch { std.os.Errno { .. } => "run-${std.sys.Clock.now()}" }
+    // The scripted feed's threads exist nowhere, so they may be tried. What a live one may reach is up to --act.
+    let allow = if o.fake_sends { threet.net.fake_threads() } else { [] }
+    let state = threet.app.load_state(path, session, allow, (std.perf.now_ns() / 1_000_000).to_i64())
+    state.reach = reach_of(o.act)
+    state.cues = o.cues
+    let wanted = state.pictures()
+    let voice = threet.voice_hex.Config.new(std.sys.Env.var("HOME") ?? "/home/steamos", std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000")
+    voice.engine = std.sys.Env.var("THREET_HEX") ?? "${threet.net.own_dir()}/hex.sh"
+    let link: Option<str> = if o.pair { read_link() } else { .None }
+    if o.pair && link.is_none() { say("--pair: no pairing link on standard input") }
+    let app = threet.app.App.new(move state, threet.app.load_bias("$dir/gaze-bias.txt"), threet.app.Dictation.new(voice.clone(), o.script), link)?
+    app.pictures_in = "$dir/pictures"
+    private_dir(app.pictures_in)
+    threet.app.tidy_pictures(app.pictures_in, wanted)
+    let net = threet.net.default_config(session)
+    if !o.act.is_empty() { net.args = ["--act", o.act.clone()] }
+    if !o.only.is_empty() { net.args.push("--only"); net.args.push(o.only.clone()) }
+    // Pages and pictures for the scripted feed, in tests.
+    let files = std.sys.Env.var("THREET_FAKE_FILES") ?? ""
+
+    let commands = threet.net.command_channel()
+    let events = threet.net.event_channel()
+    let jobs: std.sync.Channel<threet.app.Job> = std.sync.Channel.new(64)
+    let speak: std.sync.Channel<threet.voice_hex.Command> = std.sync.Channel.new(16)
+    let heard: std.sync.Channel<threet.voice_hex.Event> = std.sync.Channel.new(64)
+    let heard_in = heard.sink()
+    let clock_ms: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    scope {
+        let on_net = fork { if live { threet.net.run(net, commands, events) } else { threet.net.follow_fake(clock_ms, o.fake_sends, files, commands, events) } }
+        let on_disk = fork { threet.app.run_store(path, jobs, commands, events) }
+        let on_voice = fork { if o.script.is_none() { threet.voice_hex.run(voice, speak, heard_in) } }
+        loop_app(mut app, o, stop, clock_ms, events, heard, commands, jobs, speak)
+        // The store may still pass an action on, so the network ends after it.
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(events)
+        std.tasks.Task.join_ok(move on_disk)
+        std.sync.Channel.close(commands)
+        std.sync.Channel.close(speak)
+        std.sync.Channel.close(heard)
+        std.tasks.Task.join_ok(move on_net)
+        std.tasks.Task.join_ok(move on_voice)
+    }
+    std.sync.Sink.release(move heard_in)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move speak)
+    std.sync.Channel.release(move heard)
+    say(app.describe())
+}
+
+priv fn loop_app(mut app: threet.app.App, o: Options, stop: std.sys.SignalWatcher, clock_ms: std.sync.Atomic<u64>,
+    events: std.sync.Channel<threet.model.FromNet>, heard: std.sync.Channel<threet.voice_hex.Event>,
+    commands: std.sync.Channel<threet.model.ToCore>, jobs: std.sync.Channel<threet.app.Job>, speak: std.sync.Channel<threet.voice_hex.Command>)
+    needs { threet.tx.Raw, threet.web.Raw, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+    let input = threet.tx.Input.empty()
+    let began = std.perf.now_ns()
+    let seen = States {}
+    let first: i64 = 0
+    loop {
+        let state = threet.tx.poll(mut input)
+        if state is .Exit { break }
+        seen.note(state)
+        if first == 0 { first = input.now_ns }
+        clock_ms.store((std.num.max(input.now_ns - first, 0) / 1_000_000).to_u64(), .Relaxed)
+        if is_over(o, stop, began) { threet.tx.quit() }
+        app.frame(input, state, events, heard, commands, jobs, speak)
+        let _ = threet.tx.submit()
+    }
+    let _ = app.save(jobs)
+    say(seen.describe())
+}
+
+priv struct States { idle: u64 = 0, visible: u64 = 0, focused: u64 = 0 }
+
+priv fn States.note(mut s: States, state: threet.tx.State) {
+    match state { .Idle => { s.idle += 1 }, .Visible => { s.visible += 1 }, .Focused => { s.focused += 1 }, .Exit => {} }
+}
+
+priv fn States.describe(s: States) -> str { "polls while idle ${s.idle}, visible ${s.visible}, focused ${s.focused}" }
+
+priv fn trial(o: Options, stop: std.sys.SignalWatcher) needs { threet.tx.Raw, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { threet.tx.Error } {
+    let root = data_dir()
+    private_dir("$root/state")
+    private_dir("$root/traces")
+    let at = std.time.wall_ns() / 1_000_000_000
+    let path = "$root/traces/gaze-$at.trace"
+    let bias_path = "$root/state/gaze-bias.txt"
+    let r = threet.app.TrialRun.new(if o.seed == 0 { at.to_u64() } else { o.seed }, o.blocks, threet.app.load_bias(bias_path))?
+    let input = threet.tx.Input.empty()
+    let began = std.perf.now_ns()
+    let seen = States {}
+    loop {
+        let state = threet.tx.poll(mut input)
+        if state is .Exit { break }
+        seen.note(state)
+        if is_over(o, stop, began) { threet.tx.quit() }
+        if r.frame(input, state) {
+            // The trial is over, so a slow disk disturbs nothing.
+            write_trial(r, path, bias_path)
+        }
+        let _ = threet.tx.submit()
+    }
+    if !r.done { write_trial(r, path, bias_path) }
+    say(seen.describe())
+}
+
+priv fn write_trial(r: threet.app.TrialRun, path: str, bias_path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for row in r.summary() { say("${row.0}: ${row.1}") }
+    say(if threet.app.put_file(path, r.trace_text()) { "trace: $path" } else { "could not write $path" })
+    if r.new_bias() is .Some(b) { let _ = threet.app.put_file(bias_path, "${std.text.fmt_f32_fixed(b.x, 3)} ${std.text.fmt_f32_fixed(b.y, 3)}\n") }
+}
+
+priv fn report() needs { threet.tx.Raw, std.sys.Stdio } {
+    let t = threet.tx.stats()
+    say("frames ${t.frames}, missed ${t.missed}, app cpu ms p50 ${t.app_cpu_ms_p50} p99 ${t.app_cpu_ms_p99}, raster ms p50 ${t.raster_ms_p50} p99 ${t.raster_ms_p99}, ${t.refresh_hz} Hz, ${t.rss_kb / 1024} MiB, ${t.layers} layers")
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+# What the app starts as its core, with their socket as descriptor 3 (app/src/net/client.blood). Installed beside core.mjs and node.
+# The logins and the cache live with the app's own state; the compiled code is kept too, which makes later starts faster.
+here=$(dirname "$(readlink -f "$0")")
+data=${THREET_DIR:-$HOME/3t}
+export NODE_COMPILE_CACHE="$data/cache/node"
+umask 077
+# "$@": the app passes on --act, without which the core only reads.
+exec "$here/node" "$here/core.mjs" --state "$data/state/core" --tailscale "$data/tailscale" "$@"

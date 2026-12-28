@@ -1,0 +1,423 @@
+/// The centre panel as a reader: header, then the timeline with the newest at the bottom, and waiting requests below it.
+/// Heights are measured from the newest entry up, a little per frame, and kept until the text changes.
+namespace threet.ui
+
+pub const READER_PX_W: f32 = 1020.0
+pub const READER_PX_H: f32 = 1080.0
+pub const SIDE: f32 = 60.0
+/// About 75 characters of body text: the eye still finds the next line.
+pub const COLUMN: f32 = 900.0
+/// People's messages sit in a box on the right, narrower than the column.
+priv const YOU_X: f32 = 150.0
+priv const YOU_PAD: f32 = 24.0
+priv const LABEL: f32 = 31.0
+priv const BOX_PAD: f32 = 26.0
+/// From a line's mark to its words.
+priv const LINE_X: f32 = 36.0
+/// Room under the newest line, so the fade never touches it.
+priv const FOOT: f32 = 30.0
+/// Room above the oldest line.
+priv const CROWN: f32 = 26.0
+
+/// One entry, laid out. `height` counts the gap above it; -1 until every block is measured.
+priv struct Laid {
+    id: str
+    sig: u64
+    shell: Shell
+    streaming: bool
+    label: bool
+    gap: f32
+    /// Not made into blocks yet: `blocks` are still those of the content before.
+    raw: Option<Raw>
+    blocks: Vec<Block>
+    height: f32
+}
+
+/// What blocks are made from. Making them waits its turn, so a long thread opens without a long frame.
+priv enum Raw {
+    Item { item: threet.model.Item },
+    Ask { ask: threet.model.Ask },
+    Line { text: str },
+    Next { text: str },
+}
+
+pub struct Reader {
+    priv thread: Option<threet.model.Key>
+    priv laid: Vec<Laid>
+    priv machine: str
+    priv top: f32
+    /// The pages and pictures on show, as last drawn.
+    pub cards: Vec<Card>
+    /// Every entry has a height, so the scroll range is known.
+    pub measured: bool
+}
+
+pub fn Reader.new() -> Reader { Reader { thread: .None, laid: [], machine: "", top: 0.0, cards: [], measured: false } }
+
+/// Takes over the current timeline, keeping every layout that is still right.
+pub fn Reader.sync(mut r: Reader, thread: threet.model.Key, items: [threet.model.Item], asks: [threet.model.Ask], assets: [threet.model.AssetFile], machine: str, next: str) {
+    let old: Vec<Laid> = std.mem.replace(mut r.laid, [])
+    if r.thread != .Some(thread.clone()) {
+        r.thread = .Some(thread.clone())
+        old.clear()
+    }
+    r.machine = machine.clone()
+    let from: u64 = 0
+    let last: Option<Shell> = .None
+    let all = fold(items, asks, assets)
+    if !next.is_empty() { all.push(Piece { id: "next", sig: mixed(5, next, ""), source: .Next { text: next.clone() } }) }
+    for e in all {
+        let shell: Shell = match e.source { .One { at } => shell_of(items[at]), .Asked { .. } => .Request, .Next { .. } => .Plain, .Steps { tick, .. } => .Line { tick } }
+        let k = from
+        while k < old.len() && old[k].id != e.id { k += 1 }
+        let (label, gap) = spacing(last, shell, if e.source is .One { at } { items[at].body is .Agent { .. } } else { false })
+        last = .Some(shell)
+        let l = Laid { id: e.id.clone(), sig: 0, shell, streaming: false, label, gap, raw: .None, blocks: [], height: -1.0 }
+        if k < old.len() {
+            from = k + 1
+            l = std.mem.replace(mut old[k], move l)
+        }
+        if l.sig != e.sig {
+            l.sig = e.sig
+            l.height = -1.0
+            l.raw = .Some(match e.source {
+                .One { at } => .Item { item: items[at].clone() }
+                .Asked { at } => .Ask { ask: asks[at].clone() }
+                .Steps { text, .. } => .Line { text: text.clone() }
+                .Next { text } => .Next { text: text.clone() }
+            })
+            l.streaming = if e.source is .One { at } { items[at].streaming } else { false }
+        }
+        if l.label != label || l.gap != gap || l.shell != shell {
+            l.label = label
+            l.gap = gap
+            l.shell = shell
+            l.height = -1.0
+        }
+        r.laid.push(move l)
+    }
+    r.measured = false
+}
+
+priv fn raw_blocks(raw: Raw, asks: [threet.model.Ask], assets: [threet.model.AssetFile], machine: str) -> Vec<Block> {
+    match raw {
+        .Item { item } => item_blocks(item, asks, assets)
+        .Ask { ask } => ask_blocks(ask, machine)
+        .Next { text } => [Block { kind: .Keys { row: true }, text: one_line(text), mark: "Say next? You see the words before anything is sent.", keys: "next" }]
+        .Line { text } => [Block { kind: .Quiet, text: text.clone(), tone: .Faint }]
+    }
+}
+
+/// Whether an entry names its author, and the space above it.
+priv fn spacing(above: Option<Shell>, shell: Shell, agent: bool) -> (bool, f32) {
+    let .Some(a) = above else { return (agent, 0.0) }
+    let line = a is .Line { .. }
+    match shell {
+        .Bubble => (false, 34.0)
+        .Plain => (agent && (a is .Bubble | .Box), if line { 20.0 } else { 28.0 })
+        .Line { .. } => (false, if line { 10.0 } else { 20.0 })
+        .Box => (false, 22.0)
+        .Request => (false, 34.0)
+    }
+}
+
+/// Measures from the newest entry up until `need` pixels are covered or the time is spent,
+/// then keeps going to the oldest while time is left. True when `need` is covered.
+pub fn Reader.measure(mut r: Reader, asks: [threet.model.Ask], assets: [threet.model.AssetFile], need: f32, budget_ns: u64) -> bool needs { threet.tx.Raw } {
+    if r.measured { return true }
+    let start = std.perf.now_ns()
+    let sum: f32 = 0.0
+    let i = r.laid.len()
+    while i > 0 {
+        i -= 1
+        if r.laid[i].height < 0.0 && !measure_entry(mut r.laid[i], asks, assets, r.machine, start + budget_ns) { return sum >= need }
+        sum += r.laid[i].height
+    }
+    r.measured = true
+    true
+}
+
+priv fn measure_entry(mut l: Laid, asks: [threet.model.Ask], assets: [threet.model.AssetFile], machine: str, until: u64) -> bool needs { threet.tx.Raw } {
+    let w = text_width(l.shell)
+    if l.raw.is_some() {
+        if std.perf.now_ns() > until { return false }
+        let raw = std.mem.replace(mut l.raw, .None)
+        let blocks = if raw is .Some(it) { raw_blocks(it, asks, assets, machine) } else { [] }
+        // Streaming only adds at the end: what came before keeps its height.
+        let k: u64 = 0
+        while k < blocks.len() && k < l.blocks.len() && l.blocks[k].kind == blocks[k].kind && l.blocks[k].text == blocks[k].text && l.blocks[k].mark == blocks[k].mark {
+            blocks[k].height = l.blocks[k].height
+            k += 1
+        }
+        l.blocks = move blocks
+    }
+    let n = l.blocks.len()
+    while n > 0 {
+        n -= 1
+        if l.blocks[n].height >= 0.0 { continue }
+        if std.perf.now_ns() > until { return false }
+        l.blocks[n].height = measure_block(l.blocks[n], w)
+    }
+    let h = l.gap + inner_top(l)
+    for k in 0..l.blocks.len() {
+        if k > 0 { h += gap_between(l.blocks[k - 1], l.blocks[k]) }
+        h += l.blocks[k].height
+    }
+    h += match l.shell { .Bubble => YOU_PAD, .Box | .Request => BOX_PAD, _ => 0.0 }
+    if l.streaming { h += 40.0 }
+    l.height = h
+    true
+}
+
+priv fn text_width(s: Shell) -> f32 {
+    match s {
+        .Bubble => COLUMN - YOU_X - 2.0 * YOU_PAD
+        .Box | .Request => COLUMN - 2.0 * BOX_PAD
+        .Line { .. } => COLUMN - LINE_X
+        .Plain => COLUMN
+    }
+}
+
+/// From the top of an entry to its first block.
+priv fn inner_top(l: Laid) -> f32 {
+    match l.shell { .Bubble => 20.0, .Box | .Request => 22.0, _ => if l.label { LABEL } else { 0.0 } }
+}
+
+priv fn Reader.total(r: Reader) -> f32 {
+    let sum = FOOT + CROWN
+    for l in r.laid { sum += std.num.max(l.height, 0.0f32) }
+    sum
+}
+
+/// How far the text can scroll above `bottom`, once everything is measured.
+pub fn Reader.extent(r: Reader, bottom: f32) -> f32 { std.num.max(r.total() - (bottom - r.top), 0.0f32) }
+
+/// The entry at the upper edge, to find the place again. None at the newest, or before everything is measured.
+pub fn Reader.mark(r: Reader, items: [threet.model.Item], bottom: f32, scroll: f32) -> Option<threet.model.Mark> {
+    if !r.measured || scroll <= 60.0 { return .None }
+    let y = bottom - FOOT + scroll
+    let i = r.laid.len()
+    while i > 0 {
+        i -= 1
+        y -= r.laid[i].height
+        if y <= r.top || i == 0 { break }
+    }
+    if r.laid.is_empty() { return .None }
+    let id = r.laid[i].id.clone()
+    .Some(threet.model.Mark { item: id, at_ms: r.time_of(items, i), above: r.top - y })
+}
+
+/// The scroll that puts a mark back where it was, and whether its entry is there. Else the nearest by time.
+pub fn Reader.scroll_to(r: Reader, m: threet.model.Mark, items: [threet.model.Item], bottom: f32) -> (f32, bool) {
+    let best: u64 = 0
+    let exact = false
+    for i in 0..r.laid.len() {
+        if r.laid[i].id == m.item { best = i; exact = true; break }
+        if r.time_of(items, i) <= m.at_ms { best = i }
+    }
+    let below: f32 = 0.0
+    for i in best..r.laid.len() { below += std.num.max(r.laid[i].height, 0.0f32) }
+    (r.top - (if exact { m.above } else { 0.0 }) - bottom + FOOT + below, exact)
+}
+
+/// When an entry was said. Several steps in one entry count from the first, whose id it carries.
+priv fn Reader.time_of(r: Reader, items: [threet.model.Item], i: u64) -> i64 {
+    let id: view str = r.laid[i].id
+    for x in items { if x.id == id || std.text.ends_with(id, x.id) { return x.at_ms } }
+    0
+}
+
+/// What the header says about a thread, all of it ready to draw.
+pub struct Heading {
+    mood: Mood
+    word: str
+    live: bool
+    place: str
+    title: str
+    facts: str
+    /// Why the text below may be old or missing.
+    warning: str
+    /// Its pull request in a few words, and how it stands. Empty: none.
+    pull: str = ""
+    pull_mood: Mood = .Quiet
+    /// The model at work and how hard it thinks. `opens`: a press there leads to what can be done with the thread.
+    model: str = ""
+    effort: str = ""
+    opens: bool = false
+}
+
+priv const CHIP: Spot = Spot { x: 680.0, y: 72.0, w: 280.0, h: 92.0 }
+priv fn title_width(h: Heading) -> f32 { if h.model.is_empty() && !h.opens { COLUMN } else { CHIP.x - SIDE - 24.0 } }
+/// The header's end is never above the chip's.
+priv fn header_end(h: Heading, y: f32) -> f32 { if title_width(h) == COLUMN { y } else { std.num.max(y, CHIP.y + CHIP.h) } }
+
+priv const TITLE: threet.tx.Type = threet.tx.Type { size: 30.0, weight: 650, font: .Sans, align: .Left, lines: 2 }
+
+/// Draws the header and remembers where the timeline begins.
+priv fn Reader.draw_header(mut r: Reader, p: threet.tx.Panel, h: Heading, lit: str) needs { threet.tx.Raw } {
+    draw_status(p, SIDE, 48.0, h.mood, h.word, h.live)
+    let _ = p.text(SIDE + 300.0, 36.0, COLUMN - 300.0, threet.tx.Type { size: SMALL, weight: 500, align: .Right, lines: 1 }, FAINT, h.place)
+    let y = 80.0 + p.text(SIDE, 80.0, title_width(h), TITLE, INK, h.title)
+    if !h.facts.is_empty() {
+        let _ = p.text(SIDE, y + 5.0, title_width(h), small(400), FAINT, h.facts)
+        y += FACTS
+    }
+    y = header_end(h, y)
+    if title_width(h) < COLUMN {
+        if h.opens {
+            p.rect(CHIP.x, CHIP.y, CHIP.w, CHIP.h, 20.0, RAISED)
+            p.stroke(CHIP.x, CHIP.y, CHIP.w, CHIP.h, 20.0, if lit == "more" { 5.0 } else { 2.0 }, if lit == "more" { INK } else { HAIRLINE })
+        }
+        let align: threet.tx.Align = if h.opens { .Center } else { .Right }
+        let top = CHIP.y + (if h.effort.is_empty() { 30.0 } else { 16.0 })
+        let _ = p.text(CHIP.x + 12.0, top, CHIP.w - 24.0, threet.tx.Type { size: 23.0, weight: 600, align, lines: 1 }, if h.opens { INK } else { SOFT }, if h.model.is_empty() { "This thread" } else { h.model.clone() })
+        if !h.effort.is_empty() { let _ = p.text(CHIP.x + 12.0, top + 33.0, CHIP.w - 24.0, threet.tx.Type { size: SMALL, weight: 500, align, lines: 1 }, SOFT, h.effort) }
+    }
+    if !h.pull.is_empty() {
+        p.rect(SIDE, y + 10.0, COLUMN, 50.0, 14.0, RAISED)
+        if lit == PULL_CARD { p.stroke(SIDE, y + 10.0, COLUMN, 50.0, 14.0, 4.0, INK) }
+        draw_mark(p, SIDE + 28.0, y + 35.0, h.pull_mood, true)
+        let _ = p.text(SIDE + 56.0, y + 21.0, COLUMN - 80.0, threet.tx.Type { size: 21.0, weight: 600, lines: 1 }, if h.pull_mood is .Failed { BAD } else { SOFT }, h.pull)
+        y += PULL
+        // All of the header is the place to look: the line alone is lower than eyes are exact.
+        r.cards.push(Card { ref: PULL_CARD, what: .Pull, title: "", spot: Spot { x: 0.0, y: 0.0, w: READER_PX_W, h: y + 14.0 } })
+    }
+    if !h.warning.is_empty() {
+        p.rect(SIDE, y + 12.0, COLUMN, 42.0, 10.0, INSET)
+        let _ = p.text(SIDE + 18.0, y + 20.0, COLUMN - 36.0, small(500), SOFT, h.warning)
+        y += WARNING
+    }
+    y += 18.0
+    p.rect(SIDE, y, COLUMN, 2.0, 0.0, HAIRLINE)
+    r.top = y + 2.0
+}
+
+priv const FACTS: f32 = 32.0
+priv const PULL: f32 = 60.0
+priv const PULL_CARD: str = "pull request"
+priv const WARNING: f32 = 54.0
+
+/// The header's height without drawing it, for the scroll range before the first drawing.
+pub fn Reader.place_header(mut r: Reader, h: Heading) needs { threet.tx.Raw } {
+    r.top = 20.0 + header_end(h, 80.0 + threet.tx.measure(title_width(h), TITLE, h.title) + (if h.facts.is_empty() { 0.0 } else { FACTS })) + (if h.pull.is_empty() { 0.0 } else { PULL }) + (if h.warning.is_empty() { 0.0 } else { WARNING })
+}
+
+/// Draws the whole panel. `bottom` is where the timeline ends: higher when the strip is docked over the reader.
+/// `scroll` is in pixels up from the newest entry. `empty` is what to say when there is nothing to show.
+pub fn Reader.draw(mut r: Reader, p: threet.tx.Panel, h: Heading, bottom: f32, scroll: f32, empty: str, has_older: bool, shots: [Shot], lit: str) needs { threet.tx.Raw } {
+    p.rect(0.0, 0.0, READER_PX_W, READER_PX_H, 26.0, SURFACE)
+    r.cards.clear()
+    r.draw_header(p, h, lit)
+    let top = r.top
+    // After the pull request, whose place is all of the header: the model has the corner, up to the edges.
+    if h.opens { r.cards.push(Card { ref: "more", what: .Key, title: "", spot: Spot { x: CHIP.x - 16.0, y: 0.0, w: READER_PX_W - CHIP.x + 16.0, h: CHIP.y + CHIP.h + 8.0 } }) }
+    if r.laid.is_empty() {
+        let _ = p.text(SIDE, top + 33.0, COLUMN, threet.tx.Type { size: 22.0, lines: 3 }, SOFT, empty)
+        return
+    }
+    p.clip(0.0, top, READER_PX_W, bottom - top)
+    // A short conversation starts at the top instead of hanging from the bottom.
+    let y = bottom - FOOT + scroll
+    if r.measured {
+        let total = r.total()
+        y = if total < bottom - top { top + total - FOOT } else { bottom - FOOT + std.num.min(scroll, r.extent(bottom)) }
+    }
+    // Where the waiting request is, once it has scrolled out of view.
+    let above = false
+    let below = false
+    let i = r.laid.len()
+    while i > 0 && y > top {
+        i -= 1
+        let tall = r.laid[i].height
+        if tall < 0.0 { break }
+        if y - tall < bottom { draw_entry(p, r.laid[i], y - tall, y, top, bottom, shots, lit, mut r.cards) }
+        if r.laid[i].shell is .Request {
+            if y - tall + r.laid[i].gap < top - 4.0 { above = true }
+            if y - tall + r.laid[i].gap > bottom - 60.0 { below = true }
+        }
+        y -= tall
+    }
+    p.unclip()
+    if y < top + CROWN - 1.0 { fade(p, top, true) }
+    else if has_older && r.measured { let _ = p.text(SIDE, top + 3.0, COLUMN, threet.tx.Type { size: SMALL, align: .Center, lines: 1 }, FAINT, "Earlier messages are being fetched") }
+    if above { pill(p, top + 12.0, "The request starts above", true) }
+    // A few pixels are not worth a word.
+    if scroll > 60.0 {
+        fade(p, bottom, false)
+        pill(p, bottom - 52.0, if below { "A request waits below" } else { "Newer below" }, below)
+    }
+}
+
+priv fn pill(p: threet.tx.Panel, y: f32, text: str, yours: bool) needs { threet.tx.Raw } {
+    let w = 50.0 + 11.0 * text.len().to_i64().to_f32()
+    let x = (READER_PX_W - w) / 2.0
+    p.rect(x, y, w, 40.0, 20.0, if yours { ACCENT } else { RAISED })
+    let _ = p.text(x, y + 8.0, w, threet.tx.Type { size: SMALL, weight: 650, align: .Center, lines: 1 }, if yours { ON_ACCENT } else { SOFT }, text)
+}
+
+/// Text runs out softly at an edge instead of being cut through.
+priv fn fade(p: threet.tx.Panel, edge: f32, down: bool) needs { threet.tx.Raw } {
+    for i in 0..6 {
+        let h = 6.0 * (i + 1).to_f32()
+        p.rect(SIDE - 8.0, if down { edge } else { edge - h }, COLUMN + 16.0, h, 0.0, faded(SURFACE, 90))
+    }
+}
+
+priv fn draw_entry(p: threet.tx.Panel, l: Laid, from: f32, to: f32, top: f32, bottom: f32, shots: [Shot], lit: str, mut cards: Vec<Card>) needs { threet.tx.Raw } {
+    let start = from + l.gap
+    let w = text_width(l.shell)
+    let y = start + inner_top(l)
+    let x = SIDE
+    match l.shell {
+        .Bubble => {
+            p.rect(SIDE + YOU_X, start, COLUMN - YOU_X, to - start, 20.0, RAISED)
+            x = SIDE + YOU_X + YOU_PAD
+        }
+        .Box => {
+            p.stroke(SIDE, start, COLUMN, to - start, 16.0, 2.0, HAIRLINE)
+            x = SIDE + BOX_PAD
+        }
+        .Request => {
+            p.rect(SIDE, start, COLUMN, to - start, 16.0, RAISED)
+            p.stroke(SIDE, start, COLUMN, to - start, 16.0, 3.0, ACCENT)
+            x = SIDE + BOX_PAD
+        }
+        .Line { tick } => {
+            draw_line_mark(p, SIDE + 11.0, y + 14.0, tick)
+            x = SIDE + LINE_X
+        }
+        .Plain => {}
+    }
+    if l.label { let _ = p.text(SIDE, start, 300.0, small(600), FAINT, "Agent") }
+    for k in 0..l.blocks.len() {
+        let b = l.blocks.view_of()[k]
+        if k > 0 { y += gap_between(l.blocks[k - 1], b) }
+        if y + b.height > top && y < bottom {
+            if b.kind is .Keys { .. } {
+                for k in draw_keys(p, b, x, y, w, lit) {
+                    let from = std.num.max(k.1.y, top)
+                    cards.push(Card { ref: k.0.clone(), what: .Key, title: "", spot: Spot { x: k.1.x, y: from, w: k.1.w, h: std.num.min(k.1.y + k.1.h, bottom) - from } })
+                }
+            } else { draw_block(p, b, x, y, w, INK, top, bottom) }
+            if b.kind is .Frame {
+                let ref = if b.card is .Some(c) { c.0.clone() } else { "" }
+                draw_frame(p, b, x, y, w, shot_of(shots, ref, false), !ref.is_empty() && ref == lit)
+                if b.card is .Some(c) {
+                    let from = std.num.max(y, top)
+                    cards.push(Card { ref, what: c.1, title: b.text.clone(), spot: Spot { x, y: from, w, h: std.num.min(y + b.height, bottom) - from } })
+                }
+            }
+        }
+        y += b.height
+    }
+    if l.streaming { draw_working(p, x, y + 26.0, SOFT) }
+}
+
+/// Quieter than a to-do step: a line is something to pass over.
+priv fn draw_line_mark(p: threet.tx.Panel, cx: f32, cy: f32, t: Tick) needs { threet.tx.Raw } {
+    match t {
+        .Failed => draw_mark(p, cx, cy, .Failed, true)
+        .Active => draw_working(p, cx - 11.0, cy, SOFT)
+        _ => p.rect(cx - 5.0, cy - 5.0, 10.0, 10.0, 2.0, FAINT)
+    }
+}

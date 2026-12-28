@@ -1,0 +1,161 @@
+/// The gaze trace: plain text, one line per event, so a session can be replayed against any engine version.
+///
+///   t3gaze 1
+///   region SLOT X0 Y0 X1 Y1                                   degrees
+///   bias X Y                                                  the correction in use while recording
+///   cue NOW INDEX SLOT KIND DOT_X DOT_Y AWAY AWAY_X AWAY_Y    a cue came on
+///   f NOW DISPLAY GAZE_NS FLAGS HEAD*7 GAZE*7                 one frame; poses px py pz qx qy qz qw
+///   away NOW                                                  the second dot lit
+///
+/// Times are ns. FLAGS: 1 head valid, 2 gaze valid, 4 the select button went down in this frame.
+/// The raw poses are kept, not angles, so the projection can be changed later.
+/// A gaze trace is personal data: keep it on the device or in a private folder.
+namespace threet.targeting
+
+/// What the app reads from tx_input each frame. Copy the poses field by field.
+@derive(Copy)
+pub struct Frame {
+    now_ns: i64
+    display_ns: i64
+    gaze_ns: i64
+    head_valid: bool
+    gaze_valid: bool
+    press: bool
+    head: Ray
+    gaze: Ray
+}
+
+/// The sphere the cards sit on (SPEC distance).
+pub const RADIUS: f32 = 1.5
+
+pub fn Frame.input(f: Frame) -> Input {
+    Input {
+        now_ns: f.now_ns, gaze_ns: f.gaze_ns,
+        gaze: if f.gaze_valid { f.gaze.on_sphere(RADIUS) } else { .None },
+        head: if f.head_valid { f.head.on_sphere(RADIUS) } else { .None },
+    }
+}
+
+@derive(Copy)
+pub enum Event {
+    Frame { f: Frame },
+    Cue { now_ns: i64, index: u32, cue: Cue },
+    Away { now_ns: i64 },
+}
+
+pub struct Trace { regions: Vec<Region>, bias: Deg, events: Vec<Event> }
+
+pub fn write_header(mut out: str, regions: [Region], bias: Deg) {
+    out.push("t3gaze 1\n")
+    for r in regions { out.push("region ${r.slot} ${num(r.rect.x0)} ${num(r.rect.y0)} ${num(r.rect.x1)} ${num(r.rect.y1)}\n") }
+    out.push("bias ${num(bias.x)} ${num(bias.y)}\n")
+}
+
+pub fn write_event(mut out: str, e: Event) {
+    match e {
+        .Cue { now_ns, index, cue } => {
+            out.push("cue $now_ns $index ${cue.slot} ${cue.kind.name()} ${num(cue.dot.x)} ${num(cue.dot.y)} ${cue.away} ${num(cue.away_dot.x)} ${num(cue.away_dot.y)}\n")
+        },
+        .Away { now_ns } => { out.push("away $now_ns\n") },
+        .Frame { f } => {
+            let flags: u32 = (if f.head_valid { 1 } else { 0 }) + (if f.gaze_valid { 2 } else { 0 }) + (if f.press { 4 } else { 0 })
+            out.push("f ${f.now_ns} ${f.display_ns} ${f.gaze_ns} $flags")
+            write_ray(mut out, f.head)
+            write_ray(mut out, f.gaze)
+            out.push("\n")
+        },
+    }
+}
+
+fn num(x: f32) -> str { std.text.fmt_f32_fixed(x, 6) }
+
+fn write_ray(mut out: str, r: Ray) {
+    let v: [f32; 7] = [r.px, r.py, r.pz, r.qx, r.qy, r.qz, r.qw]
+    for x in v { out.push(" "); out.push(if x == 0.0 { "0" } else { num(x) }) }
+}
+
+@derive(Copy, Show)
+pub struct BadTrace { line: u64 }
+
+pub fn read_trace(text: str) -> Trace fails { BadTrace } {
+    let t = Trace { regions: [], bias: Deg { x: 0.0, y: 0.0 }, events: [] }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < bytes.len() {
+        line += 1
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if start == end { continue }
+        let ok = try { read_line(mut t, text[start..end], line)?; true } catch { std.Malformed { .. } => false, std.Overflow { .. } => false, BadTrace { .. } => false }
+        if !ok { fail BadTrace { line } }
+    }
+    if line == 0 || t.regions.len() == 0 { fail BadTrace { line } }
+    t
+}
+
+fn read_line(mut t: Trace, s: str, line: u64) fails { std.Malformed, std.Overflow, BadTrace } {
+    let w = std.text.split_views(s, " ")
+    let n = w.len()
+    if line == 1 { if n != 2 || w[0] != "t3gaze" || w[1] != "1" { fail BadTrace { line } }; return }
+    if w[0] == "f" {
+        if n != 19 { fail BadTrace { line } }
+        let flags = std.num.parse_u64(w[4])?
+        t.events.push(.Frame(Frame {
+            now_ns: std.num.parse_i64(w[1])?, display_ns: std.num.parse_i64(w[2])?, gaze_ns: std.num.parse_i64(w[3])?,
+            head_valid: flags & 1 != 0, gaze_valid: flags & 2 != 0, press: flags & 4 != 0,
+            head: read_ray(w[5..12])?, gaze: read_ray(w[12..19])?,
+        }))
+    } else if w[0] == "cue" {
+        if n != 10 { fail BadTrace { line } }
+        let .Some(kind) = Kind.from_name(w[4]) else { fail BadTrace { line } }
+        t.events.push(.Cue {
+            now_ns: std.num.parse_i64(w[1])?, index: std.num.parse_u64(w[2])?.to_u32(),
+            cue: Cue {
+                slot: std.num.parse_i64(w[3])?.to_i32(), kind: kind, dot: read_deg(w[5], w[6])?,
+                away: std.num.parse_i64(w[7])?.to_i32(), away_dot: read_deg(w[8], w[9])?,
+            },
+        })
+    } else if w[0] == "away" && n == 2 {
+        t.events.push(.Away(std.num.parse_i64(w[1])?))
+    } else if w[0] == "region" && n == 6 {
+        let a = read_deg(w[2], w[3])?
+        let b = read_deg(w[4], w[5])?
+        t.regions.push(Region { slot: std.num.parse_i64(w[1])?.to_i32(), rect: Rect { x0: a.x, y0: a.y, x1: b.x, y1: b.y } })
+    } else if w[0] == "bias" && n == 3 {
+        t.bias = read_deg(w[1], w[2])?
+    } else { fail BadTrace { line } }
+}
+
+fn read_deg(x: str, y: str) -> Deg fails { std.Malformed } {
+    Deg { x: std.num.parse_f32(x)?, y: std.num.parse_f32(y)? }
+}
+
+fn read_ray(w: [view str]) -> Ray fails { std.Malformed } {
+    Ray {
+        px: std.num.parse_f32(w[0])?, py: std.num.parse_f32(w[1])?, pz: std.num.parse_f32(w[2])?,
+        qx: std.num.parse_f32(w[3])?, qy: std.num.parse_f32(w[4])?, qz: std.num.parse_f32(w[5])?, qw: std.num.parse_f32(w[6])?,
+    }
+}
+
+/// Runs a trace through a fresh engine. One record per cue that got a press.
+pub fn replay(t: Trace, cfg: Config) -> Vec<Record> {
+    let e = Engine.new(cfg, t.regions.clone())
+    e.bias = t.bias
+    let out: Vec<Record> = []
+    let judge = Judge.new(0, NOTHING, 0)
+    let live = false
+    for ev in t.events {
+        match ev {
+            .Cue { now_ns, index, cue } => { judge = Judge.new(index, cue, now_ns); live = true },
+            .Away { now_ns } => { judge.away(now_ns) },
+            .Frame { f } => {
+                let h = e.step(f.input())
+                if !live { continue }
+                judge.see(f.now_ns, h)
+                if f.press { out.push(judge.press(f.now_ns, h, e.lock(f.now_ns))); live = false }
+            },
+        }
+    }
+    out
+}

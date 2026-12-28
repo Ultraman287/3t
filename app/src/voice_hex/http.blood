@@ -1,0 +1,96 @@
+/// Just enough HTTP for Hex's local API: one request per connection, always to 127.0.0.1, never blocking.
+namespace threet.voice_hex
+
+/// Where Hex answers. The token is a secret: it goes into requests and nowhere else.
+@derive(std.Json)
+struct Server { port: u16, token: str }
+
+/// One request under way. The descriptor is kept as a number so that a Call can sit in a Vec; `close` ends it.
+struct Call {
+    raw: i32,
+    tx: std.bytes.Bytes,
+    rx: std.bytes.Bytes,
+}
+
+struct Reply { status: u64, body: str }
+
+/// `stream` is the stream's own token, or "".
+fn Call.open(s: Server, method: str, path: str, stream: str, kind: str, body: [u8]) -> Call needs { std.sys.Net } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.with_capacity(body.len() + 512)
+    tx.push_str("$method $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer ${s.token}\r\nContent-Length: ${body.len()}\r\n")
+    if stream != "" { tx.push_str("X-Hex-Stream-Token: $stream\r\n") }
+    if kind != "" { tx.push_str("Content-Type: $kind\r\n") }
+    tx.push_str("\r\n")
+    tx.push_bytes(body)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        e => { close_fd(move fd); fail e }
+    }
+    Call { raw: std.os.into_raw(move fd), tx, rx: std.bytes.Bytes.new() }
+}
+
+fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn Call.close(move c: Call) needs { std.sys.Net } {
+    // Both can hold speech or its transcript.
+    c.tx.zeroize()
+    c.rx.zeroize()
+    close_fd(std.os.from_raw(c.raw))
+}
+
+/// Sends and receives what it can right now. True once the other side has closed.
+fn Call.step(mut c: Call) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(c.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    while c.tx.len() > 0 {
+        let n: u64 = try { std.sys.Net.send_from(fd, c.tx, 0)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break,
+            e => fail e,
+        }
+        c.tx.consume(n)
+    }
+    loop {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut c.rx, 65_536)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return false,
+            e => fail e,
+        }
+        if n == 0 { return true }
+    }
+}
+
+/// The reply, once all of it has arrived.
+fn reply_in(rx: std.bytes.Bytes, ended: bool) -> Option<Reply> {
+    let text = rx.to_str() ?? ""
+    let end = std.text.find(text, "\r\n\r\n") ?? 0
+    if end == 0 { return .None }
+    let head = std.text.ascii_lower_str(rx.to_str_range(0, end) ?? "")
+    let status = std.text.parse_u64(rx.to_str_range(9, 12) ?? "") ?? 0
+    let at = end + 4
+    let want: u64 = if !std.text.contains(head, "content-length:") {
+        if !ended { return .None }
+        rx.len() - at
+    } else { std.text.parse_u64(std.text.trim(std.text.split(std.text.split(head, "content-length:")[1], "\r\n")[0])) ?? 0 }
+    if rx.len() < at + want { return .None }
+    .Some(Reply { status, body: rx.to_str_range(at, at + want) ?? "" })
+}
+
+/// A whole request that Hex answers at once. Waits at most `limit_ms`.
+fn ask(s: Server, method: str, path: str, stream: str, kind: str, body: [u8], limit_ms: u64) -> Reply needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let c = Call.open(s, method, path, stream, kind, body)?
+    let until = std.perf.now_ns() + limit_ms * 1_000_000
+    let got = try { c.wait(until)? } catch { e => { c.close(); fail e } }
+    c.close()
+    got
+}
+
+fn Call.wait(mut c: Call, until: u64) -> Reply needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let ended = c.step()?
+        if reply_in(c.rx, ended) is .Some(r) { return r }
+        if ended { fail std.sys.io(.UnexpectedEof, "hex") }
+        if std.perf.now_ns() > until { fail std.sys.io(.TimedOut, "hex") }
+        std.sys.Clock.sleep(std.time.nanos(300_000))
+    }
+}

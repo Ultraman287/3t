@@ -1,0 +1,246 @@
+/// Pairing by eye and trigger: a machine's address and T3's twelve-letter code, on keys 4.7 by 5.9 degrees.
+/// Pure. `Ui` owns one while it is on show; the finished link leaves through `press` once and is not kept.
+///
+/// T3's pairing link is `<address>/pair#token=<code>` (packages/shared/src/remote.ts); the code has 12 letters of 32 that
+/// cannot be mistaken for each other (packages/contracts/src/auth.ts). So the code fills one page of keys exactly.
+namespace threet.ui
+
+/// Keys are aimed at as slots from here up. They are far more than targeting can vote on, so a press takes the lit key.
+pub const KEY_SLOT: i32 = 32
+/// The button in the centre.
+pub const BUTTON_SLOT: i32 = 7
+
+pub const CODE_LEN: u64 = 12
+priv const CODE_LETTERS: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+/// T3's own default.
+priv const PORT: str = ":3773"
+priv const ADDRESS_MAX: u64 = 120
+
+@derive(Copy, Eq)
+pub enum Page { Digits, Letters, Code, Ways, Scan, Found, Tail }
+
+pub enum Act { Type { text: str }, Delete, Turn { to: Page }, Scheme, Pair, Tail { on: bool }, Close }
+
+pub struct KeyCap { act: Act, label: str, col: u32, row: u32, cols: u32 }
+
+pub struct Entry {
+    address: str
+    code: str
+    page: Page
+    /// The wearer's choice; None follows the address.
+    secure: Option<bool>
+    /// Why the last try failed.
+    problem: str
+    /// The address and code came from a QR code.
+    scanned: bool
+    /// How the scanner stands, and whether this app could make the room visible.
+    scan: threet.tx.Scan
+    room: bool
+    /// The login that is asked for may send too.
+    acts: bool
+    /// Tailscale, as the state has it, and what was pressed about it.
+    tail: threet.model.Tailnet
+    want_tail: Option<bool>
+    /// The wearer wants the keys gone.
+    closed: bool
+    /// The key that is lit.
+    priv aim: Meant
+}
+
+pub fn Entry.new() -> Entry { Entry { address: "", code: "", page: .Digits, secure: .None, problem: "", scanned: false, scan: .Off, room: false, acts: false, tail: threet.model.no_tailnet(), want_tail: .None, closed: false, aim: Meant {} } }
+
+pub fn Entry.keys(e: Entry) -> Vec<KeyCap> {
+    if e.page is .Ways | .Scan | .Found | .Tail { return e.way_keys() }
+    let out: Vec<KeyCap> = []
+    match e.page {
+        .Digits => {
+            for i in 0..9 { out.push(typed(["1", "2", "3", "4", "5", "6", "7", "8", "9"][i], (i % 3) * 2, i / 3, 2)) }
+            // Where private networks begin: three presses less each time.
+            for i in 0..3 { out.push(typed(["192.168.", "10.", "100."][i], 6, i, 2)) }
+            for i in 0..3 { out.push(typed([".", "0", ":"][i], i * 2, 3, 2)) }
+            out.push(typed(PORT, 6, 3, 2))
+        }
+        .Letters => {
+            let all = "abcdefghijklmnopqrstuvwxyz-."
+            for i in 0..all.len() { out.push(typed(all[i..i + 1], i % 8, i / 8, 1)) }
+            out.push(typed(".local", 4, 3, 2))
+            out.push(typed(".ts.net", 6, 3, 2))
+        }
+        _ => for i in 0..CODE_LETTERS.len() { out.push(typed(CODE_LETTERS[i..i + 1], i % 8, i / 8, 1)) }
+    }
+    out.push(KeyCap { act: .Delete, label: "Delete", col: 0, row: 4, cols: 2 })
+    if e.page is .Code {
+        out.push(KeyCap { act: .Turn { to: .Digits }, label: "Address", col: 2, row: 4, cols: 2 })
+        out.push(KeyCap { act: .Close, label: "Close", col: 4, row: 4, cols: 2 })
+        if e.code.len() == CODE_LEN { out.push(KeyCap { act: .Pair, label: "Pair", col: 6, row: 4, cols: 2 }) }
+    } else {
+        out.push(if e.page is .Digits { KeyCap { act: .Turn { to: .Letters }, label: "abc", col: 2, row: 4, cols: 2 } } else { KeyCap { act: .Turn { to: .Digits }, label: "123", col: 2, row: 4, cols: 2 } })
+        if e.address.len() > 2 {
+            out.push(KeyCap { act: .Scheme, label: if e.is_secure() { "Use http" } else { "Use https" }, col: 4, row: 4, cols: 2 })
+            out.push(KeyCap { act: .Turn { to: .Code }, label: "Next", col: 6, row: 4, cols: 2 })
+        } else { out.push(KeyCap { act: .Close, label: "Close", col: 4, row: 4, cols: 2 }) }
+    }
+    out
+}
+
+priv fn typed(text: view str, col: u64, row: u64, cols: u32) -> KeyCap {
+    KeyCap { act: .Type { text: text.to_owned() }, label: text.to_owned(), col: col.to_u32(), row: row.to_u32(), cols }
+}
+
+/// Call each frame with the slot looked at.
+pub fn Entry.look(mut e: Entry, slot: i32, now_ms: i64) {
+    e.aim.look(if slot >= KEY_SLOT { slot - KEY_SLOT } else { -1 }, now_ms)
+}
+
+/// Types the lit key. The link, once complete.
+pub fn Entry.press(mut e: Entry, now_ms: i64) -> Option<str> {
+    let at = e.aim.at(now_ms)
+    e.aim.spend()
+    if at < 0 { return .None }
+    let keys = e.keys()
+    let .Some(k) = keys.get_view(at.to_u64()) else { return .None }
+    match k.act {
+        .Type { text } => {
+            e.problem = ""
+            if e.page is .Code { if e.code.len() < CODE_LEN { e.code.push(text) } }
+            else if e.address.len() + text.len() <= ADDRESS_MAX { e.address.push(text) }
+        }
+        .Delete => e.back()
+        .Turn { to } => {
+            // Typing after a scan begins anew: half of one address and a code for another would help nobody.
+            if (to is .Digits | .Scan) && e.scanned { e.address = ""; e.code = ""; e.secure = .None; e.scanned = false }
+            if e.page is .Ways | .Scan | .Found | .Tail { e.problem = "" }
+            e.page = to
+        }
+        .Tail { on } => { e.want_tail = .Some(on) }
+        .Scheme => { e.secure = .Some(!e.is_secure()) }
+        .Close => { e.closed = true }
+        .Pair => {
+            let link = link_for(e.base(), e.code)
+            // A code works once. Keeping it would only invite another try with it.
+            e.code = ""
+            return .Some(link)
+        }
+    }
+    .None
+}
+
+pub fn Entry.back(mut e: Entry) {
+    if e.page is .Ways | .Scan | .Found | .Tail { e.problem = ""; e.page = if e.page is .Tail && e.is_found() { .Found } else { .Ways }; return }
+    if e.page is .Code {
+        if e.code.is_empty() { e.page = .Digits } else { e.code = e.code[0..e.code.len() - 1].clone() }
+    } else if !e.address.is_empty() { e.address = e.address[0..e.address.len() - 1].clone() }
+}
+
+/// Back to where the mistake most likely is.
+pub fn Entry.failed(mut e: Entry, reason: str, text: str) {
+    e.code = ""
+    let (page, say): (Page, str) = match reason {
+        "bad_link" | "used" => (.Code, "That code did not work. Each code works once: create a new one.")
+        "expired" => (.Code, "That code has expired. Create a new one.")
+        "denied" => (.Code, "The headset was not allowed in. Create a new code to try again.")
+        "no_read_scope" => (.Code, "That code does not allow reading threads. Create another one.")
+        "unreachable" | "timeout" => (.Digits, "Nothing answered there. Check the address, and that T3 is shared on the network.")
+        "server_too_old" => (.Digits, "T3 there is too old for this app. Update it first.")
+        "server_too_new" => (.Digits, "T3 there is newer than this app. Update the app first.")
+        "already_paired" => (.Digits, "That machine is paired already.")
+        "cannot_store" => (.Code, "The login could not be saved on the headset. Is its storage full?")
+        "cancelled" => (.Code, "")
+        _ => (.Code, if text.is_empty() { "That did not work." } else { text.clone() })
+    }
+    // A link from a file leaves no address here to keep.
+    if reason == "needs_tailnet" { say = text.clone() }
+    e.page = if reason == "needs_tailnet" { .Tail } else if e.scanned { .Ways } else if e.address.is_empty() { .Digits } else if page is .Digits && e.is_named() { .Letters } else { page }
+    e.problem = say
+}
+
+/// Letters in the address: a name, not numbers.
+priv fn Entry.is_named(e: Entry) -> bool { std.text.find_byte_from(e.address, 0) { b => b >= 97 && b <= 122 } is .Some(_) }
+
+/// A name on the internet or a tailnet has a certificate; numbers and local names do not.
+pub fn Entry.is_secure(e: Entry) -> bool {
+    let host: view str = e.address[0..(std.text.find_byte_from(e.address, 0) { b => b == 58 } ?? e.address.len())]
+    e.secure ?? (e.is_named() && std.text.contains(host, ".") && !std.text.ends_with(host, ".local"))
+}
+
+/// The address as it will be used.
+pub fn Entry.base(e: Entry) -> str { base_for(e.address, e.is_secure()) }
+
+priv fn base_for(address: str, secure: bool) -> str {
+    if secure { return "https://$address" }
+    if std.text.contains(address, ":") { "http://$address" } else { "http://$address$PORT" }
+}
+
+priv fn link_for(base: str, code: str) -> str { "$base/pair#token=$code" }
+
+/// For developers: the content of a file or an argument, either T3's link or `address code`. The core judges the link.
+pub fn pasted_link(text: str) -> Option<str> {
+    let words = [w.clone() for w in std.text.split(std.text.replace_ascii_byte(std.text.replace_ascii_byte(std.text.trim(text), 10, 32), 13, 32), " ") if !w.is_empty()]
+    if words.len() == 1 && std.text.contains(words[0], "://") { return .Some(words[0].clone()) }
+    if words.len() != 2 { return .None }
+    let e = Entry.new()
+    e.address = words[0].clone()
+    .Some(link_for(if std.text.contains(e.address, "://") { std.text.trim_end(std.text.replace(e.address, "/pair", "")) } else { e.base() }, words[1]))
+}
+
+// The keyboard uses the centre panel, held a little larger than the reader.
+pub fn entry_area() -> Area { Area { az: 0.0, el: -1.0, w: 40.0, h: 40.0 * READER_PX_H / READER_PX_W } }
+
+priv const KEY_X: f32 = 30.0
+priv const KEY_Y: f32 = 305.0
+priv const KEY_W: f32 = 120.0
+priv const KEY_H: f32 = 150.0
+/// Between the drawn keys. Aiming has no gaps: the nearer key always wins.
+priv const KEY_GAP: f32 = 6.0
+
+pub fn KeyCap.area(k: KeyCap) -> Area { entry_area().part(KEY_X + k.col.to_f32() * KEY_W, KEY_Y + k.row.to_f32() * KEY_H, k.cols.to_f32() * KEY_W, KEY_H) }
+
+pub fn Entry.regions(e: Entry) -> Vec<threet.targeting.Region> {
+    let out: Vec<threet.targeting.Region> = []
+    for k in e.keys() { out.push(k.area().target(KEY_SLOT + out.len().to_i32())) }
+    out
+}
+
+pub fn Entry.key(e: Entry) -> u64 {
+    let page: u64 = match e.page { .Digits => 30, .Letters => 31, .Code => 32, .Ways => 33, .Scan => 34, .Found => 35, .Tail => 36 }
+    let k = mixed(mixed(page, e.address, e.code), e.problem, if e.is_secure() { "s" } else { "" })
+    if page < 33 { return k }
+    mixed(mixed(k, scan_words(e).0, "${e.room} ${e.acts}"), tail_words(e.tail), "${e.tail.url}${tail_word(e.tail)}")
+}
+
+pub fn draw_entry_page(p: threet.tx.Panel, e: Entry) needs { threet.tx.Raw } {
+    if e.page is .Ways | .Scan | .Found | .Tail { draw_way(p, e) } else { draw_typed(p, e) }
+    for k in e.keys() {
+        let (x, y, w) = (KEY_X + k.col.to_f32() * KEY_W + KEY_GAP, KEY_Y + k.row.to_f32() * KEY_H + KEY_GAP, k.cols.to_f32() * KEY_W - 2.0 * KEY_GAP)
+        let go = k.act is .Pair || (k.act is .Turn { to: .Code }) || (e.page is .Ways && (k.act is .Turn { to: .Scan }))
+        let own = !(k.act is .Type { .. })
+        p.rect(x, y, w, KEY_H - 2.0 * KEY_GAP, 18.0, if go { ACCENT } else if own { RAISED } else { SURFACE })
+        let size: f32 = if k.label.len() == 1 { 48.0 } else { 32.0 }
+        let _ = p.text(x, y + KEY_H / 2.0 - KEY_GAP - 0.65 * size, w, threet.tx.Type { size, weight: 600, align: .Center, lines: 1 }, if go { ON_ACCENT } else { INK }, k.label)
+    }
+}
+
+/// What was typed so far.
+priv fn draw_typed(p: threet.tx.Panel, e: Entry) needs { threet.tx.Raw } {
+    let code = e.page is .Code
+    let line = threet.tx.Type { size: 25.0, align: .Center, lines: 2 }
+    let _ = p.text(60.0, 20.0, 900.0, threet.tx.Type { size: 36.0, weight: 650, align: .Center, lines: 1 }, INK, if code { "The code" } else { "Where does T3 run?" })
+    if e.problem.is_empty() {
+        let _ = p.text(60.0, 72.0, 900.0, line, SOFT, if code { "The 12 letters after  token=  in the pairing link." } else { "Run  t3 pair  on that computer. Its link begins with the address." })
+    } else { let _ = p.text(60.0, 72.0, 900.0, line, BAD, e.problem) }
+    p.rect(KEY_X + 3.0, 150.0, 954.0, 118.0, 18.0, INSET)
+    if code {
+        // Three times four, as people read codes aloud.
+        for i in 0..CODE_LEN {
+            let x = 105.0 + 62.0 * i.to_i64().to_f32() + 36.0 * (i / 4).to_i64().to_f32()
+            p.rect(x, 240.0, 48.0, 4.0, 2.0, if i == e.code.len() { ACCENT } else { HAIRLINE })
+            if i < e.code.len() { let _ = p.text(x, 178.0, 48.0, threet.tx.Type { size: 44.0, weight: 600, font: .Mono, align: .Center, lines: 1 }, INK, e.code[i..i + 1].clone()) }
+        }
+    } else if e.address.is_empty() {
+        let _ = p.text(60.0, 188.0, 900.0, threet.tx.Type { size: 30.0, align: .Center, lines: 1 }, FAINT, "for example 192.168.1.20 or desk.local")
+    } else {
+        let base = e.base()
+        let size: f32 = if base.len() <= 36 { 40.0 } else if base.len() <= 56 { 27.0 } else { 22.0 }
+        let _ = p.text(50.0, 209.0 - 0.65 * size, 920.0, threet.tx.Type { size, weight: 600, font: .Mono, align: .Center, lines: 1 }, INK, base)
+    }
+}

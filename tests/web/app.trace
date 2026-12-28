@@ -1,0 +1,66 @@
+# tests/web/app.sh: the real app on the scripted feed, whose thread "One of every kind of item" has a page and two pictures.
+# The thread is the first of page 2. The scrolling brings the page's card to the middle.
+0      gaze=0,0
+1300   down=next
+1350   down=
+1500   gaze=-28,13
+2000   down=select
+2050   down=
+2300   gaze=0,0
+4600   scroll=1
+4900   scroll=0
+5400   scroll=1
+5700   scroll=0
+6000   shot=01-cards
+# The page, and the eyes on its button "Add one".
+6100   down=select
+6150   down=
+6400   shot=02-opening
+10500  shot=03-page
+10600  gaze=-14.55,8.38
+11000  down=select
+11050  down=
+11600  shot=04-counted
+# The stick belongs to the list under the eyes, then to the page.
+11700  gaze=0,0
+12100  scroll=-0.6
+12500  scroll=0
+12900  shot=05-list-scrolled
+# A hand points better than eyes: it moves to "Reset", and wins over the eyes until it rests.
+13000  aim_r=-10,8
+13100  aim_r=-10.46,8.5
+13400  shot=06-hand
+13500  down=select
+13550  down=
+14000  shot=07-reset
+14100  aim_r=off gaze=-11.75,-5.71
+14600  down=select
+14650  down=
+15300  shot=08-link
+# Back to the page, then Close with the eyes.
+15400  down=back
+15450  down=
+15900  shot=09-back
+16000  gaze=12.51,15.21
+16500  down=select
+16550  down=
+17000  shot=10-reader
+# A picture, large, and out of it with BACK.
+17100  gaze=0,-8
+17600  down=select
+17650  down=
+18600  shot=11-picture
+18700  down=back
+18750  down=
+19200  shot=12-reader-again
+# The same page again, from the running browser; looking at a thread beside it must not close it.
+19300  gaze=0,0
+19800  down=select
+19850  down=
+21300  shot=13-again
+21400  gaze=-28,0
+21900  shot=14-looking-away
+22000  down=select
+22050  down=
+23000  shot=15-other-thread
+23100  note=end

@@ -1,0 +1,47 @@
+/// Where the open thread comes from, and its agents: what the core said of them, held and joined. docs/PROTOCOL.md, section 5.
+namespace threet.model
+
+pub struct Tree {
+    /// None until the core has said it.
+    lineage: Option<Lineage> = .None,
+    /// Of the agents. `Closed` until they were asked for.
+    state: ViewState = .Closed,
+    nodes: Vec<Node> = [],
+    over_limit: u64 = 0,
+    /// Why they could not be loaded.
+    text: str = "",
+}
+
+pub fn NodeState.is_over(n: NodeState) -> bool { n is .Done | .Failed | .Cancelled | .Interrupted }
+pub fn NodeState.is_at_work(n: NodeState) -> bool { n is .Pending | .Running | .Waiting }
+
+/// It waits for a person.
+pub fn Node.asks(n: Node) -> bool { n.needs_you > 0 || (n.waits is .Approval | .Input | .Action | .Request) }
+
+/// There is something for the agents page to show: agents, or where the thread comes from.
+pub fn Tree.has_any(t: Tree) -> bool {
+    if !t.nodes.is_empty() { return true }
+    if t.lineage is .Some(l) { l.live + l.over > 0 || !l.up.is_empty() || l.from.is_some() } else { false }
+}
+
+/// The open thread takes no words by its nature.
+pub fn State.only_reads(s: State) -> bool { if s.nav.tree.lineage is .Some(l) { !l.talks } else { false } }
+
+/// Who to write to instead: the last thread above that is there.
+pub fn State.write_to(s: State) -> str {
+    if s.nav.tree.lineage is .Some(l) { if !l.up.is_empty() { return l.up[l.up.len() - 1].title.clone() } }
+    ""
+}
+
+priv fn put_tree(mut t: Tree, state: ViewState, move items: Vec<Node>, over_limit: u64, text: str) {
+    t.state = state
+    t.text = text.clone()
+    // Loading says only that more will come: what is on show stays until then.
+    if (state is .Loading) && items.is_empty() { return }
+    t.nodes = items
+    t.over_limit = over_limit
+}
+
+priv fn put_node(mut t: Tree, move n: Node) {
+    if t.nodes.find_index({ x => x.id == n.id }) is .Some(i) { t.nodes[i] = n } else { t.nodes.push(n) }
+}

@@ -1,0 +1,751 @@
+/// A scripted feed with invented threads, for building and testing without a server or a core. It speaks as the core does and
+/// shows every state the app must handle: two machines whose threads share ids, a group over both and another of the same
+/// name, every kind of item and request, words of a later version, and every way a machine can be away. A round lasts a minute.
+namespace threet.net
+
+priv const TICK_MS: u64 = 20
+priv const ROUND_MS: u64 = 60_000
+priv const DESK: str = "fake-desk"
+priv const SERVER: str = "fake-server"
+
+priv struct Reply {
+    thread: threet.model.Key,
+    item_id: str,
+    text: str,
+    /// Bytes of `text` already shown.
+    shown: u64 = 0,
+    from_ms: u64,
+}
+
+priv struct Later { at_ms: u64, message: threet.model.FromCore }
+
+priv struct Feed {
+    now: u64 = 0,
+    /// Real time at which the feed started, for plausible timestamps.
+    epoch_ms: i64 = 0,
+    writes: bool,
+    /// Where the files of the invented threads are: image.png, tab.png and page.html. "": there are none.
+    files: str = "",
+    /// The core is up and has greeted.
+    up: bool = false,
+    cores: u64 = 0,
+    envs: Vec<threet.model.Env> = [],
+    rows: Vec<(str, threet.model.ThreadRow)> = [],
+    history: Vec<(threet.model.Key, Vec<threet.model.Item>)> = [],
+    open: Option<threet.model.Key> = .None,
+    replies: Vec<Reply> = [],
+    asks: Vec<(threet.model.Key, Vec<threet.model.Ask>)> = [],
+    later: Vec<Later> = [],
+    next_id: u64 = 1,
+    next_rev: u64 = 1,
+    out: Vec<threet.model.FromNet> = [],
+}
+
+priv fn desk(id: str) -> threet.model.Key { on(DESK, id) }
+priv fn on(env: str, id: str) -> threet.model.Key { threet.model.Key { env: env.clone(), id: id.clone() } }
+
+/// What `--fake-sends` may write to: the desk's threads, new ones there, and the thread with every kind of request.
+pub fn fake_threads() -> Vec<threet.model.Key> {
+    let all = [on(DESK, "fake-${i + 1}") for i in 0..8]
+    all.push(on(DESK, ""))
+    all.push(on(SERVER, "fake-4"))
+    all.push(on(SERVER, "fake-3"))
+    all
+}
+
+priv fn machine(id: str, name: str, icon: str) -> threet.model.Env {
+    threet.model.Env { id: id.clone(), name: name.clone(), icon: icon.clone(), phase: .Online, scopes: ["orchestration:read"], server_version: "0.0.0" }
+}
+
+/// What the machines of the feed can run. The names are invented like everything else here.
+priv fn offered() -> Vec<threet.model.ModelChoice> {
+    let efforts: Vec<threet.model.Choice> = [choice("low", "Low"), choice("medium", "Medium"), choice("high", "High")]
+    [
+        threet.model.ModelChoice { provider: "Agent", provider_name: "Agent", model: "Model", name: "Model", effort_id: "effort", effort: "medium", efforts: efforts.clone() },
+        threet.model.ModelChoice { provider: "Agent", provider_name: "Agent", model: "small", name: "Small model" },
+        threet.model.ModelChoice { provider: "Other", provider_name: "Other agent", model: "big", name: "Big model", effort_id: "thinking", effort: "high", efforts },
+    ]
+}
+
+/// Every reason a machine can be away, in the order the script shows them.
+priv fn away(i: u64) -> threet.model.Env {
+    let e = machine(SERVER, "Server", "server")
+    let (phase, reason, fix, detail): (threet.model.EnvPhase, threet.model.EnvReason, threet.model.Fix, str) = match i {
+        0 => (.Reconnecting, .Unreachable, .Wait, ""),
+        1 => (.Reconnecting, .Timeout, .Retry, ""),
+        2 => (.Reconnecting, .ServerError, .Wait, ""),
+        3 => (.Reconnecting, .ApprovalPending, .ApproveOnServer, ""),
+        4 => (.Offline, .HeadsetOffline, .Wait, ""),
+        5 => (.Offline, .Unreachable, .Wait, "Usually asleep at night"),
+        6 => (.Blocked, .NotPaired, .Pair, ""),
+        7 => (.Blocked, .Expired, .Pair, ""),
+        8 => (.Blocked, .Revoked, .Pair, ""),
+        9 => (.Blocked, .Permission, .Pair, ""),
+        10 => (.Blocked, .ServerTooOld, .UpdateServer, ""),
+        11 => (.Blocked, .ServerTooNew, .UpdateApp, ""),
+        12 => (.Blocked, .Configuration, .Pair, ""),
+        13 => (.Blocked, .Other, .Retry, "T3 answered: 418"),
+        14 => (.Connecting, .Nothing, .Nothing, ""),
+        _ => (.Syncing, .Nothing, .Nothing, ""),
+    }
+    e.phase = phase
+    e.reason = reason
+    e.fix = fix
+    e.detail = detail
+    e.away_is_normal = i == 5
+    if i < 3 { e.attempt = i + 1 }
+    e
+}
+priv const AWAY_STATES: u64 = 16
+
+priv fn row(id: str, project: str, title: str, status: threet.model.ThreadStatus, preview: str) -> threet.model.ThreadRow {
+    let r = threet.model.ThreadRow {
+        id: id.clone(), rev: 1, title: title.clone(), project: "project-$project", project_name: project.clone(), status, preview: preview.clone(),
+        section: if status is .Working | .Waiting { .Working } else { .Active }, updated_ms: 0, provider: "Agent", model: "Model", model_name: "Model", effort: "medium", effort_name: "Medium",
+    }
+    if status is .Approval | .Input | .Action | .Request { r.needs_you = 1; r.needs_you_min = true }
+    r
+}
+
+priv fn grouped(move r: threet.model.ThreadRow, id: str, icon: str) -> threet.model.ThreadRow {
+    r.group = id.clone()
+    r.group_name = "Autumn release"
+    r.group_icon = icon.clone()
+    r
+}
+
+priv fn done(move r: threet.model.ThreadRow) -> threet.model.ThreadRow { r.unread = true; r }
+
+priv fn seed_rows() -> Vec<(str, threet.model.ThreadRow)> {
+    let limited = row("fake-5", "Docs", "Translate the handbook", .Limited, "The usage limit resets at 18:00.")
+    limited.limit_reset_ms = 1
+    let strange = row("fake-6", "Lab", "A state from a later version", .Other, "")
+    strange.reason = "Levitating"
+    let snoozed = row("fake-7", "Lab", "Look at this again on Monday", .Ready, "")
+    snoozed.section = .Snoozed
+    let settled = row("fake-8", "Lab", "Rename the package", .Ready, "Renamed.")
+    settled.section = .Settled
+    settled.settled = true
+    let busy = grouped(row("fake-1", "Search", "Fix indexing stall", .Working, "Reading the query plan. The index scan looks wrong."), "group-a", "rocket")
+    busy.agents = 2
+    busy.pinned = true
+    busy.section = .Pinned
+    let step = row("fake-10", "Lab", "Sign in to the package registry", .Action, "")
+    step.reason = "Waiting for you to sign in"
+    [
+        (DESK, move busy),
+        (DESK, row("fake-2", "Billing", "Migrate webhooks to the new handler", .Approval, "May I run the migration against staging?")),
+        (DESK, done(row("fake-3", "Website", "Write release notes for the autumn update, including the breaking changes in the export format", .Ready, "The notes are ready. I grouped them by area and put the breaking changes first."))),
+        (DESK, row("fake-4", "Toolchain", "Upgrade the compiler", .Failed, "The provider closed the connection.")),
+        (DESK, row("fake-5", "Mobile", "日本語 UI 🚀 polish", .Ready, "You: Looks good, thanks")),
+        (DESK, row("fake-6", "Renderer", "Profile slow frames", .Working, "Recording a trace. Two frames went over budget so far.")),
+        (DESK, row("fake-7", "Docs", "Explain the sync protocol", .Ready, "")),
+        (DESK, done(grouped(row("fake-8", "Search", "Tune ranking weights", .Ready, "Recall rose from 0.81 to 0.86. The change is on a branch."), "group-a", ""))),
+        // The same ids as above on another machine, and a group of the same name that is another group.
+        (SERVER, grouped(row("fake-1", "Backups", "Rotate the backups", .Waiting, "Waiting for the nightly job."), "group-b", "box")),
+        (SERVER, grouped(row("fake-2", "Search", "Publish the packages", .Preparing, ""), "group-a", "rocket")),
+        (SERVER, row("fake-3", "Lab", "One of every kind of item", .Ready, "Every kind of entry, one after another.")),
+        (SERVER, row("fake-4", "Lab", "One of every kind of request", .Input, "Which of these can you read?")),
+        (SERVER, move limited),
+        (SERVER, move strange),
+        (SERVER, move snoozed),
+        (SERVER, move settled),
+        (SERVER, row("fake-9", "Lab", "A guest asks something", .Request, "Could you try the smaller model?")),
+        (SERVER, move step),
+        (SERVER, row("fake-11", "Lab", "Starts its agent again", .Reconnecting, "")),
+        (SERVER, row("fake-12", "Lab", "Reaches for its agent", .Connecting, "")),
+        (SERVER, row("fake-13", "Lab", "Its machine is away", .Offline, "")),
+    ]
+}
+
+priv const PROSE: [str; 3] = [
+    "I found the cause. The index is rebuilt on **every** write, because the dirty flag is never cleared.\n\n- `flush()` returns early when the queue is empty\n- the flag is only cleared after a full flush\n\n```rust\nif queue.is_empty() { self.dirty = false; return Ok(()); }\n```\n\nWith that change the stall is gone: 40 ms instead of 3.2 s. 🚀 ",
+    "The tests pass now. I also looked at the retry path, which had the same mistake, and added a case for it. Next I will run the full suite and compare timings with the previous build. ",
+    "Short answer: yes. The longer one is that both versions work, but the second allocates once per row, and with a million rows that is most of the time spent. 日本語のテキストも確認しました。 ",
+]
+
+/// One item of each kind, and one of a kind that does not exist yet.
+priv fn bodies() -> Vec<(str, str, threet.model.Body)> {
+    let steps: Vec<threet.model.Step> = [
+        threet.model.Step { text: "Run the tests", state: .Done }, threet.model.Step { text: "Compare", state: .Running },
+        threet.model.Step { text: "Report", state: .Pending },
+    ]
+    let heights: Vec<threet.model.HeightAt> = [threet.model.HeightAt { width: 360, height: 610 }, threet.model.HeightAt { width: 728, height: 420 }]
+    [
+        ("", "Compare the two layouts.", .User { from: "person", from_name: "", intent: "start" }),
+        ("layout.png", "", .Image { ref: "fake/image", mime: "image/png", width: 1280, height: 800 }),
+        ("", "Also check the sidebar.", .User { from: "thread", from_name: "Release plan", intent: "steer" }),
+        ("", "Both need the same data.", .Reasoning),
+        ("", "I will run the tests first.", .Agent { phase: .Commentary }),
+        ("To do", "", .Todo { steps }),
+        ("npm test", "", .Tool { tool: .Command, detail: "1 failed, 41 passed", more: false, exited: true, exit_code: 1, files: 0, added: 0, removed: 0 }),
+        ("src/index/worker.ts", "", .Tool { tool: .Edit, detail: "@@ -1 +1 @@\n-const batch = 50\n+const batch = 200", more: false, exited: false, exit_code: 0, files: 1, added: 12, removed: 3 }),
+        ("src/index/queue.ts", "", .Tool { tool: .Read, detail: "", more: false, exited: false, exit_code: 0, files: 0, added: 0, removed: 0 }),
+        ("batch", "", .Tool { tool: .Search, detail: "", more: false, exited: false, exit_code: 0, files: 4, added: 0, removed: 0 }),
+        ("queue back pressure", "", .Tool { tool: .Web, detail: "", more: false, exited: false, exit_code: 0, files: 0, added: 0, removed: 0 }),
+        ("charts: show_chart", "", .Tool { tool: .Mcp, detail: "", more: true, exited: false, exit_code: 0, files: 0, added: 0, removed: 0 }),
+        ("custom_tool", "", .Tool { tool: .Other, detail: "", more: false, exited: false, exit_code: 0, files: 0, added: 0, removed: 0 }),
+        ("6 files changed", "", .Tool { tool: .Changes, detail: "", more: true, exited: false, exit_code: 0, files: 6, added: 120, removed: 30 }),
+        ("Check the mobile layout", "Reading styles", .Subagent { child_env: SERVER, child_thread: "fake-child", model: "Small model", result: "" }),
+        ("Latency by day", "", .Visual { ref: "fake/page", height: 420, heights }),
+        ("Settings", "", .Browser { tab: "tab-1", url: "http://localhost:5173/settings", ref: "fake/tab", live: true }),
+        ("Write the changelog", "", .Link { rel: "created", to_env: DESK, to_thread: "fake-3" }),
+        ("", "**Heads up:** the tests need a database.", .Sent),
+        ("", "# Plan\n\n1. Raise the batch size\n2. Add a test", .Plan { plan: "plan-1", plan_state: "active" }),
+        ("The provider closed the connection.", "Retry 1 of 3", .Notice { level: .Error, what: "error" }),
+        ("Which layout do you prefer?", "", .Ask { ask: "ask-0" }),
+        ("Hologram", "A cube, 3 cm wide", .Other { type: "hologram" }),
+        ("", "| Layout | Result |\n|---|---|\n| Tabs | faster |\n\nMeasured as in [the guide](https://example.com/), see also https://www.iana.org/domains.", .Agent { phase: .Final }),
+    ]
+}
+
+priv fn choice(id: str, label: str) -> threet.model.Choice { threet.model.Choice { id: id.clone(), label: label.clone() } }
+
+priv fn ask(id: str, kind: threet.model.AskKind, what: str, title: str, text: str, why: threet.model.Why) -> threet.model.Ask {
+    threet.model.Ask {
+        id: id.clone(), kind, what: what.clone(), state: .Pending, blocking: true, created_ms: 1, title: title.clone(), text: text.clone(),
+        complete: !(why is .Incomplete), digest: "digest-$id", why,
+        why_text: match why { .ReadOnly => "The app was started for reading only", .OtherDevice => "Open T3 on another device", _ => "" },
+    }
+}
+
+/// As the core has it when it may act.
+priv fn answerable(move a: threet.model.Ask) -> threet.model.Ask {
+    if !(a.why is .ReadOnly) { return a }
+    if !(a.kind is .Approval | .Question | .Plan | .Queued) { a.why = .Unsupported; a.why_text = "Answer it on another device"; return a }
+    a.why = .Nothing
+    a.why_text = ""
+    a.can_answer = true
+    if a.options.is_empty() && (a.kind is .Approval) { a.options = [choice("accept", "Allow once"), choice("decline", "Deny")] }
+    if a.kind is .Queued { a.options = [choice("send", "Send it now"), choice("cancel", "Take it out")]; a.confirm = .Press }
+    if a.kind is .Question { a.can_dismiss = true; a.confirm = .Press }
+    a
+}
+
+/// One request of each kind, and each kind of approval.
+priv fn requests() -> Vec<threet.model.Ask> {
+    let pick = ask("ask-0", .Question, "", "Which layout do you prefer?", "", .ReadOnly)
+    let tabs = choice("tabs", "Tabs")
+    tabs.text = "Faster to scan"
+    pick.questions = [
+        threet.model.Question { id: "q1", header: "Layout", text: "Which layout do you prefer?", options: [move tabs, choice("cards", "Cards")], required: true },
+        threet.model.Question { id: "q2", text: "Where should it apply?", options: [choice("web", "Web"), choice("mobile", "Mobile")], multi: true, custom: true },
+    ]
+    let allow = ask("ask-1", .Approval, "command", "Run a command", "npm test -- --run indexing", .ReadOnly)
+    let always = choice("always", "Always allow in this project")
+    always.warning = "Applies to every thread in the project."
+    always.project_wide = true
+    allow.options = [choice("accept", "Allow once"), move always, choice("decline", "Deny")]
+    allow.reason = "Checks the fix before committing."
+    let secret = ask("ask-7", .Secret, "", "An API key is needed", "For the staging server", .OtherDevice)
+    secret.fields = [threet.model.Field { name: "key", label: "API key", secret: true }]
+    let push = ask("ask-6", .Approval, "push-hooks", "Allow an app", "Run this repository's push hooks?", .ReadOnly)
+    push.warning = "These commands run on this machine"
+    let answered = ask("ask-20", .Question, "", "Keep the old index?", "", .NotPending)
+    answered.state = .Answered
+    answered.result = "Yes"
+    answered.result_by = "Answered elsewhere"
+    [
+        move pick, move allow,
+        ask("ask-2", .Approval, "file-read", "Read a file", "/etc/hosts", .ReadOnly),
+        ask("ask-3", .Approval, "file-change", "Change a file", "src/index/worker.ts", .ReadOnly),
+        ask("ask-4", .Approval, "permission", "Grant a permission", "Allow web access for this project", .ReadOnly),
+        ask("ask-5", .Approval, "mcp-elicitation", "Allow an app", "Allow Calendar to read this week's events?", .ReadOnly),
+        move push, move secret,
+        ask("ask-8", .LinkMachine, "", "Link another machine", "", .OtherDevice),
+        ask("ask-9", .Handoff, "", "Move this thread to another machine", "Suggested: Workstation", .ReadOnly),
+        ask("ask-10", .Feedback, "", "Preview tool times out", "A report to the makers of T3", .ReadOnly),
+        ask("ask-11", .SignIn, "", "Sign in to Calendar", "", .OtherDevice),
+        ask("ask-12", .Outside, "", "Waiting for the deploy", "", .NothingToAnswer),
+        ask("ask-13", .App, "", "An app wants to show itself", "", .Unsupported),
+        ask("ask-14", .Plan, "", "A plan is ready", "1. Raise the batch size", .ReadOnly),
+        ask("ask-15", .Queued, "", "Then run the linter", "", .ReadOnly),
+        ask("ask-16", .Guest, "", "A guest wrote", "Could you try the smaller model?", .ReadOnly),
+        ask("ask-17", .Workflow, "", "Continue with the next step?", "", .ReadOnly),
+        ask("ask-18", .Other, "riddle", "What walks on four legs?", "", .Unsupported),
+        ask("ask-19", .Approval, "command", "Run a very long command", "cat <<EOF ...", .Incomplete),
+        move answered,
+    ]
+}
+
+priv fn Feed.stamp(f: Feed) -> i64 { f.epoch_ms + f.now.to_i64() }
+
+// Speaking. What has not been taken yet is replaced by its newer value, as the core does it.
+
+priv fn Feed.say(mut f: Feed, move m: threet.model.FromCore) {
+    if !f.up { return }
+    let held: Option<u64> = match m {
+        .RowIs { env, item } => f.out.find_index({ o => if o is .Said { message: .RowIs { env: e, item: i } } { e == env && i.id == item.id } else { false } }),
+        .EnvIs { item } => f.out.find_index({ o => if o is .Said { message: .EnvIs { item: i } } { i.id == item.id } else { false } }),
+        _ => .None,
+    }
+    if held is .Some(i) { f.out[i] = .Said { message: m } } else { f.out.push(.Said { message: m }) }
+}
+
+priv fn Feed.is_open(f: Feed, k: threet.model.Key) -> bool { f.open == .Some(k.clone()) }
+
+priv fn Feed.is_online(f: Feed, env: str) -> bool { f.up && f.envs.any({ e => e.id == env && (e.phase is .Online) }) }
+
+priv fn Feed.items_of(f: Feed, k: threet.model.Key) -> Option<u64> { f.history.find_index({ h => h.0 == k }) }
+
+/// Adds an item at the end of a thread. Returns its id.
+priv fn Feed.add(mut f: Feed, k: threet.model.Key, title: str, text: str, streaming: bool, move body: threet.model.Body) -> str {
+    let id = "fake-i${f.next_id}"
+    f.next_id += 1
+    let item = threet.model.Item { id: id.clone(), at_ms: f.stamp(), title: title.clone(), text: text.clone(), streaming, body, state: if streaming { .Running } else { .Done } }
+    if f.items_of(k).is_none() { f.history.push((k.clone(), [])) }
+    let h = f.items_of(k) ?? 0
+    let n = f.history[h].1.len()
+    let after = if n > 0 { f.history[h].1[n - 1].id.clone() } else { "" }
+    f.history[h].1.push(item.clone())
+    if f.history[h].1.len() > 60 { let _ = take_at(mut f.history[h].1, 0) }
+    if f.is_open(k) && f.is_online(k.env) { f.say(.ItemIs { thread: k.clone(), after, item }) }
+    id
+}
+
+priv fn Feed.words(mut f: Feed, k: threet.model.Key, text: str) -> str { f.add(k, "", text, false, .User { from: "person", from_name: "", intent: "" }) }
+
+/// Sets a thread's state and tells the app when its machine is online.
+priv fn Feed.change(mut f: Feed, k: threet.model.Key, status: threet.model.ThreadStatus, unread: bool, preview: str) {
+    let .Some(i) = f.rows.find_index({ r => r.0 == k.env && r.1.id == k.id }) else { return }
+    let waits = status is .Approval | .Input
+    f.rows[i].1.status = status
+    f.rows[i].1.unread = unread
+    f.rows[i].1.needs_you = if waits { 1 } else { 0 }
+    f.rows[i].1.needs_you_min = waits
+    if status is .Working { if f.rows[i].1.run.is_empty() { f.rows[i].1.run = "fake-run-${f.next_rev}" } } else if !waits { f.rows[i].1.run = "" }
+    if preview != "" { f.rows[i].1.preview = preview.clone() }
+    f.rows[i].1.updated_ms = f.stamp()
+    f.rows[i].1.rev = f.next_rev
+    f.next_rev += 1
+    if f.is_online(k.env) { f.say(.RowIs { env: k.env.clone(), item: f.rows[i].1.clone() }) }
+}
+
+priv fn Feed.reply(mut f: Feed, k: threet.model.Key, delay_ms: u64) {
+    let text = PROSE[f.next_id % 3].clone()
+    let item_id = f.add(k, "", "", true, .Agent { phase: .Partial })
+    f.replies.push(Reply { thread: k.clone(), item_id, text, from_ms: f.now + delay_ms })
+}
+
+priv fn Feed.list(mut f: Feed, env: str) {
+    let items: Vec<threet.model.ThreadRow> = [r.1.clone() for r in f.rows if r.0 == env]
+    let sync: threet.model.Sync = if f.is_online(env) { .Live } else { .Cached }
+    f.say(.Rows { env: env.clone(), sync, first: true, last: true, items })
+    let projects: Vec<threet.model.Project> = []
+    for r in f.rows { if r.0 == env && !projects.any({ p => p.id == r.1.project }) { projects.push(threet.model.Project { id: r.1.project.clone(), title: r.1.project_name.clone(), provider: "Agent", model: "Model" }) } }
+    f.say(.Projects { env: env.clone(), first: true, last: true, items: projects })
+    if f.writes { f.say(.Models { env: env.clone(), items: offered() }) }
+}
+
+priv fn Feed.set_env(mut f: Feed, move e: threet.model.Env) {
+    let id = e.id.clone()
+    if f.writes { e.scopes.push("orchestration:operate") }
+    let was = f.is_online(id)
+    if f.envs.find_index({ x => x.id == id }) is .Some(i) { f.envs[i] = e.clone() } else { f.envs.push(e.clone()) }
+    f.say(.EnvIs { item: e })
+    if f.is_online(id) != was {
+        f.list(id)
+        if f.open.clone() is .Some(k) { if k.env == id { f.show(k) } }
+    }
+}
+
+/// Everything about the open thread.
+priv fn Feed.show(mut f: Feed, k: threet.model.Key) {
+    let live = f.is_online(k.env)
+    f.say(.View { thread: k.clone(), state: if live { .Live } else { .Cached }, has_older: live && (k == on(DESK, "fake-6")), text: "", next: if f.writes && k == on(DESK, "fake-5") { "Check the dark theme as well." } else { "" } })
+    let items = if f.items_of(k) is .Some(h) { f.history[h].1.clone() } else { [] }
+    f.say(.Items { thread: k.clone(), first: true, last: true, items })
+    let asks: Vec<threet.model.Ask> = if f.asks.find_index({ a => a.0 == k }) is .Some(i) { f.asks[i].1.clone() } else { Vec.new() }
+    f.say(.Asks { thread: k.clone(), first: true, last: true, items: asks })
+    f.say(.LineageIs { thread: k.clone(), lineage: fake_lineage(k, f.stamp()) })
+}
+
+/// The core starts, or starts again, and says all it knows.
+priv fn Feed.greet(mut f: Feed) {
+    f.up = true
+    f.cores += 1
+    f.open = .None
+    f.say(.Welcome { v: VERSION, core: "fake-core-${f.cores}", writes: f.writes, features: ["pairing", "older", "detail", "assets", "tailnet", "lineage", "diff", "pull", "find", "watch", "pictures"] })
+    f.say(tail(.Off))
+    f.say(.Envs { items: f.envs.clone() })
+    for id in [e.id.clone() for e in f.envs] { f.list(id) }
+    f.say(.Asks { thread: on(SERVER, ""), first: true, last: true, items: [threet.model.Ask { created_ms: f.epoch_ms - 540_000, ..ask("ask-w", .Workflow, "", "Continue the nightly workflow?", "Step 3 of 5", .ReadOnly) }] })
+}
+
+priv fn Feed.begin(mut f: Feed) {
+    f.envs = [machine(DESK, "Workstation", "desktop"), away(14)]
+    if f.writes { for i in 0..f.envs.len() { f.envs[i].scopes.push("orchestration:operate") } }
+    f.asks = [
+        (on(SERVER, "fake-4"), requests()),
+        (on(DESK, "fake-1"), [ask("ask-q", .Queued, "", "Queued message", "Then write a short summary.", .ReadOnly)]),
+        (on(DESK, "fake-2"), [ask("ask-m", .Approval, "command", "Run a command", "npm run migrate:staging", .ReadOnly)]),
+    ]
+    if f.writes { for i in 0..f.asks.len() { f.asks[i].1 = [answerable(a.clone()) for a in f.asks[i].1] } }
+    f.rows = seed_rows()
+    for i in 0..f.rows.len() {
+        f.rows[i].1.updated_ms = f.epoch_ms - (i.to_i64() * 97_000) - 4_000
+        f.rows[i].1.rev = f.next_rev
+        f.next_rev += 1
+        if f.rows[i].1.status is .Working | .Approval | .Input { f.rows[i].1.run = "fake-run-$i" }
+        if f.rows[i].1.limit_reset_ms > 0 { f.rows[i].1.limit_reset_ms = f.epoch_ms + 3_600_000 }
+    }
+    for i in 0..f.rows.len() {
+        let k = on(f.rows[i].0, f.rows[i].1.id)
+        // One thread has nothing in it, and two are about other things.
+        if k == on(DESK, "fake-7") || k == on(SERVER, "fake-3") { continue }
+        let _ = f.words(k, "Please take care of this: ${f.rows[i].1.title}.")
+        let _ = f.add(k, "", "I will start with the tests, then look at the code they cover.", false, .Agent { phase: .Commentary })
+        let _ = f.add(k, "cargo test --workspace -- --nocapture", "", false, .Tool { tool: .Command, detail: "", more: false, exited: true, exit_code: 0, files: 0, added: 0, removed: 0 })
+    }
+    let _ = f.add(on(DESK, "fake-2"), "Run a command", "", false, .Ask { ask: "ask-m" })
+    let _ = f.add(on(DESK, "fake-4"), "The provider closed the connection.", "", false, .Notice { level: .Error, what: "error" })
+    for b in move bodies() {
+        let (title, text, body) = move b
+        let _ = f.add(on(SERVER, "fake-3"), title, text, false, move body)
+    }
+    // Long enough to scroll.
+    for i in 0..30 {
+        let k = on(DESK, "fake-6")
+        let text = "Trace $i: ${PROSE[i % 3]}"
+        let _ = if i % 4 == 0 { f.words(k, text) } else { f.add(k, "", text, false, .Agent { phase: .Partial }) }
+    }
+}
+
+/// The script. `t` is the time within the round.
+priv fn Feed.script(mut f: Feed, t: u64, round: u64) {
+    if round == 0 && t == 300 { f.greet() }
+    if round == 0 && t == 1_200 { f.set_env(machine(SERVER, "Server", "server")) }
+    if t % 2_600 == 0 { f.change(desk("fake-6"), .Working, false, "Frame ${1200 + t / 20}: 11.${t / 100 % 10} ms. ${t / 9_000 + 2} frames went over budget so far.") }
+    if t == 3_000 || t == 20_000 || t == 42_000 { f.reply(desk("fake-1"), 0) }
+    if t == 5_000 { f.say(.Strange { t: "hologram" }) }
+    if t == 8_000 { f.change(desk("fake-2"), .Working, false, "Running the migration against staging.") }
+    if t == 9_000 { f.change(desk("fake-7"), .Working, false, "Reading the protocol notes.") }
+    if t >= 12_000 && t < 14_000 {
+        // A burst: 300 changes a second over all threads.
+        for i in 0..6 { f.change(desk("fake-${(t / TICK_MS + i) % 8 + 1}"), .Working, false, "Burst update ${t / TICK_MS}.$i") }
+    }
+    if t == 14_000 {
+        f.change(desk("fake-2"), .Approval, false, "The migration finished with 2 warnings. Shall I continue with production?")
+        f.change(desk("fake-3"), .Ready, true, "The notes are ready. I grouped them by area.")
+        f.change(desk("fake-4"), .Failed, false, "The provider closed the connection.")
+        f.change(desk("fake-5"), .Ready, false, "You: Looks good, thanks")
+        f.change(desk("fake-8"), .Ready, true, "Recall rose from 0.81 to 0.86. The change is on a branch.")
+    }
+    if t == 16_000 { f.say(.Told { level: .Warning, env: SERVER, what: "turn-item", text: "T3 sent entries this version does not know", count: 3 }) }
+    if t == 18_000 { f.change(desk("fake-7"), .Limited, false, "Usage limit reached. It resets at 18:00.") }
+    // The server is away in every way there is, then back.
+    if t >= 22_000 && t < 22_000 + AWAY_STATES * 1_000 && t % 1_000 == 0 { f.set_env(away((t - 22_000) / 1_000)) }
+    if t == 38_000 { f.set_env(machine(SERVER, "Server", "server")) }
+    if t == 34_000 {
+        let r = row("fake-new-$round", "Search", "Check the nightly import", .Working, "Started by the schedule.")
+        let k = desk(r.id)
+        f.rows.push((DESK, move r))
+        f.change(k, .Working, false, "")
+    }
+    if t == 40_000 {
+        let id = "fake-new-$round"
+        f.rows.retain { r => r.1.id != id }
+        f.say(.RowGone { env: DESK, id })
+    }
+    if t == 44_000 { f.change(desk("fake-1"), .Working, false, "Looking at the retry path as well.") }
+    // Both machines away at once.
+    if t == 46_000 || t == 48_000 {
+        let e = machine(DESK, "Workstation", "desktop")
+        let s = machine(SERVER, "Server", "server")
+        if t == 46_000 {
+            e.phase = .Offline
+            e.reason = .HeadsetOffline
+            e.fix = .Wait
+            s = away(4)
+        }
+        f.set_env(e)
+        f.set_env(s)
+    }
+    // The core falls over and comes back.
+    if t == 50_000 {
+        f.up = false
+        f.out.push(.Link { link: .Restarting, detail: "It ended" })
+    }
+    if t == 52_000 { f.greet() }
+    // Nothing is paired any more.
+    if t == 54_000 { f.say(.Envs { items: [] }) }
+    if t == 56_000 { f.greet() }
+    if t == 57_000 { f.change(desk("fake-1"), .Input, false, "Two ways to fix the retry path. Which one do you prefer?") }
+}
+
+priv fn Feed.stream(mut f: Feed) {
+    let i: u64 = 0
+    while i < f.replies.len() {
+        if f.now < f.replies[i].from_ms { i += 1; continue }
+        // About 160 characters a second, cut at a character boundary.
+        let want = std.num.min(f.replies[i].text.len(), (f.now - f.replies[i].from_ms) * 4 / 25 + 1)
+        let bytes: [u8] = f.replies[i].text
+        while want < bytes.len && bytes[want] & 0xC0 == 0x80 { want += 1 }
+        let from = f.replies[i].shown
+        let more = f.replies[i].text[from..want].clone()
+        let over = want == f.replies[i].text.len()
+        f.replies[i].shown = want
+        let k = f.replies[i].thread.clone()
+        let id = f.replies[i].item_id.clone()
+        if f.items_of(k) is .Some(h) { if f.history[h].1.find_index({ m => m.id == id }) is .Some(n) {
+            f.history[h].1[n].text.push(more)
+            f.history[h].1[n].streaming = !over
+        } }
+        if f.is_open(k) && f.is_online(k.env) { f.say(.Append { thread: k, id, at: from, text: more, streaming: !over }) }
+        if over { let _ = take_at(mut f.replies, i) } else { i += 1 }
+    }
+}
+
+priv fn Feed.soon(mut f: Feed, ms: u64, move message: threet.model.FromCore) { f.later.push(Later { at_ms: f.now + ms, message }) }
+
+priv fn told(u: str, state: threet.model.AckState, reason: str, text: str) -> threet.model.FromCore {
+    .Ack { u: u.clone(), state, reason: reason.clone(), text: text.clone() }
+}
+
+/// Words sent to an invented thread. "refuse" and "vanish" in them show the two ways a send can go wrong.
+priv fn Feed.sent(mut f: Feed, u: str, k: threet.model.Key, text: str) {
+    if !f.writes { f.say(told(u, .Refused, "read_only", "The app was started for reading only")); return }
+    if std.text.contains(text, "refuse") { f.soon(250, told(u, .Refused, "t3", "This thread is archived.")); return }
+    let _ = f.words(k, text)
+    f.change(k, .Working, false, "You: $text")
+    f.reply(k, 1_500)
+    let vanish = std.text.contains(text, "vanish")
+    f.soon(250, told(u, if vanish { .Unknown } else { .Recorded }, "", ""))
+    f.soon(if vanish { 3_400 } else { 1_400 }, told(u, .Delivered, "", ""))
+}
+
+/// An action other than words. What it is about is over at once, as if the agent had been waiting for it.
+priv fn Feed.acted(mut f: Feed, u: str, k: threet.model.Key, op: threet.model.Op) {
+    if !f.writes { f.say(told(u, .Refused, "read_only", "The app was started for reading only")); return }
+    let run = if f.rows.find_index({ r => r.0 == k.env && r.1.id == k.id }) is .Some(i) { f.rows[i].1.run.clone() } else { "" }
+    let made = ""
+    let good = match op {
+        .Answer { ask, digest, option, answers, feedback } => {
+            let said = join_said(option, answers, feedback)
+            f.settle(k, ask, digest, .Answered, said)
+        },
+        .Dismiss { ask, digest } => f.settle(k, ask, digest, .Cancelled, ""),
+        .Stop { run: r } => {
+            if r != run || run.is_empty() { false } else { f.replies.retain { x => x.thread != k }; f.change(k, .Ready, false, "Stopped."); true }
+        },
+        .Launch { project, text, group, group_name, .. } => {
+            let name = if f.rows.find_index({ r => r.0 == k.env && r.1.project == project }) is .Some(i) { f.rows[i].1.project_name.clone() } else { "" }
+            if name.is_empty() { false } else {
+                let id = "fake-made-${f.next_id}"
+                made = id.clone()
+                f.rows.push((k.env.clone(), threet.model.ThreadRow { project: project.clone(), group: group.clone(), group_name: group_name.clone(), ..row(id, name, text, .Working, "You: $text") }))
+                let there = on(k.env, id)
+                let _ = f.words(there, text)
+                f.change(there, .Working, false, "")
+                f.reply(there, 1_500)
+                true
+            }
+        },
+        .Aside { text } => {
+            let id = "fake-side-${f.next_id}"
+            made = id.clone()
+            let there = on(k.env, id)
+            let _ = f.words(there, text)
+            f.reply(there, 1_500)
+            true
+        },
+        .Model { .. } | .Settle { .. } | .Snooze { .. } | .Visit => f.set_row(k, op),
+        _ => false,
+    }
+    if !good { f.say(told(u, .Refused, "changed", "It is not there any more")); return }
+    f.soon(250, .Ack { u: u.clone(), state: .Recorded, reason: "", text: "", thread: made })
+    if !(op is .Dismiss { .. }) { f.soon(1_200, told(u, .Delivered, "", "")) }
+}
+
+/// What T3 does to a thread's row. False when there is none.
+priv fn Feed.set_row(mut f: Feed, k: threet.model.Key, op: threet.model.Op) -> bool {
+    let .Some(i) = f.rows.find_index({ r => r.0 == k.env && r.1.id == k.id }) else { return false }
+    let r = f.rows[i].1.clone()
+    match op {
+        .Model { provider, model, options } => {
+            let all = offered()
+            let .Some(m) = all.find_index({ m => m.provider == provider && m.model == model }) else { return false }
+            r.provider = provider.clone()
+            r.model = model.clone()
+            r.model_name = all[m].name.clone()
+            r.effort = if options.is_empty() { "" } else { options[0].value.clone() }
+            let effort = r.effort.clone()
+            r.effort_name = if all[m].efforts.find_index({ e => e.id == effort }) is .Some(e) { all[m].efforts[e].label.clone() } else { "" }
+        },
+        .Settle { on: is } => { r.settled = is; r.section = if is { .Settled } else { .Active } },
+        .Snooze { until_ms } => { r.snoozed_until_ms = until_ms; r.section = if until_ms > 0 { .Snoozed } else { .Active } },
+        .Visit => { r.unread = false; r.woke = false },
+        _ => return false,
+    }
+    r.rev = f.next_rev
+    f.next_rev += 1
+    f.rows[i].1 = r.clone()
+    if f.is_online(k.env) { f.say(.RowIs { env: k.env.clone(), item: r }) }
+    true
+}
+
+priv fn join_said(option: str, answers: Vec<threet.model.Answered>, feedback: str) -> str {
+    let all: Vec<str> = []
+    if !option.is_empty() { all.push(option.clone()) }
+    for a in answers { for v in a.values { all.push(v.clone()) } }
+    if !feedback.is_empty() { all.push(feedback.clone()) }
+    std.text.join(all, ", ")
+}
+
+/// Ends a request that still waits and is the one the wearer saw.
+priv fn Feed.settle(mut f: Feed, k: threet.model.Key, id: str, digest: str, state: threet.model.AskState, result: str) -> bool {
+    let .Some(l) = f.asks.find_index({ a => a.0 == k }) else { return false }
+    let .Some(i) = f.asks[l].1.find_index({ a => a.id == id && a.digest == digest && (a.state is .Pending) }) else { return false }
+    f.asks[l].1[i].state = state
+    f.asks[l].1[i].result = result.clone()
+    f.asks[l].1[i].can_answer = false
+    f.asks[l].1[i].can_dismiss = false
+    f.asks[l].1[i].why = .NotPending
+    if f.is_open(k) { f.say(.AskIs { thread: k.clone(), item: f.asks[l].1[i].clone() }) }
+    if !f.asks[l].1.any({ a => (a.state is .Pending) && a.can_answer }) { f.change(k, .Working, false, "Going on.") }
+    true
+}
+
+priv fn pairing(u: str, step: threet.model.PairStep, code: str, reason: str, text: str) -> threet.model.FromCore {
+    .Pairing {
+        u: u.clone(), step, code: code.clone(), env: if step is .Done { "fake-laptop" } else { "" }, name: "Laptop", insecure: true,
+        reason: reason.clone(), text: text.clone(),
+    }
+}
+
+/// Every step of a pairing. "refuse" in the link shows a failure.
+priv fn Feed.pair(mut f: Feed, u: str, url: str) {
+    f.say(pairing(u, .Checking, "", "", ""))
+    f.soon(700, pairing(u, .Reaching, "", "", ""))
+    if std.text.contains(url, "refuse") { f.soon(1_400, pairing(u, .Failed, "", "used", "This link was already used")); return }
+    f.soon(1_400, pairing(u, .Redeeming, "", "", ""))
+    f.soon(2_100, pairing(u, .AwaitingApproval, "4821", "", ""))
+    f.soon(5_000, pairing(u, .Saving, "", "", ""))
+    f.soon(5_700, pairing(u, .Done, "", "", ""))
+    f.soon(5_800, .EnvIs { item: machine("fake-laptop", "Laptop", "laptop") })
+    f.soon(5_900, .Rows { env: "fake-laptop", sync: .Live, first: true, last: true, items: [row("fake-1", "Notes", "Sort the notes", .Ready, "Sorted.")] })
+}
+
+priv fn Feed.command(mut f: Feed, move c: threet.model.ToCore) {
+    match move c {
+        .Open { thread } => {
+            f.open = .Some(thread.clone())
+            f.show(thread)
+        },
+        .Close { thread } => { if f.is_open(thread) { f.open = .None } },
+        .Older { thread } => {
+            let before = if f.items_of(thread) is .Some(h) { f.history[h].1[0].id.clone() } else { "" }
+            let items: Vec<threet.model.Item> = [threet.model.Item { id: "fake-old-$i", at_ms: f.epoch_ms - 9_000_000 + i.to_i64(), text: "Older $i: ${PROSE[i % 3]}", body: .Agent { phase: .Final } } for i in 0..10]
+            f.soon(300, .ItemsBefore { thread, before, items, has_older: false })
+        },
+        .Fetch { env, ref } => {
+            f.say(asset(env, ref, .Loading, ""))
+            f.soon(500, f.file(env, ref))
+        },
+        .Watch { env, ref, on } => {
+            let there = !f.files.is_empty()
+            if on { f.soon(300, .Frame { env, ref, state: if there { .Ready } else { .Failed }, path: if there { "${f.files}/tab.png" } else { "" }, text: if there { "" } else { "The scripted feed has no files" } }) }
+        },
+        .Do { u, thread, op } => { if op is .Send { text, .. } { f.sent(u, thread, text) } else { f.acted(u, thread, op) } },
+        .Query { u } => { f.soon(200, told(u, .Refused, "never_seen", "It never left the headset")) },
+        .Find { u, text } => { f.look_for(u, text) },
+        .Pair { u, url } => { f.pair(u, url) },
+        .PairCancel { u } => {
+            f.later.retain { l => !(l.message is .Pairing { .. } | .EnvIs { .. } | .Rows { .. }) }
+            f.say(.Pairing { u, step: .Failed, code: "", env: "", name: "", insecure: false, reason: "cancelled", text: "" })
+        },
+        .TailSet { on } => {
+            f.later.retain { l => !(l.message is .Tail { .. }) }
+            f.say(tail(if on { .Starting } else { .Off }))
+            if on { f.soon(600, tail(.SignIn)); f.soon(9_000, tail(.On)) }
+        },
+        // The script decides what the machines do.
+        .Forget { .. } | .Retry { .. } | .Wake { .. } | .Detail { .. } => {},
+        .Diff { thread, item } => f.say(.DiffIs { thread, item, ok: true, first: true, last: true, files: fake_files(), more: 0, cut: false, text: "" }),
+        .Pull { thread, repo, number } => f.say(.PullIs { thread, repo, number, ok: false, facts: threet.model.PullFacts {}, text: "There is no host in this simulation" }),
+        .Agents { thread, on: wanted } => { if wanted { let items = fake_nodes(thread, f.stamp()); f.say(.Tree { thread, state: .Live, first: true, last: true, items, over_limit: 0, text: "" }) } },
+    }
+}
+
+/// The titles that have one of the words, at once; two seconds later one that only has them in a message.
+priv fn Feed.look_for(mut f: Feed, u: str, text: str) {
+    let words = std.text.split(std.text.ascii_lower_str(text.clone()), " ")
+    let hits: Vec<threet.model.Hit> = []
+    for r in f.rows {
+        let low = std.text.ascii_lower_str(r.1.title.clone())
+        if words.any({ w => w.len() > 2 && low.contains(w) }) { hits.push(threet.model.Hit { thread: threet.model.Key { env: r.0.clone(), id: r.1.id.clone() }, title: r.1.title.clone(), project_name: r.1.project_name.clone(), at_ms: r.1.updated_ms }) }
+    }
+    f.say(.Found { u: u.clone(), items: hits.clone(), waiting: 1, missed: [] })
+    f.soon(2_000, .Found { u: u.clone(), items: hits, waiting: 0, missed: [] })
+}
+
+priv fn Feed.file(f: Feed, env: str, ref: str) -> threet.model.FromCore {
+    let (name, mime) = match ref { "fake/image" => ("image.png", "image/png"), "fake/tab" => ("tab.png", "image/png"), "fake/page" => ("page.html", "text/html"), _ => ("", "") }
+    if f.files.is_empty() || name == "" { return asset(env, ref, .Failed, "The scripted feed has no files") }
+    .Asset { env: env.clone(), ref: ref.clone(), state: .Ready, path: "${f.files}/$name", mime, bytes: 1, width: 0, height: 0, reason: "", text: "" }
+}
+
+priv fn tail(state: threet.model.TailState) -> threet.model.FromCore {
+    .Tail { tail: threet.model.Tailnet { state, url: if state is .SignIn { "https://login.tailscale.com/a/EXAMPLE" } else { "" }, qr: [], name: if state is .On { "steam-frame.example.ts.net" } else { "" }, text: "" } }
+}
+
+priv fn asset(env: str, ref: str, state: threet.model.AssetState, text: str) -> threet.model.FromCore {
+    .Asset { env: env.clone(), ref: ref.clone(), state, path: "", mime: "", bytes: 0, width: 0, height: 0, reason: if text.is_empty() { "" } else { "gone" }, text: text.clone() }
+}
+
+/// One tick of the feed. False once `commands` is closed.
+priv fn Feed.tick(mut f: Feed, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>) -> bool {
+    loop {
+        match move commands.try_recv() {
+            .Ok(c) => if f.up { f.command(move c) } else { turn_down(c, events) },
+            .Err(why) => { if why is .Closed { return false }; break },
+        }
+    }
+    f.script(f.now % ROUND_MS, f.now / ROUND_MS)
+    f.stream()
+    let i: u64 = 0
+    while i < f.later.len() {
+        if f.later[i].at_ms > f.now { i += 1 } else if take_at(mut f.later, i) is .Some(l) { f.say(l.message) }
+    }
+    while events.len() < 32 && !f.out.is_empty() {
+        if take_at(mut f.out, 0) is .Some(e) { let _ = events.try_send(move e) }
+    }
+    // Growing texts cannot be replaced by their newest value. An app that takes nothing loads the thread again later.
+    if f.out.len() > 200 {
+        f.out.retain { o => !(o is .Said { message: .Append { .. } }) }
+        if f.open.clone() is .Some(k) { f.show(k) }
+    }
+    f.now += TICK_MS
+    true
+}
+
+/// Serves the scripted feed until `commands` is closed. `speed` above 1 plays it faster.
+pub fn run_fake(speed: u64, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>) needs { std.sys.Clock } {
+    let f = Feed { epoch_ms: std.time.wall_ns() / 1_000_000, writes: false }
+    f.begin()
+    while f.tick(commands, events) { std.sys.Clock.sleep(std.time.nanos(TICK_MS * MS / std.num.max(speed, 1))) }
+}
+
+/// The same feed on the app's clock, in milliseconds since its first frame. The simulator's clock stands still
+/// while it writes a picture, so the feed must not have a clock of its own.
+pub fn follow_fake(clock_ms: std.sync.Atomic<u64>, writes: bool, files: str, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>) needs { std.sys.Clock } {
+    let f = Feed { epoch_ms: std.time.wall_ns() / 1_000_000, writes, files: files.clone() }
+    f.begin()
+    loop {
+        let to = clock_ms.load(.Relaxed)
+        if f.now + TICK_MS <= to {
+            if !f.tick(commands, events) { return }
+        } else {
+            // Nothing to do yet, but the app may have left.
+            if commands.is_closed() { return }
+            std.sys.Clock.sleep(std.time.millis(4))
+        }
+    }
+}
+
+priv fn fake_files() -> Vec<threet.model.DiffFile> {
+    [
+        threet.model.DiffFile { path: "src/index/latch.ts", added: 3, removed: 1, lines: "@12 12\n export function hold(page: Page) {\n-  page.latch.take();\n+  // Readers go on while the page splits.\n+  const held = page.latch.share();\n+  return () => held.end();\n }" },
+        threet.model.DiffFile { path: "src/index/latch.test.ts", what: .Added, added: 1, lines: "@0 1\n+test(\"a reader is not stopped\", () => {});" },
+    ]
+}

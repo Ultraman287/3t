@@ -1,0 +1,364 @@
+namespace threet.targeting
+
+/// Feeds an engine at 90 Hz display and 71 Hz gaze with 18 ms latency.
+struct Rig { e: Engine, now: i64, next_ns: i64, fly: i64, held: Deg, valid: bool, head: Deg }
+
+const FRAME: i64 = 11_111_111
+const TICK: i64 = 14_084_507
+const LATE: i64 = 18_000_000
+const LEFT_TOP: Deg = Deg { x: -28.0, y: 13.0 }
+const LEFT_MID: Deg = Deg { x: -28.0, y: 0.0 }
+const RIGHT_MID: Deg = Deg { x: 28.0, y: 0.0 }
+const CENTRE: Deg = Deg { x: 0.0, y: 0.0 }
+
+fn rig() -> Rig {
+    Rig { e: Engine.new(Config {}, default_regions(false)), now: 5_000_000_000, next_ns: 5_000_000_000, fly: 0, held: CENTRE, valid: false, head: CENTRE }
+}
+
+/// Looks at `p` for `for_ms`; `.None` is a closed eye. Returns the last highlight.
+fn Rig.look(mut r: Rig, p: Option<Deg>, for_ms: i64) -> Highlight {
+    let end = r.now + for_ms * 1_000_000
+    let h = r.e.highlight()
+    while r.now < end {
+        r.now += FRAME
+        while r.next_ns + LATE <= r.now {
+            r.fly = r.next_ns
+            r.valid = p is .Some(_)
+            if p is .Some(q) { r.held = q }
+            r.next_ns += TICK
+        }
+        h = r.e.step(Input {
+            now_ns: r.now, gaze_ns: r.fly,
+            gaze: if r.valid { .Some(r.held) } else { .None }, head: .Some(r.head),
+        })
+    }
+    h
+}
+
+fn named(l: Lock) -> i32 { if l is .Target { slot, .. } { slot } else { -9 } }
+fn why(l: Lock) -> Option<Why> { if l is .Ask { why, .. } { .Some(why) } else { .None } }
+
+test "a look highlights the card, and it is quick" {
+    let r = rig()
+    let _ = r.look(.Some(CENTRE), 400)
+    assert r.e.highlight().slot == NO_SLOT
+    // Two gaze samples plus latency plus frame rounding.
+    assert r.look(.Some(LEFT_TOP), 62).slot == 0
+    assert r.look(.Some(RIGHT_MID), 62).slot == 4
+}
+
+test "a saccade across a card does not light it" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_TOP), 300)
+    let y: f32 = 13.0
+    while y > -13.0 {
+        assert r.look(.Some(Deg { x: -28.0, y: y }), 11).slot != 1
+        y -= 5.5
+    }
+    assert r.look(.Some(Deg { x: -28.0, y: -13.0 }), 100).slot == 2
+}
+
+test "the padded areas never overlap and have one nearest card" {
+    let regions = default_regions(true)
+    let y: f32 = -25.0
+    while y < 25.0 {
+        let x: f32 = -45.0
+        while x < 45.0 {
+            let p = Deg { x: x, y: y }
+            let k = pick(regions, p, NO_SLOT, 0.0)
+            let inside: u32 = 0
+            for g in regions { if g.rect.outside(p) == 0.0 { inside += 1; assert g.slot == k.slot } }
+            assert inside <= 1
+            assert k.second != k.slot && k.second_d >= k.d
+            x += 0.5
+        }
+        y += 0.5
+    }
+}
+
+test "a slot may own separate rectangles" {
+    let g: Vec<Region> = [
+        Region { slot: 0, rect: Rect.centred(-10.0, 0.0, 4.0, 4.0) },
+        Region { slot: 1, rect: Rect.centred(0.0, 0.0, 4.0, 4.0) },
+        Region { slot: 0, rect: Rect.centred(10.0, 0.0, 4.0, 4.0) },
+    ]
+    let k = pick(g, Deg { x: 7.0, y: 0.0 }, NO_SLOT, 0.0)
+    assert k.slot == 0 && k.second == 1
+    assert pick(g, Deg { x: -9.0, y: 0.0 }, NO_SLOT, 0.0).second == 1
+}
+
+test "hysteresis holds the card at the shared edge" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_TOP), 300)
+    // 6.5 is the middle of the gap between slot 0 and slot 1.
+    assert r.look(.Some(Deg { x: -28.0, y: 6.4 }), 300).slot == 0
+    let _ = r.look(.Some(LEFT_MID), 300)
+    assert r.look(.Some(Deg { x: -28.0, y: 6.6 }), 300).slot == 1
+}
+
+test "a press at the shared edge asks" {
+    let r = rig()
+    let _ = r.look(.Some(Deg { x: -28.0, y: 6.5 }), 700)
+    let l = r.e.lock(r.now)
+    assert l is .Ask { .. }
+    if l is .Ask { why, best, second } { assert why == .NearEdge && best + second == 1 }
+}
+
+test "a steady look locks, and a later look does not change it" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    let press = r.now
+    assert named(r.e.lock(press)) == 1
+    let _ = r.look(.Some(RIGHT_MID), 200)
+    // The ring still answers for the old press time.
+    assert named(r.e.lock(press)) == 1
+}
+
+test "looking away just before the press keeps the card that was meant" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    let _ = r.look(.Some(RIGHT_MID), 70)
+    assert named(r.e.lock(r.now)) == 1
+}
+
+test "a press in a blink asks" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    let h = r.look(.None, 120)
+    assert h.slot == 1                                             // the outline does not flicker
+    assert why(r.e.lock(r.now)) == .Some(.NoFreshSample)
+}
+
+test "a blink that hides a change of card asks" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    let _ = r.look(.None, 170)
+    let _ = r.look(.Some(RIGHT_MID), 90)
+    assert r.e.highlight().slot == 4
+    assert why(r.e.lock(r.now)) == .Some(.NoFreshSample)
+}
+
+test "a blink inside one card does not ask" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    let _ = r.look(.None, 170)
+    let _ = r.look(.Some(LEFT_MID), 120)
+    assert named(r.e.lock(r.now)) == 1
+}
+
+test "one lost sample does not ask" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    let _ = r.look(.None, 12)
+    let _ = r.look(.Some(LEFT_MID), 12)
+    assert named(r.e.lock(r.now)) == 1
+}
+
+test "a frozen sample counts as stale" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    r.next_ns += 10_000_000_000                                    // no new capture, still flagged valid
+    let _ = r.look(.Some(LEFT_MID), 100)
+    assert why(r.e.lock(r.now)) == .Some(.NoFreshSample)
+    let h = r.look(.Some(LEFT_MID), 700)
+    assert h.source == .Head
+}
+
+test "head pointing takes over after 700 ms and hands back" {
+    let r = rig()
+    r.head = RIGHT_MID
+    let _ = r.look(.Some(LEFT_MID), 600)
+    assert r.look(.None, 640).source == .Gaze
+    let h = r.look(.None, 100)
+    assert h.source == .Head && h.slot == 4
+    assert why(r.e.lock(r.now)) == .Some(.SourceChanged)
+    let _ = r.look(.None, 1000)
+    let l = r.e.lock(r.now)
+    if named(l) != 4 { std.test.fail_msg("$l ${r.e.highlight()}") }
+    let _ = r.look(.Some(LEFT_MID), 45)
+    assert r.e.highlight().source == .Head                         // a flicker of gaze is not enough
+    let b = r.look(.Some(LEFT_MID), 150)
+    assert b.source == .Gaze && b.slot == 1
+}
+
+test "head mode ignores gaze" {
+    let r = rig()
+    r.head = LEFT_TOP
+    r.e.set_head_only(true)
+    let h = r.look(.Some(RIGHT_MID), 600)
+    assert h.source == .Head && h.slot == 0
+    assert named(r.e.lock(r.now)) == 0
+    r.e.set_head_only(false)
+    assert r.look(.Some(RIGHT_MID), 100).slot == 4
+}
+
+test "no gaze and no head names nothing" {
+    let e = Engine.new(Config {}, default_regions(false))
+    let t: i64 = 1_000_000_000
+    for _ in 0..100 {
+        t += FRAME
+        let h = e.step(Input { now_ns: t, gaze_ns: 0, gaze: .None, head: .None })
+        assert h.slot == NO_SLOT
+    }
+    assert e.lock(t) is .Ask { .. }
+}
+
+test "a press before any sample, and one on empty space, ask" {
+    let r = rig()
+    assert r.e.lock(r.now) is .Ask { .. }
+    let _ = r.look(.Some(CENTRE), 600)
+    assert why(r.e.lock(r.now)) == .Some(.NoCard)
+}
+
+test "NaN, future and backward samples are ignored" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    let zero: f32 = 0.0
+    let nan = Deg { x: zero / zero, y: 0.0 }
+    let _ = r.e.step(Input { now_ns: r.now + 1, gaze_ns: r.now, gaze: .Some(nan), head: .Some(nan) })
+    let _ = r.e.step(Input { now_ns: r.now + 2, gaze_ns: r.now + 900_000_000, gaze: .Some(RIGHT_MID), head: .None })
+    let _ = r.e.step(Input { now_ns: r.now + 3, gaze_ns: r.now - 900_000_000, gaze: .Some(RIGHT_MID), head: .None })
+    assert r.e.highlight().slot == 1
+    assert named(r.e.lock(r.now + 3)) == 1
+}
+
+test "a clock that jumps back starts afresh" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    r.now = 1_000_000_000
+    r.next_ns = r.now
+    assert r.look(.Some(RIGHT_MID), 100).slot == 4
+}
+
+test "one wild sample does not move the highlight or the lock" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 600)
+    assert r.look(.Some(RIGHT_MID), 12).slot == 1
+    let _ = r.look(.Some(LEFT_MID), 40)
+    assert r.e.highlight().slot == 1
+    assert named(r.e.lock(r.now)) == 1
+}
+
+test "confirming a card the gaze missed learns the error, and stays bounded" {
+    let r = rig()
+    for _ in 0..200 {
+        let _ = r.look(.Some(Deg { x: -28.0, y: 19.5 }), 700)      // 1 degree above slot 0
+        r.e.confirm(r.e.lock(r.now))
+    }
+    assert r.e.bias.y > 0.5 && r.e.bias.y <= 1.01 && r.e.bias.x == 0.0
+}
+
+test "projection undoes a moved head" {
+    let p = Deg { x: 28.0, y: 13.0 }
+    let .Some(back) = Ray.towards(p).on_sphere(RADIUS) else { assert false; return }
+    assert back.dist(p) < 0.01
+    // From 20 cm to the left, looking straight ahead, the ray meets the sphere left of centre.
+    let r = Ray { px: -0.2, ..Ray.towards(CENTRE) }
+    let .Some(q) = r.on_sphere(RADIUS) else { assert false; return }
+    assert (q.x + 7.66).abs() < 0.02
+    let bad = Ray { qw: 0.0, ..Ray.towards(CENTRE) }
+    assert bad.on_sphere(RADIUS) is .None
+}
+
+test "the plan is balanced and never repeats a card" (seed: u64) {
+    let g = default_regions(true)
+    let p = plan(seed, g, 3)
+    assert p.len() == 60
+    let prev: i32 = -2
+    for c in p { assert c.slot != prev; prev = c.slot }
+    for s in 0..6 {
+        let slot = s.to_i32()
+        for k in [Kind.Plain, Kind.Edge, Kind.LookAway] {
+            let n: u64 = 0
+            for c in p { if c.slot == slot && c.kind == k { n += 1 } }
+            assert n == 3
+        }
+    }
+    for c in p {
+        if c.slot != NO_SLOT { assert pick(g, c.dot, NO_SLOT, 0.0).slot == c.slot }
+        if c.kind == .Edge { let k = pick(g, c.dot, NO_SLOT, 0.0); assert k.second_d < 2.8 }
+        if c.kind == .LookAway { assert c.away != c.slot && pick(g, c.away_dot, NO_SLOT, 0.0).slot == c.away }
+    }
+}
+
+test "a live session of a perfect eye has no wrong target" {
+    let r = rig()
+    let g = default_regions(false)
+    let t = Trial.new(3, g, 1)
+    let done: Vec<Record> = []
+    let guard: u64 = 0
+    let press_at: i64 = 0
+    while t.phase != .Finished && guard < 20000 {
+        guard += 1
+        let c = t.cue()
+        let p = match t.phase { .Rest | .Finished => CENTRE, .Cued => c.dot, .Away => c.away_dot }
+        let was = t.phase
+        let h = r.look(.Some(p), 10)
+        let ready = if c.kind == .LookAway { t.phase == .Away } else { t.phase == .Cued }
+        if ready && press_at == 0 { press_at = r.now + (if c.kind == .LookAway { 60_000_000 } else { 700_000_000 }) }
+        let press = press_at != 0 && r.now >= press_at
+        if t.step(r.now, h, if press { .Some(r.e.lock(r.now)) } else { .None }) is .Some(rec) { done.push(rec) }
+        if press { press_at = 0 }
+    }
+    assert t.phase == .Finished && done.len() == 20
+    for d in done {
+        assert !d.wrong()
+        if d.cue.kind == .Plain { assert d.locked == d.cue.slot && d.stable_ns > d.cue_ns }
+        if d.cue.kind == .LookAway { assert d.away_ns > 0 }
+        if d.cue.kind == .Nothing { assert d.asked() }
+    }
+}
+
+test "a trial nobody answers times out" {
+    let t = Trial.new(1, default_regions(false), 1)
+    let now: i64 = 1_000_000_000
+    let h = Highlight { slot: NO_SLOT, since_ns: 0, confidence: 0.0, second: NO_SLOT, source: .Gaze }
+    let got: u32 = 0
+    for _ in 0..800 { now += FRAME; if t.step(now, h, .None) is .Some(r) { got += 1; assert r.press_ns == 0 && !r.asked() } }
+    assert got == 1
+}
+
+test "a trace survives writing and reading" {
+    let f = Frame { now_ns: 12, display_ns: 34, gaze_ns: 5, head_valid: true, gaze_valid: false, press: true, head: Ray.towards(LEFT_TOP), gaze: Ray.towards(CENTRE) }
+    let c = plan(5, default_regions(true), 1)[4]
+    let s = ""
+    write_header(mut s, default_regions(true), Deg { x: 0.25, y: -1.5 })
+    write_event(mut s, .Cue { now_ns: 9, index: 4, cue: c })
+    write_event(mut s, .Frame(f))
+    write_event(mut s, .Away(77))
+    let t = read_trace(s)?
+    assert t.regions.len() == 7 && t.bias.y == -1.5 && t.events.len() == 3
+    if t.events[0] is .Cue { index, cue, .. } { assert index == 4 && cue.kind == c.kind && cue.dot.dist(c.dot) < 0.0001 } else { assert false }
+    if t.events[1] is .Frame { f: g } {
+        assert g.now_ns == 12 && g.press && g.head_valid && !g.gaze_valid
+        let .Some(d) = g.head.on_sphere(RADIUS) else { assert false; return }
+        assert d.dist(LEFT_TOP) < 0.01
+    } else { assert false }
+}
+
+test "a broken trace names the line" {
+    let got = try { let _ = read_trace("t3gaze 1\nregion 0 0 0 1 1\nf 1 2\n")?; 0u64 } catch { BadTrace { line } => line }
+    assert got == 3
+}
+
+test "bias is measured from dots" {
+    let rs: Vec<Record> = []
+    for k in 0..12 {
+        let j = Judge.new(k.to_u32(), Cue { slot: 1, kind: .Plain, dot: LEFT_MID, away: NO_SLOT, away_dot: CENTRE }, 1)
+        let at = Deg { x: -27.0 + 0.1 * k.to_f32() - 0.6, y: 0.5 }
+        let h = Highlight { slot: 1, since_ns: 0, confidence: 1.0, second: 0, source: .Gaze }
+        rs.push(j.press(2, h, .Target { slot: 1, confidence: 1.0, source: .Gaze, at: at }))
+    }
+    let .Some(b) = measure_bias(rs) else { assert false; return }
+    assert (b.x - 1.0).abs() < 0.11 && b.y == 0.5
+}
+
+test "a step and a lock allocate nothing" {
+    let r = rig()
+    let _ = r.look(.Some(LEFT_MID), 300)
+    let a = std.perf.heap_allocs()
+    let _ = r.look(.Some(RIGHT_MID), 600)
+    let l = r.e.lock(r.now)
+    assert std.perf.heap_allocs() == a
+    assert named(l) == 4
+}

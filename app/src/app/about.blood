@@ -1,0 +1,35 @@
+/// What the words of the person will be about, for dictation: gathered as the recording begins. It stays on the headset.
+namespace threet.app
+
+priv const TEXTS: u64 = 24
+priv const TEXT: u64 = 2_000
+priv const NAMES: u64 = 150
+
+/// The thread spoken to and what was said in it lately; for a search the names of everything that can be found.
+fn about_of(s: threet.model.State) -> threet.speech.About {
+    let about = threet.speech.About {}
+    let target = if s.live() is .Some(u) { if u.goal is .Find { Option<threet.model.Key>.None } else if u.target.is_some() { u.target.clone() } else { s.open.clone() } } else { Option<threet.model.Key>.None }
+    if target is .Some(k) {
+        if s.row_of(k) is .Some(r) {
+            for n in [r.title.clone(), r.project_name.clone(), r.group_name.clone()] { add(n, mut about.names) }
+            if !r.preview.is_empty() { about.texts.push(r.preview.clone()) }
+        }
+        if s.open == .Some(k.clone()) {
+            let i = s.items.len()
+            while i > 0 && about.texts.len() < TEXTS {
+                i -= 1
+                let it: view threet.model.Item = s.items[i]
+                let more = if it.body is .Tool { detail, .. } { detail.clone() } else { "" }
+                let text = std.text.join([x.clone() for x in [it.title.clone(), more, end_of(it.text)] if !x.is_empty()], "\n")
+                if !text.is_empty() { about.texts.push(text) }
+            }
+        }
+    } else { for p in s.places { if !p.gone { add(p.row.title, mut about.names); add(p.row.group_name, mut about.names) } } }
+    for p in s.places { if !p.gone { add(p.row.project_name, mut about.names) } }
+    for e in s.envs { add(e.name, mut about.names) }
+    about
+}
+
+priv fn add(n: str, mut names: Vec<str>) { if !n.is_empty() && names.len() < NAMES && !names.contains(n) { names.push(n.clone()) } }
+
+priv fn end_of(t: str) -> str { if t.len() <= TEXT { t.clone() } else { t[t.floor_char_boundary(t.len() - TEXT)..t.len()].clone() } }

@@ -1,0 +1,19 @@
+<!doctype html><!-- tools/steam_art.sh turns this into the pictures: #capsule #portrait #hero #logo #icon -->
+<style>
+*{box-sizing:border-box;margin:0}html{overflow:hidden;background:transparent}
+body{font-family:"Segoe UI","Noto Sans",sans-serif;color:#efe9dd;display:grid;place-items:center;position:relative}
+.bg{position:absolute;inset:0;background:radial-gradient(90% 80% at 50% 45%,#2c2721 0,#171512 55%,#0c0b0a 100%)}
+svg{position:relative;display:block}b{font-weight:600;letter-spacing:-.02em;position:relative;line-height:1}
+.c{position:relative;display:flex;align-items:center;justify-content:center}
+</style><body><script>
+const [k,W,H]=location.hash.slice(1).split(',')
+document.body.style.cssText=`width:${W}px;height:${H}px`
+const card=(x,y,w,h,r,o,on)=>`<g transform="translate(${x} ${y}) skewY(${r})" opacity="${o}"><rect x="${-w/2}" y="${-h/2}" width="${w}" height="${h}" rx="9" fill="#24201b" stroke="${on?'#e8a35c':'#5b5247'}" stroke-width="${on?3:1.5}"/><rect x="${-w/2+12}" y="${-h/2+13}" width="${w*.5}" height="6" rx="3" fill="${on?'#efe9dd':'#8d8375'}"/><rect x="${-w/2+12}" y="${-h/2+27}" width="${w*.7}" height="4" rx="2" fill="#5b5247"/><rect x="${-w/2+12}" y="${-h/2+37}" width="${w*.6}" height="4" rx="2" fill="#5b5247"/></g>`
+// The arc of cards around the reader, one of them looked at.
+const arc=w=>`<svg width="${w}" viewBox="-200 -100 400 200">${[-1,1].map(s=>card(s*142,-34,88,58,-s*7,.95,s>0)+card(s*142,36,88,58,s*7,.8,0)).join('')}<rect x="-78" y="-88" width="156" height="172" rx="11" fill="#1d1a16" stroke="#6d6355" stroke-width="1.5"/>${[-66,-52,-42,-32,-14,-4,6,24,34].map((y,i)=>`<rect x="-62" y="${y}" width="${[84,120,112,70,122,104,88,118,60][i]}" height="${i?4:7}" rx="2" fill="${i?'#5b5247':'#efe9dd'}"/>`).join('')}<rect x="-62" y="56" width="124" height="16" rx="8" fill="#e8a35c"/></svg>`
+const eye=w=>`<svg width="${w}" viewBox="0 0 100 100"><rect x="4" y="4" width="92" height="92" rx="24" fill="#1d1a16" stroke="#5b5247" stroke-width="2"/><path d="M16 50Q50 18 84 50Q50 82 16 50Z" fill="none" stroke="#efe9dd" stroke-width="5" stroke-linejoin="round"/><rect x="40" y="38" width="20" height="24" rx="5" fill="#e8a35c"/></svg>`
+const name=s=>`<b style="font-size:${s}px">3T</b>`,bg='<div class="bg"></div>'
+document.body.innerHTML={capsule:bg+`<div class="c" style="gap:24px;flex-direction:column">${arc(480)}${name(62)}</div>`,
+portrait:bg+`<div class="c" style="gap:70px;flex-direction:column">${arc(560)}${name(104)}</div>`,
+hero:bg+`<div class="c" style="left:22%">${arc(1700)}</div>`,logo:`<div class="c" style="gap:50px">${eye(300)}${name(190)}</div>`,icon:eye(W)}[k]
+</script>

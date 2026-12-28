@@ -1,0 +1,185 @@
+/// Attacks on the frame loop: which buttons reach the model. tests/acting/run.sh puts this into the app's own package.
+namespace threet.app
+
+priv struct Loop {
+    a: App, i: threet.tx.Input,
+    events: std.sync.Channel<threet.model.FromNet>, heard: std.sync.Channel<threet.voice_hex.Event>,
+    commands: std.sync.Channel<threet.model.ToCore>, jobs: std.sync.Channel<Job>, speak: std.sync.Channel<threet.voice_hex.Command>,
+}
+
+priv fn Loop.new() -> Loop needs { threet.tx.Raw } fails { threet.tx.Error } {
+    let i = threet.tx.Input.empty()
+    i.now_ns = 1_000_000_000
+    // The words come from a script: no microphone, on no machine.
+    let mic = Dictation.new(threet.voice_hex.Config.new("/nowhere", "/nowhere"), .Some("words"))
+    let s = threet.model.State.new("run", [])
+    Loop {
+        a: App.new(move s, threet.targeting.Deg { x: 0.0, y: 0.0 }, move mic, .None)?, i,
+        events: threet.net.event_channel(), heard: std.sync.Channel.new(16), commands: threet.net.command_channel(),
+        jobs: std.sync.Channel.new(64), speak: std.sync.Channel.new(16),
+    }
+}
+priv fn Loop.close(move l: Loop) {
+    let Loop { a, i, events, heard, commands, jobs, speak } = move l
+    let _ = a
+    let _ = i
+    std.sync.Channel.release(move events); std.sync.Channel.release(move heard); std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move jobs); std.sync.Channel.release(move speak)
+}
+
+/// One frame at 72 Hz with these buttons down.
+priv fn Loop.frame(mut l: Loop, down: u32) needs { threet.tx.Raw, threet.web.Raw, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    l.i.now_ns += 13_900_000
+    l.i.frame += 1
+    l.i.pressed = down & ~l.i.down
+    l.i.released = l.i.down & ~down
+    l.i.down = down
+    l.a.frame(l.i, .Focused, l.events, l.heard, l.commands, l.jobs, l.speak)
+}
+priv fn Loop.frames(mut l: Loop, n: u64, down: u32) needs { threet.tx.Raw, threet.web.Raw, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..n { l.frame(down) }
+}
+priv fn Loop.says(l: Loop, move message: threet.model.FromCore) { let _ = l.events.try_send(.Said { message }) }
+
+priv fn Loop.phase(l: Loop) -> str {
+    if l.a.s.live() is .Some(u) { match u.phase { .Recording => "recording", .Transcribing => "transcribing", .Review => "review", _ => "other" } } else { "none" }
+}
+priv fn thread() -> threet.model.Key { threet.model.Key { env: "e", id: "t" } }
+
+/// A machine with one thread that is open and at work, while a second machine is being paired.
+priv fn Loop.pairing(mut l: Loop) needs { threet.tx.Raw, threet.web.Raw, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = l.events.try_send(.Link { link: .Ready, detail: "" })
+    l.says(.Welcome { v: 2, core: "core-1", writes: true, features: ["pairing"] })
+    l.says(.Envs { items: [threet.model.Env { id: "e", name: "Machine", phase: .Online }] })
+    l.says(.Rows { env: "e", sync: .Live, first: true, last: true, items: [threet.model.ThreadRow { id: "t", rev: 1, title: "Thread", project: "p", status: .Working, section: .Active, updated_ms: 1000, run: "r1" }] })
+    l.frames(3, 0)
+    l.a.s.reach = .All
+    l.a.todo.push(.Go { thread: thread(), mark: .None })
+    l.a.todo.push(.Pair { url: "https://t3.example/pair#EXAMPLE" })
+    l.says(.View { thread: thread(), state: .Live, has_older: false, text: "" })
+    l.frames(40, 0)
+}
+priv fn Loop.pairing_fails(mut l: Loop) {
+    let u = if l.a.s.pairing is .Some(p) { p.u.clone() } else { "" }
+    l.says(.Pairing { u, step: .Failed, code: "", env: "", name: "", insecure: false, reason: "expired", text: "The link has expired" })
+}
+
+// The keys come up by themselves when a pairing fails (`Ui.follow_pairing`), and then every press is theirs. They wait for a
+// hand that holds something, and a release counts even while they are up.
+test "ACTING letting TALK go ends the recording, also when the pairing keys came up meanwhile" {
+    provide { std.sys.Host, threet.tx.Raw, threet.web.Raw } { try {
+        let l = Loop.new()?
+        l.pairing()
+        std.test.assert_eq("pairing", "${l.a.s.is_pairing()}", "true")
+        l.frames(30, threet.tx.TALK)
+        std.test.assert_eq("while TALK is held", l.phase(), "recording")
+        l.pairing_fails()
+        l.frames(30, threet.tx.TALK)
+        std.test.assert_eq("the recording still shows, not the keys", "${l.a.ui.is_typing(l.a.s)}", "false")
+        l.frames(72, 0)
+        let after = l.phase()
+        let keys = l.a.ui.is_typing(l.a.s)
+        l.close()
+        std.test.assert_eq("a second after TALK was let go", if after == "recording" { after } else { "ended" }, "ended")
+        std.test.assert_eq("now the keys say what happened", "$keys", "true")
+    } catch { threet.tx.Error { .. } => { assert false } } }
+}
+
+test "ACTING a hold on the bar that was let go stops nothing, also when the pairing keys came up meanwhile" {
+    provide { std.sys.Host, threet.tx.Raw, threet.web.Raw } { try {
+        let l = Loop.new()?
+        l.pairing()
+        // The sheet that stops a turn: BACK is not it, so it is opened as the reader's press does.
+        l.a.todo.push(.Select { aim: .Reader })
+        l.frames(60, 0)
+        std.test.assert_eq("a sheet is open", "${l.a.s.sheet.is_some()}", "true")
+        l.a.todo.push(.Select { aim: .Bar })
+        l.frames(6, threet.tx.SELECT)
+        let holding = if l.a.s.sheet is .Some(h) { h.holding_ms.is_some() } else { false }
+        std.test.assert_eq("held", "$holding", "true")
+        l.pairing_fails()
+        l.frames(6, threet.tx.SELECT)
+        l.frames(72, 0)
+        let sent: u64 = 0
+        loop { let got = l.jobs.try_recv(); if move got is .Ok(j) { if j is .Pass { command: .Do { .. } } { sent += 1 } } else { break } }
+        l.close()
+        std.test.assert_eq("stops sent after a hold of 170 ms", "$sent", "0")
+    } catch { threet.tx.Error { .. } => { assert false } } }
+}
+
+// However the keys came to be there.
+test "ACTING a release reaches the model while the pairing keys are up" {
+    provide { std.sys.Host, threet.tx.Raw, threet.web.Raw } { try {
+        for sheet in [false, true] {
+            let l = Loop.new()?
+            l.pairing()
+            if sheet {
+                l.a.todo.push(.Select { aim: .Reader })
+                l.frames(60, 0)
+                l.a.todo.push(.Select { aim: .Bar })
+            }
+            let button = if sheet { threet.tx.SELECT } else { threet.tx.TALK }
+            l.frames(30, button)
+            std.test.assert_eq("held", "${l.a.s.is_held()}", "true")
+            l.pairing_fails()
+            l.a.ui.open_keys(l.a.s)
+            l.frame(button)
+            l.frame(button)
+            std.test.assert_eq("the keys are on show", "${l.a.ui.is_typing(l.a.s)}", "true")
+            l.frames(2, 0)
+            let held = l.a.s.is_held()
+            l.close()
+            std.test.assert_eq("let go", "$held", "false")
+        }
+    } catch { threet.tx.Error { .. } => { assert false } } }
+}
+
+priv struct Rolled { seed: u64 }
+priv fn Rolled.of(mut r: Rolled, n: u64) -> u64 { r.seed = std.hash.mix64(r.seed.wrapping_add(0x9E3779B97F4A7C15)); (r.seed >> 20) % n }
+
+// Ought to hold: whatever happens beside it, the microphone is open only while TALK is down, and a hold lasts only while SELECT
+// is down. Without a failing pairing, which has its own tests above.
+test "ACTING random buttons and news: no recording without TALK, no hold without SELECT" {
+    provide { std.sys.Host, threet.tx.Raw, threet.web.Raw } { try {
+        let recorded: u64 = 0
+        let held: u64 = 0
+        for life in 0..12 {
+            let r = Rolled { seed: life * 104729 + 11 }
+            let l = Loop.new()?
+            l.pairing()
+            l.says(.Pairing { u: if l.a.s.pairing is .Some(p) { p.u.clone() } else { "" }, step: .Done, code: "", env: "e", name: "", insecure: false, reason: "", text: "" })
+            l.frames(20, 0)
+            let down: u32 = 0
+            for step in 0..260 {
+                let button = [threet.tx.TALK, threet.tx.SELECT, threet.tx.SELECT, threet.tx.BACK, threet.tx.CANCEL, threet.tx.NEXT, threet.tx.MODE][r.of(7)]
+                // Every other life is about the sheets, which words would cover.
+                let sheets = life % 2 == 1
+                if sheets { down = if r.of(2) == 0 { threet.tx.SELECT } else { 0 } } else if r.of(2) == 0 { down = down ^ button }
+                match r.of(12) {
+                    0 => { l.a.todo.push(.Select { aim: .Reader }) },
+                    1 | 2 => { if down & threet.tx.SELECT != 0 { l.a.todo.push(.Select { aim: .Bar }) } },
+                    3 => { if !sheets || r.of(6) == 0 { l.says(.RowGone { env: "e", id: "t" }) } },
+                    4 | 5 => { l.says(.RowIs { env: "e", item: threet.model.ThreadRow { id: "t", rev: step + 1, title: "Thread", project: "p", status: .Working, section: .Active, updated_ms: 1000, run: "r1" } }) },
+                    6 => { if r.of(4) == 0 { let _ = l.events.try_send(.Link { link: .Restarting, detail: "" }); let _ = l.events.try_send(.Link { link: .Ready, detail: "" })
+                        l.says(.Welcome { v: 2, core: "core-$step", writes: true, features: ["pairing"] })
+                        l.says(.Envs { items: [threet.model.Env { id: "e", name: "Machine", phase: .Online }] })
+                        l.says(.Rows { env: "e", sync: .Live, first: true, last: true, items: [threet.model.ThreadRow { id: "t", rev: step + 1, title: "Thread", project: "p", status: .Working, section: .Active, updated_ms: 1000, run: "r1" }] }) } },
+                    7 => { l.a.todo.push(.Go { thread: thread(), mark: .None }) },
+                    _ => {},
+                }
+                l.frames(r.of(30) + 1, down)
+                loop { let got = l.jobs.try_recv(); if move got is .Ok(j) { let _ = j } else { break } }
+                loop { let got = l.commands.try_recv(); if move got is .Ok(c) { let _ = c } else { break } }
+                let recording = l.phase() == "recording"
+                let holding = if l.a.s.sheet is .Some(h) { h.holding_ms.is_some() } else { false }
+                if recording { recorded += 1 }
+                if holding { held += 1 }
+                if recording && down & threet.tx.TALK == 0 { std.test.assert_eq("life $life step $step", "recording", "TALK is up") }
+                if holding && down & threet.tx.SELECT == 0 { std.test.assert_eq("life $life step $step", "holding", "SELECT is up") }
+            }
+            l.close()
+        }
+        let _ = dbg("steps with a recording $recorded, with a hold $held")
+        assert recorded > 20 && held > 5
+    } catch { threet.tx.Error { .. } => { assert false } } }
+}

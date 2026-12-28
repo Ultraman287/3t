@@ -1,0 +1,404 @@
+/// Steering threads: which model does the work, putting a thread aside, the queue, side chats, and news of threads that are not open.
+/// All that is sent from here goes out through `depart`, like everything else.
+namespace threet.model
+
+/// How long a thread that was just settled or put aside can be brought back.
+pub const UNDO_MS: i64 = 10_000
+/// How long something new stays on the line above the centre.
+pub const NEWS_MS: i64 = 12_000
+/// Several threads that finish together are felt once.
+priv const CUE_MS: i64 = 4_000
+/// How many models are offered at once.
+pub const MODELS: u64 = 5
+/// Stands for the project of a draft that is meant for a side chat.
+priv const SIDE: str = "(side chat)"
+
+/// By how much a thread can be put aside. No time of day: the headset may not know where it is.
+priv const LATER: [(str, i64); 4] = [("1 hour", 3_600_000), ("4 hours", 14_400_000), ("1 day", 86_400_000), ("1 week", 604_800_000)]
+
+// Models
+
+pub fn State.models_of(s: State, env: str) -> Vec<ModelChoice> {
+    if s.models.find_index({ m => m.0 == env }) is .Some(i) { s.models[i].1.clone() } else { [] }
+}
+
+priv fn ModelChoice.is(m: ModelChoice, provider: str, model: str) -> bool { m.provider == provider && m.model == model }
+
+priv fn with_of(m: ModelChoice, effort: str) -> With {
+    let label = if m.efforts.find_index({ e => e.id == effort }) is .Some(i) { ", ${m.efforts[i].label}" } else { "" }
+    With { provider: m.provider.clone(), model: m.model.clone(), effort_id: if label.is_empty() { "" } else { m.effort_id.clone() }, effort: if label.is_empty() { "" } else { effort.clone() }, name: "${m.name}$label" }
+}
+
+fn With.settings(w: With) -> Vec<Setting> { if w.effort_id.is_empty() { [] } else { [Setting { id: w.effort_id.clone(), value: w.effort.clone() }] } }
+
+/// What a new thread of this project works with by itself. None if the machine has not said.
+pub fn State.usual(s: State, env: str, project: str) -> Option<With> {
+    let .Some(i) = s.projects.find_index({ p => p.0 == env }) else { return .None }
+    let .Some(p) = s.projects[i].1.find_index({ x => x.id == project }) else { return .None }
+    let (provider, model) = (s.projects[i].1[p].provider.clone(), s.projects[i].1[p].model.clone())
+    for m in s.models_of(env) { if m.is(provider, model) { return .Some(with_of(m, m.effort)) } }
+    .None
+}
+
+/// The model in use, then the others that were used last.
+priv fn model_page(s: State, env: str, provider: str, model: str, name: str) -> Page {
+    let all = s.models_of(env)
+    let list: Vec<ModelChoice> = []
+    if !model.is_empty() {
+        list.push(if all.find_index({ m => m.is(provider, model) }) is .Some(i) { all[i].clone() } else { ModelChoice { provider: provider.clone(), model: model.clone(), name: if name.is_empty() { model.clone() } else { name.clone() } } })
+    }
+    for m in all { if list.len() < MODELS && !m.is(provider, model) { list.push(m.clone()) } }
+    .Models { list, known: !model.is_empty() }
+}
+
+/// What the sheet for a new thread would start with now.
+priv fn start_with(s: State, places: Vec<StartPlace>, at: Option<u64>, with: Option<With>) -> Option<With> {
+    if with.is_some() { return with.clone() }
+    if at is .Some(i) { s.usual(places[i].env, places[i].project) } else { .None }
+}
+
+/// The bar of a new thread, once it has a project: the model, for whoever wants another one.
+priv fn start_models(mut s: State, sheet: Sheet, now_ms: i64, mut out: Vec<Effect>) {
+    if sheet.page.clone() is .Start { places, at, with, .. } { if at is .Some(i) {
+        let w = start_with(s, places, at, with) ?? With { provider: "", model: "", name: "" }
+        show_over(mut s, sheet, model_page(s, places[i].env, w.provider, w.model, w.name), now_ms)
+        out.push(.Haptic { pulse: .Confirm })
+    } }
+}
+
+/// The effort that is in use now with this model, on the sheet that led here.
+priv fn effort_now(s: State, sheet: Sheet, m: ModelChoice) -> str {
+    for p in sheet.below {
+        if p is .Start { places, at, with, .. } { if start_with(s, places, at, with) is .Some(w) { if m.is(w.provider, w.model) { return w.effort.clone() } } }
+    }
+    if s.row_of(sheet.thread) is .Some(r) { if m.is(r.provider, r.model) && !r.effort.is_empty() { return r.effort.clone() } }
+    m.effort.clone()
+}
+
+/// Both are chosen: for the new thread, or for the open one from its next message on.
+priv fn take_model(mut s: State, sheet: Sheet, m: ModelChoice, effort: str, now_ms: i64, mut out: Vec<Effect>) {
+    let w = with_of(m, effort)
+    for p in sheet.below {
+        if p is .Start { places, at, group, .. } {
+            show_page(mut s, sheet.thread, .Start { places: places.clone(), at: at.clone(), group: group.clone(), with: .Some(w) }, now_ms)
+            if s.sheet.clone() is .Some(again) { again.first = (at ?? 0) / CHOICES * CHOICES; s.sheet = .Some(again) }
+            out.push(.Haptic { pulse: .Confirm })
+            return
+        }
+    }
+    close_sheet(mut s, now_ms)
+    let is_now = if s.row_of(sheet.thread) is .Some(r) { m.is(r.provider, r.model) && r.effort == w.effort } else { false }
+    if is_now { out.push(.Haptic { pulse: .Confirm }); return }
+    quick(mut s, sheet.thread, .Model, .Model { provider: w.provider.clone(), model: w.model.clone(), options: w.settings() }, now_ms, mut out)
+}
+
+// The thread as a whole
+
+/// What can be done with it now. Empty when nothing may be sent to it.
+pub fn State.deeds(s: State, k: Key) -> Vec<Deed> {
+    let out: Vec<Deed> = []
+    if s.barred(k).is_some() || !s.is_live(k.env) { return out }
+    let .Some(r) = s.row_of(k) else { return out }
+    let beside = if s.nav.tree.lineage is .Some(l) { l.rel == .SideChat } else { false }
+    if !beside && s.barred(k.machine()).is_none() { out.push(.Aside) }
+    if is_listed(s, k) {
+        if r.section == .Settled || r.settled { out.push(.TakeUp) } else {
+            out.push(if r.section == .Snoozed { .Wake } else { .Later })
+            if r.run.is_empty() { out.push(.Settle) }
+        }
+    }
+    let models = s.models_of(k.env)
+    if !models.is_empty() { out.push(.Model) }
+    if models.find_index({ m => m.is(r.provider, r.model) }) is .Some(i) { if models[i].efforts.len() > 1 { out.push(.Effort) } }
+    if s.open == .Some(k.clone()) && s.has_changes() { out.push(.Changes) }
+    out
+}
+
+priv fn deed_offer(s: State, k: Key, d: Deed) -> Offer {
+    let r: Option<ThreadRow> = s.row_of(k)
+    let model = if r is .Some(x) { if x.model_name.is_empty() { x.model.clone() } else { x.model_name.clone() } } else { "" }
+    let effort = if r is .Some(x) { x.effort_name.clone() } else { "" }
+    match d {
+        .Aside => Offer { label: "Ask on the side", text: "In a chat of its own that knows this thread. Nothing here changes." },
+        .Later => Offer { label: "Later", text: "It leaves the cards and comes back by itself." },
+        .Wake => Offer { label: "Bring it back now", text: "It was put aside." },
+        .Settle => Offer { label: "Settle", text: "It is finished. It leaves the cards." },
+        .TakeUp => Offer { label: "Take it up again", text: "It was settled." },
+        .Model => Offer { label: "Model", text: if model.is_empty() { "Choose another one" } else { "Now $model" } },
+        .Effort => Offer { label: "Effort", text: if effort.is_empty() { "How hard it thinks" } else { "Now $effort" } },
+        .Changes => Offer { label: "All changes", text: "Everything this thread changed, file by file." },
+    }
+}
+
+/// The choices of the pages in this file.
+priv fn steer_offers(s: State, sheet: Sheet) -> Vec<Offer> {
+    match sheet.page {
+        .More { deeds } => [deed_offer(s, sheet.thread, d) for d in deeds],
+        .Models { list, known } => [Offer { label: list[i].name.clone(), text: list[i].provider_name.clone(), picked: known && i == 0 } for i in 0..list.len()],
+        .Efforts { model, now } => [Offer { label: e.label.clone(), picked: e.id == now } for e in model.efforts],
+        .Later => [Offer { label: l.0.clone() } for l in LATER],
+        _ => [],
+    }
+}
+
+/// Opens a page over the one on show. Back leads to that again.
+priv fn show_over(mut s: State, sheet: Sheet, move page: Page, now_ms: i64) {
+    let below = sheet.below.clone()
+    below.push(sheet.page.clone())
+    show_page(mut s, sheet.thread, page, now_ms)
+    if s.sheet.clone() is .Some(new) { new.below = below; s.sheet = .Some(new) }
+}
+
+/// Back on a page that was reached from another one.
+priv fn page_back(mut s: State, now_ms: i64) -> bool {
+    let .Some(sheet) = s.sheet.clone() else { return false }
+    let n = sheet.below.len()
+    if n == 0 { return false }
+    show_page(mut s, sheet.thread, sheet.below[n - 1].clone(), now_ms)
+    if s.sheet.clone() is .Some(again) { again.below = [sheet.below[i].clone() for i in 0..n - 1]; s.sheet = .Some(again) }
+    true
+}
+
+priv fn more(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(k) = s.open.clone() else { out.push(.Haptic { pulse: .Refuse }); return }
+    if s.live_index().is_some() || s.sheet.is_some() || now_ms - s.centre_ms < DEAD_MS { out.push(.Haptic { pulse: .Refuse }); return }
+    let deeds = s.deeds(k)
+    if deeds.is_empty() {
+        if s.barred(k) is .Some(why) { refuse(mut s, .NotAllowed { why }, now_ms, mut out) } else { refuse(mut s, .Say { title: "Not now", text: "This machine is not connected." }, now_ms, mut out) }
+        return
+    }
+    show_page(mut s, k, .More { deeds }, now_ms)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+priv fn choose_steer(mut s: State, sheet: Sheet, i: u64, now_ms: i64, mut out: Vec<Effect>) {
+    let k = sheet.thread.clone()
+    let page = sheet.page.clone()
+    match page {
+        .More { deeds } => {
+            let r = s.row_of(k) ?? awaited(k.id)
+            match deeds[i] {
+                .Aside => {
+                    if s.draft_in(k, SIDE).is_some() { close_sheet(mut s, now_ms); recall_draft(mut s, k, .Aside, now_ms, mut out); return }
+                    show_over(mut s, sheet, .Aside, now_ms)
+                },
+                .Later => { show_over(mut s, sheet, .Later, now_ms) },
+                .Settle => { put_aside(mut s, k, .None, now_ms, mut out); return },
+                .Changes => { close_sheet(mut s, now_ms); open_review(mut s, "", .None, now_ms, mut out); return },
+                .TakeUp => { close_sheet(mut s, now_ms); quick(mut s, k, .TakeUp, .Settle { on: false }, now_ms, mut out); return },
+                .Wake => { close_sheet(mut s, now_ms); quick(mut s, k, .Wake, .Snooze { until_ms: 0 }, now_ms, mut out); return },
+                .Model => { show_over(mut s, sheet, model_page(s, k.env, r.provider, r.model, r.model_name), now_ms) },
+                .Effort => {
+                    let all = s.models_of(k.env)
+                    let .Some(m) = all.find_index({ x => x.is(r.provider, r.model) }) else { out.push(.Haptic { pulse: .Refuse }); return }
+                    show_over(mut s, sheet, .Efforts { model: all[m].clone(), now: effort_now(s, sheet, all[m]) }, now_ms)
+                },
+            }
+        },
+        .Models { list, .. } => {
+            if list[i].efforts.len() < 2 { take_model(mut s, sheet, list[i], list[i].effort, now_ms, mut out); return }
+            show_over(mut s, sheet, .Efforts { model: list[i].clone(), now: effort_now(s, sheet, list[i]) }, now_ms)
+        },
+        .Efforts { model, .. } => { take_model(mut s, sheet, model, model.efforts[i].id, now_ms, mut out); return },
+        .Later => { put_aside(mut s, k, .Some(i), now_ms, mut out); return },
+        _ => { return },
+    }
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+// Settle and Later
+
+/// Settled, or put aside for a while. The reader closes and the card goes at once; both come back if T3 refuses.
+priv fn put_aside(mut s: State, k: Key, later: Option<u64>, now_ms: i64, mut out: Vec<Effect>) {
+    close_sheet(mut s, now_ms)
+    let title = if s.row_of(k) is .Some(r) { r.title.clone() } else { "" }
+    let what: Entry = .Thread { key: k.clone() }
+    let entry = s.nav.entries.find_index({ e => e == what })
+    let member = s.nav.members.find_index({ e => e == what })
+    if later is .Some(i) { quick(mut s, k, .Later, .Snooze { until_ms: now_ms + s.wall_ms + LATER[i].1 }, now_ms, mut out) } else { quick(mut s, k, .Settle, .Settle { on: true }, now_ms, mut out) }
+    if entry is .Some(i) { s.nav.entries[i] = .Empty }
+    if member is .Some(i) { s.nav.members[i] = .Empty }
+    s.undo = .Some(Undo { thread: k.clone(), title, later: later.is_some(), at_ms: now_ms, entry, member })
+    s.slots_changed_ms = now_ms
+    if s.open == .Some(k.clone()) { step_back(mut s, now_ms, mut out) }
+    s.centre_ms = now_ms
+}
+
+/// It gets the place back that it had, if that is still free.
+priv fn put_back(mut s: State, u: Undo, now_ms: i64) {
+    let e: Entry = .Thread { key: u.thread.clone() }
+    if u.entry is .Some(i) { if !s.nav.entries.contains(e) {
+        if i < s.nav.entries.len() { if s.nav.entries[i] is .Empty { s.nav.entries[i] = e.clone() } }
+        if !s.nav.entries.contains(e) { s.nav.entries.push(e.clone()) }
+    } }
+    let inside = if s.row_of(u.thread) is .Some(r) { s.nav.group == .Some(r.group.clone()) } else { false }
+    if u.member is .Some(i) { if inside && !s.nav.members.contains(e) {
+        if i < s.nav.members.len() { if s.nav.members[i] is .Empty { s.nav.members[i] = e.clone() } }
+        if !s.nav.members.contains(e) { s.nav.members.push(e) }
+    } }
+    s.slots_changed_ms = now_ms
+}
+
+pub fn State.can_undo(s: State) -> bool { if s.undo is .Some(u) { !u.wanted } else { false } }
+
+/// Its card is gone although T3's list may still have it in play.
+priv fn is_leaving(s: State, k: Key) -> bool { if s.undo is .Some(u) { !u.wanted && u.thread == k } else { false } }
+
+priv fn undo(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(u) = s.undo.clone() else { out.push(.Haptic { pulse: .Refuse }); return }
+    if u.wanted || now_ms - s.centre_ms < DEAD_MS { out.push(.Haptic { pulse: .Refuse }); return }
+    if !s.is_live(u.thread.env) { refuse(mut s, .Offline, now_ms, mut out); return }
+    put_back(mut s, u, now_ms)
+    s.undo = .Some(Undo { wanted: true, at_ms: now_ms, ..u })
+    out.push(.Haptic { pulse: .Confirm })
+    follow_undo(mut s, now_ms, mut out)
+}
+
+/// T3 is told to bring it back only once its list says that it went: before that, bringing it back would do nothing.
+priv fn follow_undo(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(u) = s.undo.clone() else { return }
+    if !u.wanted {
+        if now_ms - u.at_ms >= UNDO_MS { s.undo = .None; s.rev += 1 }
+        return
+    }
+    let went = if s.row_of(u.thread) is .Some(r) { !r.in_play() } else { false }
+    if went && s.is_live(u.thread.env) {
+        s.undo = .None
+        if u.later { quick(mut s, u.thread, .Wake, .Snooze { until_ms: 0 }, now_ms, mut out) } else { quick(mut s, u.thread, .TakeUp, .Settle { on: false }, now_ms, mut out) }
+        s.rev += 1
+    } else if now_ms - u.at_ms >= ACK_MS { s.undo = .None; s.rev += 1 }
+}
+
+/// What was asked for did not happen, or nobody knows: whatever is still in play gets its card back.
+priv fn did_not_go(mut s: State, k: Key, now_ms: i64) {
+    let still = if s.row_of(k) is .Some(r) { r.in_play() } else { false }
+    if s.undo.clone() is .Some(u) { if u.thread == k { s.undo = .None; if still && !u.wanted { put_back(mut s, u, now_ms) }; return } }
+    if still { let _ = seat_row(mut s, k, now_ms) }
+}
+
+// Presses that are over once T3 has them
+
+priv fn quick(mut s: State, k: Key, what: Quick, move op: Op, now_ms: i64, mut out: Vec<Effect>) { depart(mut s, k, .Set { what, id: "" }, "", move op, now_ms, mut out) }
+
+priv fn is_set(g: Goal) -> bool { g is .Set { .. } }
+
+priv fn quick_acked(mut s: State, i: u64, state: AckState, text: str, now_ms: i64, mut out: Vec<Effect>) {
+    let u = s.utterances[i].clone()
+    let .Set { what, .. } = u.goal else { return }
+    if state is .Sent { s.utterances[i].handed = true; return }
+    let _ = drop_utterance(mut s, i)
+    out.push(.Persist)
+    s.reader_rev += 1
+    let good = state is .Recorded | .Delivered
+    if what == .Visit { return }
+    if good {
+        // The words stay with the person.
+        if what == .Remove { if u.target is .Some(t) { add_draft(mut s, t, "", u.text, false) } }
+        say(mut s, .Settled { good, title: u.goal.word(.Recorded), detail: "" }, now_ms)
+        return
+    }
+    if what == .Settle || what == .Later { if u.target is .Some(t) { did_not_go(mut s, t, now_ms) } }
+    say(mut s, if state is .Superseded { .Superseded { text: text.clone() } } else { .Settled { good, title: u.goal.word(.Refused), detail: text.clone() } }, now_ms)
+    out.push(.Haptic { pulse: .Refuse })
+}
+
+/// Those whose answer was lost. What the thread shows is the answer then.
+priv fn drop_lost(mut s: State, now_ms: i64) {
+    let lost = [u.clone() for u in s.utterances if is_set(u.goal) && (u.phase is .Unknown)]
+    if lost.is_empty() { return }
+    s.utterances.retain({ u => !is_set(u.goal) || !(u.phase is .Unknown) })
+    s.reader_rev += 1
+    for u in lost {
+        let .Set { what, .. } = u.goal else { continue }
+        if what == .Visit { continue }
+        if what == .Settle || what == .Later { if u.target.clone() is .Some(t) { did_not_go(mut s, t, now_ms) } }
+        mention(mut s, .Settled { good: false, title: "T3 did not answer", detail: "Look at the thread to see whether it happened." }, now_ms)
+    }
+}
+
+priv fn set_word(what: Quick, good: bool) -> str {
+    match what {
+        .Model => if good { "Set for your next message" } else { "The model was not changed" },
+        .Settle => if good { "Settled" } else { "It was not settled" },
+        .TakeUp => if good { "Taken up again" } else { "It stays settled" },
+        .Later => if good { "Put aside" } else { "It was not put aside" },
+        .Wake => if good { "It is back" } else { "It stays aside" },
+        .Visit => "",
+        .SendNow => if good { "On its way to the agent" } else { "It still waits" },
+        .Remove => if good { "Removed. Your words are a draft" } else { "It was not removed" },
+    }
+}
+
+/// Tells T3 that the person has seen the open thread, once for each state of it that is news.
+priv fn visit(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(k) = s.open.clone() else { return }
+    if !(s.view is .Live) || !s.is_live(k.env) || !is_listed(s, k) || s.barred(k).is_some() || is_leaving(s, k) { return }
+    let .Some(r) = s.row_of(k) else { return }
+    if !(r.unread || r.woke) || s.visited == .Some((k.clone(), r.updated_ms)) { return }
+    s.visited = .Some((k.clone(), r.updated_ms))
+    quick(mut s, k, .Visit, .Visit, now_ms, mut out)
+}
+
+// The queue
+
+/// A request is being answered from here, whichever way.
+priv fn is_answering(s: State, k: Key, ask: str) -> bool {
+    s.is_under_way(k, .Answer { ask: ask.clone(), digest: "", question: "", brief: false }) || s.is_under_way(k, .Set { what: .SendNow, id: ask.clone() }) || s.is_under_way(k, .Set { what: .Remove, id: ask.clone() })
+}
+
+priv fn press_queue(mut s: State, ask: str, option: str, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(k) = s.open.clone() else { out.push(.Haptic { pulse: .Refuse }); return }
+    let all = s.asks_of(k)
+    let at = all.find_index({ a => a.id == ask && (a.kind is .Queued) && (a.state is .Pending) && a.can_answer && a.options.any({ o => o.id == option }) })
+    let .Some(i) = at else { out.push(.Haptic { pulse: .Refuse }); return }
+    if now_ms - s.centre_ms < DEAD_MS || is_answering(s, k, ask) { out.push(.Haptic { pulse: .Refuse }); return }
+    if s.barred(k) is .Some(why) { refuse(mut s, .NotAllowed { why }, now_ms, mut out); return }
+    if !s.is_live(k.env) { refuse(mut s, .Offline, now_ms, mut out); return }
+    let away = option == "cancel"
+    depart(mut s, k, .Set { what: if away { .Remove } else { .SendNow }, id: ask.clone() }, if away { all[i].text } else { "" },
+        .Answer { ask: ask.clone(), digest: all[i].digest.clone(), option: option.clone(), answers: [], feedback: "" }, now_ms, mut out)
+    s.reader_rev += 1
+}
+
+// What to say next
+
+/// T3's suggestion for the open thread, while it is the person's turn there and they have not begun to say something else.
+pub fn State.suggestion(s: State) -> str {
+    let .Some(k) = s.open.clone() else { return "" }
+    let free = !s.next.is_empty() && (s.view is .Live) && s.is_live(k.env) && s.barred(k).is_none() && s.run_of(k).is_empty() && s.draft_index(k).is_none() && s.live().is_none()
+    if free && !s.asks_shown(k).any({ a => a.state is .Pending }) && !s.utterances.any({ u => u.target == .Some(k.clone()) && !is_set(u.goal) }) { s.next.clone() } else { "" }
+}
+
+/// The words stand there as if they had been said. Only another press sends them.
+priv fn take_suggestion(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    let words = s.suggestion()
+    if words.is_empty() || s.sheet.is_some() || now_ms - s.centre_ms < DEAD_MS { out.push(.Haptic { pulse: .Refuse }); return }
+    let _ = new_utterance(mut s, s.open.clone(), .Message { queue: false }, .Review, now_ms)
+    s.utterances[s.utterances.len() - 1].text = words
+    s.notice = .None
+    s.reader_rev += 1
+    out.push(.Persist)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+// News
+
+/// A thread that is not open begins to need the person, or its work is over. It is said on the line above the centre and felt
+/// softly; nothing moves.
+priv fn notice_news(mut s: State, k: Key, was: ThreadRow, now_ms: i64, mut out: Vec<Effect>) {
+    if !s.cues || s.open == .Some(k.clone()) || !s.is_live(k.env) { return }
+    let .Some(i) = s.place_of(k) else { return }
+    let after = attention(s.places[i].row)
+    if after == attention(was) { return }
+    let what = match after {
+        .None => { return },
+        .NeedsYou => "needs you",
+        .Failed => "failed",
+        .Done => { if !(was.status is .Preparing | .Working | .Waiting) { return }; "is finished" },
+    }
+    s.news = .Some(News { text: "${s.places[i].row.title} $what", at_ms: now_ms })
+    // Not into a recording, and not while the trigger is held for something.
+    if s.is_held() || now_ms - s.cue_ms < CUE_MS { return }
+    s.cue_ms = now_ms
+    out.push(.Haptic { pulse: .Cue })
+}

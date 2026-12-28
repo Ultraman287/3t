@@ -1,0 +1,314 @@
+/// The reducer: (State, Event, time) -> State + effects. No I/O. The parts: `places.blood` who stands where,
+/// `words.blood` dictation and what becomes of it, `heard.blood` what the core says.
+namespace threet.model
+
+/// Applies one event and appends what has to be done to `out`. `now_ms` is monotonic.
+pub fn State.step(mut s: State, move ev: Event, now_ms: i64, mut out: Vec<Effect>) {
+    match move ev {
+        .Tick => { tick(mut s, now_ms, mut out); return },
+        .Scroll { by } => {
+            if s.sheet.clone() is .Some(sheet) {
+                sheet.scroll = clamp_scroll(sheet.scroll - by, sheet.scroll_max)
+                if sheet.scroll >= sheet.scroll_max { sheet.read = true }
+                s.sheet = .Some(sheet)
+                s.rev += 1
+                return
+            }
+            if s.is_review() { s.review.scroll = clamp_scroll(s.review.scroll - by, s.review.scroll_max); return }
+            s.scroll = clamp_scroll(s.scroll + by, s.scroll_max)
+            // The person reads on; no need to find where they were.
+            if by != 0.0 { s.nav.want = .None }
+            ask_older(mut s, mut out)
+            return
+        },
+        .ReaderExtent { max } => {
+            // Text grows at the bottom; hold the place of someone reading further up.
+            let grown = if s.scroll > 0.0 && !s.grew_above { max - s.scroll_max } else { 0.0 }
+            if max > s.scroll_max { s.grew_above = false }
+            s.scroll_max = max
+            s.scroll = clamp_scroll(s.scroll + grown, max)
+            return
+        },
+        .SheetExtent { max } => {
+            if s.sheet.clone() is .Some(sheet) {
+                sheet.scroll_max = max
+                sheet.scroll = clamp_scroll(sheet.scroll, max)
+                if sheet.scroll >= max { sheet.read = true }
+                s.sheet = .Some(sheet)
+            }
+        },
+        .Voice { voice } => { s.voice = voice },
+        .SelectUp => { let_go(mut s) },
+        .NewThread => { new_thread(mut s, now_ms, mut out) },
+        .Net { event } => { from_net(mut s, move event, now_ms, mut out) },
+        .Wake { why } => { if s.core == .Ready { out.push(.Core { command: .Wake { why } }) } },
+        .FetchFile { ref } => { fetch(mut s, ref, mut out); s.reader_rev += 1 },
+        .Tailscale { on } => { if s.core == .Ready && s.features.contains("tailnet") { out.push(.Core { command: .TailSet { on } }) } },
+        .Pair { url } => { pair(mut s, url, now_ms, mut out) },
+        .Select { aim } => { select(mut s, aim, now_ms, mut out) },
+        .Search => { open_find(mut s, now_ms, mut out) },
+        .Back => { back(mut s, now_ms, mut out) },
+        .Cancel => { cancel(mut s, now_ms, mut out) },
+        .More => { more(mut s, now_ms, mut out) },
+        .Undo => { undo(mut s, now_ms, mut out) },
+        .Queue { ask, option } => { press_queue(mut s, ask, option, now_ms, mut out) },
+        .Suggest => { take_suggestion(mut s, now_ms, mut out) },
+        .Go { thread, mark } => { go(mut s, thread, mark, now_ms, mut out) },
+        .Turn { face } => { set_face(mut s, face, now_ms, mut out); out.push(.Haptic { pulse: .Confirm }) },
+        .AskAgents => { if s.nav.face == .Agents { if s.open.clone() is .Some(k) { out.push(.Core { command: .Agents { thread: k, on: true } }); out.push(.Haptic { pulse: .Confirm }) } } },
+        .OpenDiff { item } => { open_review(mut s, item, .None, now_ms, mut out) },
+        .ShowFile { index } => { show_file(mut s, index, now_ms, mut out); out.push(.Haptic { pulse: .Confirm }) },
+        .OpenPull => { open_review(mut s, "", .Some(0), now_ms, mut out) },
+        .ReviewSeen { max, from, to } => {
+            s.review.scroll_max = max
+            s.review.scroll = clamp_scroll(s.review.scroll, max)
+            s.review.from = from
+            s.review.to = to
+            return
+        },
+        .RetryEnv { env } => { if s.core == .Ready { out.push(.Core { command: .Retry { env } }); out.push(.Haptic { pulse: .Confirm }) } },
+        .Felt => out.push(.Haptic { pulse: .Confirm }),
+        .Refused { title, text } => { if title.is_empty() { out.push(.Haptic { pulse: .Refuse }) } else { refuse(mut s, .Say { title, text }, now_ms, mut out) } },
+        .Landed { scroll, found } => { landed(mut s, scroll, found, mut out) },
+        .Next => { turn(mut s, true, now_ms, mut out) },
+        .Prev => { turn(mut s, false, now_ms, mut out) },
+        .Mode => {
+            s.pointer = if s.pointer is .Gaze { .Head } else { .Gaze }
+            out.push(.Persist)
+        },
+        .Arrange => { arrange(mut s, now_ms, mut out) },
+        .TalkDown { aim } => { talk_down(mut s, aim, now_ms, mut out) },
+        .TalkField { page, host } => { talk_field(mut s, page, host, now_ms, mut out) },
+        .Attach { thread, path } => { attach(mut s, thread, path, now_ms, mut out) },
+        .Watch { ref } => { watch(mut s, ref, mut out) },
+        .TalkUp => { talk_up(mut s, now_ms, mut out) },
+        .Heard { utterance_id, text } => { heard(mut s, utterance_id, text, now_ms, mut out) },
+        .VoiceFailed { utterance_id, reason } => {
+            let at = s.utterances.find_index({ u => u.id == utterance_id && (u.phase is .Recording | .Transcribing | .Behind) })
+            if at is .Some(i) { voice_failed(mut s, i, reason, now_ms, mut out) }
+        },
+    }
+    s.rev += 1
+}
+
+/// NEXT and PREV turn whatever is in front.
+priv fn turn(mut s: State, forward: bool, now_ms: i64, mut out: Vec<Effect>) {
+    if if forward { turn_words(mut s, now_ms, mut out) } else { take_back(mut s, now_ms, mut out) } { return }
+    if s.sheet.is_some() { turn_sheet(mut s, forward, now_ms, mut out) } else if !turn_review(mut s, forward, now_ms, mut out) { turn_page(mut s, forward, now_ms, mut out) }
+}
+
+priv fn clamp_scroll(v: f32, max: f32) -> f32 {
+    if v > 0.0 { if v < max { v } else if max > 0.0 { max } else { 0.0 } } else { 0.0 }
+}
+
+priv fn say(mut s: State, move notice: Notice, now_ms: i64) {
+    s.notice = notice
+    s.notice_ms = now_ms
+}
+
+/// Something the person did not ask for: it waits its turn instead of covering an answer to them.
+priv fn mention(mut s: State, move notice: Notice, now_ms: i64) {
+    if s.notice is .None { say(mut s, move notice, now_ms) } else if s.told.len() < 8 { s.told.push(move notice) }
+}
+
+priv fn refuse(mut s: State, move notice: Notice, now_ms: i64, mut out: Vec<Effect>) {
+    say(mut s, move notice, now_ms)
+    out.push(.Haptic { pulse: .Refuse })
+}
+
+// Buttons
+
+priv fn select(mut s: State, aim: Aim, now_ms: i64, mut out: Vec<Effect>) {
+    if !s.is_pairing() { s.pairing = .None }
+    if s.live_index() is .Some(i) { select_words(mut s, i, aim, now_ms, mut out); return }
+    if s.sheet.is_some() && !(aim is .Slot { .. }) { press_sheet(mut s, aim, now_ms, mut out); return }
+    // With nothing open and nothing looked at, a press is about the machines.
+    if (aim is .Nothing) && s.open.is_none() && can_retry(s) {
+        out.push(.Core { command: .Retry { env: "" } })
+        out.push(.Haptic { pulse: .Confirm })
+        return
+    }
+    if aimed_group(s, aim, now_ms) is .Some(g) { open_group(mut s, g, now_ms, mut out); return }
+    if (aim is .Reader) && s.only_reads() { refuse(mut s, only_reads_words(s), now_ms, mut out); return }
+    let .Some(k) = aimed_thread(s, aim, now_ms) else { out.push(.Haptic { pulse: .Refuse }); return }
+    if aim is .Reader {
+        // A press that was meant for what stood there before.
+        if now_ms - s.centre_ms < DEAD_MS { out.push(.Haptic { pulse: .Refuse }); return }
+        act_on(mut s, k, now_ms, mut out)
+        return
+    }
+    close_sheet(mut s, now_ms)
+    if s.open == .Some(k.clone()) { set_face(mut s, .Text, now_ms, mut out); return }
+    open_thread(mut s, k, now_ms, mut out)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+/// From a card, or because it was just started. It starts anew: Back from here leads to the overview.
+priv fn open_thread(mut s: State, k: Key, now_ms: i64, mut out: Vec<Effect>) {
+    s.nav.trail.clear()
+    close_reader(mut s, now_ms, mut out)
+    show_thread(mut s, k, now_ms, mut out)
+}
+
+/// The thread that was started by voice opens where its words were, unless the person has turned to something else.
+priv fn open_started(mut s: State, now_ms: i64, mut out: Vec<Effect>) -> bool {
+    let .Some(new) = s.started.clone() else { return false }
+    let from = s.started_from.clone()
+    // A side chat opens from its thread, so that Back leads there.
+    let elsewhere = if from.is_some() { s.open != from } else { s.open.is_some() || s.nav.find.is_some() }
+    if elsewhere || s.sheet.is_some() || s.live_index().is_some() || s.is_pairing() || now_ms - new.1 >= STARTED_MS { s.started = .None; return false }
+    if from.is_some() { s.started = .None; go(mut s, new.0, .None, now_ms, mut out); return true }
+    if !s.is_present(new.0) { return false }
+    s.started = .None
+    open_thread(mut s, new.0, now_ms, mut out)
+    true
+}
+
+priv fn can_retry(s: State) -> bool { s.core == .Broken || (s.core == .Ready && s.envs.any({ e => !(e.phase is .Online) })) }
+
+priv fn close_reader(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    // It finished while the person was reading.
+    visit(mut s, now_ms, mut out)
+    if s.open.clone() is .Some(k) {
+        out.push(.Core { command: .Close { thread: k.clone() } })
+        s.asks.retain({ a => a.thread != k })
+    }
+    s.open = .None
+    s.view_text = ""
+    s.next = ""
+    s.has_older = false
+    s.asked_older = false
+    s.reopening = false
+    s.grew_above = false
+    s.items.clear()
+    s.assets.clear()
+    s.loaded = false
+    s.scroll = 0.0
+    s.scroll_max = 0.0
+    s.nav.face = .Text
+    s.review = Review { serial: s.review.serial }
+    s.nav.tree = Tree {}
+    s.nav.want = .None
+    s.nav.tries = 0
+    s.reader_rev += 1
+}
+
+priv fn back(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    let had_pairing = s.pairing.is_some()
+    if !s.is_pairing() { s.pairing = .None }
+    if s.live_index() is .Some(i) {
+        if !(s.utterances[i].phase is .Review) { out.push(.Haptic { pulse: .Refuse }); return }
+        if s.utterances[i].target.is_none() {
+            // Looking for the thread in the wrong place: what stands in front goes first.
+            if s.open.is_some() { step_back(mut s, now_ms, mut out) }
+            else if s.nav.group.is_some() { leave_group(mut s, now_ms, mut out) } else { refuse(mut s, .WhoFor, now_ms, mut out) }
+            return
+        }
+        shelve(mut s, i, mut out)
+        say(mut s, .KeptAsDraft, now_ms)
+        return
+    }
+    if s.sheet.is_some() { if !page_back(mut s, now_ms) { close_sheet(mut s, now_ms) }; return }
+    if s.open.is_some() { step_back(mut s, now_ms, mut out) }
+    else if s.nav.find.is_some() { close_find(mut s, now_ms) }
+    else if s.nav.group.is_some() { leave_group(mut s, now_ms, mut out) }
+    else if s.can_undo() { undo(mut s, now_ms, mut out) }
+    else if !had_pairing { refuse(mut s, .Say { title: "Nothing to go back to", text: "" }, now_ms, mut out) }
+}
+
+priv fn cancel(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    if s.live_index() is .Some(i) {
+        if (s.utterances[i].phase is .Review) && !s.utterances[i].picture.is_empty() {
+            s.utterances[i].picture = ""
+            say(mut s, .Say { title: "The picture stays here", text: "Only your words would be sent." }, now_ms)
+            out.push(.Persist)
+            out.push(.Haptic { pulse: .Confirm })
+            return
+        }
+        let u = drop_speech(mut s, i, now_ms, mut out)
+        if u.phase is .Review { out.push(.Persist) } else { out.push(.MicDrop { utterance_id: u.id.clone() }) }
+        say(mut s, .Dropped, now_ms)
+        out.push(.Haptic { pulse: .Confirm })
+        return
+    }
+    if s.pairing is .Some(p) {
+        if s.is_pairing() { out.push(.Core { command: .PairCancel { u: p.u.clone() } }) } else { s.pairing = .None }
+        return
+    }
+    if s.sheet.clone() is .Some(sheet) {
+        s.sheet = .None
+        s.centre_ms = now_ms
+        if !sheet.said().is_empty() { say(mut s, .Dropped, now_ms); out.push(.Persist) }
+        return
+    }
+    if s.is_finding() { close_find(mut s, now_ms); return }
+    // In the reader, with the thread in view, the user may settle a lost answer by hand. Not while
+    // another notice stands in front of the question: a double click on CANCEL would answer it unread.
+    if !(s.notice is .None | .MaybeSent) { return }
+    let .Some(open) = s.open.clone() else { return }
+    for i in 0..s.utterances.len() {
+        if s.utterances[i].phase is .Unknown && s.utterances[i].target == .Some(open.clone()) {
+            let _ = drop_utterance(mut s, i)
+            say(mut s, .Dropped, now_ms)
+            out.push(.Persist)
+            return
+        }
+    }
+}
+
+/// Starts pairing. The link goes to the core once and is kept nowhere.
+priv fn pair(mut s: State, url: str, now_ms: i64, mut out: Vec<Effect>) {
+    if s.is_pairing() || s.core != .Ready || !s.features.contains("pairing") {
+        refuse(mut s, .Told { level: .Error, machine: "", text: if s.is_pairing() { "Already pairing" } else { "Pairing is not possible now" }, count: 0 }, now_ms, mut out)
+        return
+    }
+    let u = "${s.session}.${s.next_utterance}"
+    s.next_utterance += 1
+    s.pairing = .Some(PairingState { u: u.clone(), step: .Checking, code: "", env: "", name: "", insecure: false, reason: "", text: "" })
+    out.push(.Core { command: .Pair { u, url: url.clone() } })
+}
+
+/// At the top of what is held, asks for the page before it.
+priv fn ask_older(mut s: State, mut out: Vec<Effect>) {
+    if !s.has_older || s.asked_older || s.scroll <= 0.0 || s.scroll < s.scroll_max || s.items.is_empty() { return }
+    if s.items.len() >= MAX_ITEMS || !(s.view is .Live) || !s.features.contains("older") { return }
+    let .Some(k) = s.open.clone() else { return }
+    s.asked_older = true
+    out.push(.Core { command: .Older { thread: k } })
+}
+
+// Time
+
+priv fn tick(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    if !(s.notice is .None) && now_ms - s.notice_ms >= NOTICE_MS {
+        s.notice = .None
+        let next: Option<Notice> = try { .Some(s.told.remove(0)?) } catch { std.NotFound { .. } => .None }
+        if move next is .Some(n) { say(mut s, move n, now_ms) }
+        s.rev += 1
+    }
+    if s.gathering_since_ms is .Some(since) {
+        if now_ms - since >= GATHER_MS { lay_out(mut s, now_ms, mut out); s.rev += 1 }
+    }
+    if held(mut s, now_ms, mut out) { s.rev += 1 }
+    if open_started(mut s, now_ms, mut out) { s.rev += 1 }
+    if s.lately.any({ l => now_ms - l.at_ms >= LATELY_MS }) {
+        s.lately.retain({ l => now_ms - l.at_ms < LATELY_MS })
+        s.rev += 1
+    }
+    follow_undo(mut s, now_ms, mut out)
+    if s.news is .Some(n) { if now_ms - n.at_ms >= NEWS_MS { s.news = .None; s.rev += 1 } }
+    drop_lost(mut s, now_ms)
+    for i in 0..s.utterances.len() {
+        let age = now_ms - s.utterances[i].since_ms
+        match s.utterances[i].phase {
+            .Recording if age >= MAX_TALK_MS => { talk_up(mut s, now_ms, mut out); s.rev += 1 },
+            .Transcribing | .Behind if age >= TRANSCRIBE_MS => {
+                voice_failed(mut s, i, "timed out", now_ms, mut out)
+                s.rev += 1
+                return
+            },
+            .Sending if age >= ACK_MS => { lose_answer(mut s, i, now_ms, mut out); s.rev += 1 },
+            _ => {},
+        }
+    }
+}

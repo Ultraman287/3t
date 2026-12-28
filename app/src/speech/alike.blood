@@ -1,0 +1,177 @@
+/// What Hex wrote down, put right against the names on show, and only where the match is clear: the same letters
+/// ("voice hex.blood" is voice_hex.blood), a file name with one letter wrong, or, for a name the thread uses, the same
+/// sound ("salary" where Celery runs). Pure.
+namespace threet.speech
+
+/// The whole of it: signs, then names.
+pub fn tidy(text: str, terms: Vec<Term>, about: About) -> str { by_sound(by_letters(spoken(text), terms), terms, about) }
+
+/// Words that together have the letters of a name are that name.
+fn by_letters(text: str, terms: Vec<Term>) -> str {
+    let w = std.text.split_whitespace(text)
+    let keys: Vec<str> = [squash(t.term) for t in terms]
+    let parts: Vec<u64> = [parts_of(t.term) for t in terms]
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let n = std.num.min(w.len() - i, 6)
+        let hit: Option<(str, u64)> = .None
+        while n > 0 && hit.is_none() {
+            // Nothing may end between the words.
+            let run = std.text.join([stem(w[k]) for k in i..i + n], "")
+            let whole = true
+            for k in i..i + n - 1 { if !tail(w[k]).is_empty() { whole = false } }
+            if whole {
+                let key = squash(run)
+                let said = std.text.ascii_lower_str(std.text.join([stem(w[k]) for k in i..i + n], " "))
+                for t in 0..terms.len() {
+                    // Hex swaps these too, but not all of them.
+                    if terms[t].sounds.any({ x => x.len() == said.len() && same(x, said) }) { hit = .Some((terms[t].term.clone(), n)); break }
+                    if keys[t] != key || key.len() < 3 || (key.len() == 3 && !is_shouted(run)) || !joins(terms[t], parts[t], n, w, i, run) { continue }
+                    hit = .Some((terms[t].term.clone(), n))
+                    break
+                }
+            }
+            if hit.is_none() { n -= 1 }
+        }
+        if hit is .Some((term, n)) { out.push("$term${tail(w[i + n - 1])}"); i += n; continue }
+        if flag_in(w, i, terms) is .Some((before, flag, n)) { out.push(before); out.push("$flag${tail(w[i + n - 1])}"); i += n; continue }
+        out.push(if near_file(w[i], terms) is .Some(f) { "$f${tail(w[i])}" } else { w[i].clone() })
+        i += 1
+    }
+    std.text.join(out, " ")
+}
+
+/// "install-frozen lockfile" is install --frozen-lockfile: two dashes before a flag are often heard as one.
+priv fn flag_in(w: Vec<str>, i: u64, terms: Vec<Term>) -> Option<(str, str, u64)> {
+    let dash = std.text.find_byte_from(w[i], 0) { b => b == '-' } ?? 0
+    if dash == 0 || dash + 1 >= w[i].len() { return .None }
+    let key = squash(w[i][dash..w[i].len()].clone())
+    for n in 1..std.num.min(w.len() - i, 5) + 1 {
+        if n > 1 { if !tail(w[i + n - 2]).is_empty() { break }; key.push(squash(w[i + n - 1])) }
+        if terms.find_index({ t => (t.shape is .Flag) && key.len() > 5 && squash(t.term) == key }) is .Some(t) { return .Some((w[i][0..dash].clone(), terms[t].term.clone(), n)) }
+    }
+    .None
+}
+
+/// Whether `n` words with the letters of a name may become it.
+priv fn joins(t: Term, parts: u64, n: u64, w: Vec<str>, i: u64, run: str) -> bool {
+    if run == t.term && n == 1 { return true }
+    let flag = run.starts_with("--")
+    match t.shape {
+        .Flag => return flag
+        .File | .Path => return !flag && (n == 1 || run.contains(".") || run.contains("/"))
+        _ => {}
+    }
+    if flag { return false }
+    if n == 1 {
+        // Written as one already: only its capitals and signs were missing. A plain word may just be that word.
+        return !(t.shape is .Name) || !t.sounds.is_empty() || run.contains("-") || run.contains("_") || is_shouted(run)
+    }
+    if parts > 2 { return true }
+    // "Tail scale", but not "talk down" for talk_down, unless what follows says that it is code.
+    if parts == 1 { return t.term.len() >= 8 && t.seen }
+    let next = if i + n < w.len() { bare(w[i + n]) } else { "" }
+    among(" function method hook variable field class struct type component flag parameter constant ", next)
+}
+
+/// "ZOD": Hex spells what it takes for letters.
+priv fn is_shouted(w: str) -> bool { for i in 0..w.len() { if !is_upper(w.byte(i)) { return false } }; w.len() > 2 }
+
+/// useThreadSearch has three.
+priv fn parts_of(t: str) -> u64 {
+    let n: u64 = 1
+    for i in 1..t.len() {
+        let b = t.byte(i)
+        if b == '_' || b == '.' || b == '-' || b == '/' || b == ' ' || (is_upper(b) && !is_upper(t.byte(i - 1))) { n += 1 }
+    }
+    n
+}
+
+/// The one known file or path that a word with a dot or slash in it is a slip for.
+priv fn near_file(word: str, terms: Vec<Term>) -> Option<str> {
+    let w = stem(word)
+    if w.len() < 6 || !(w.contains(".") || w.contains("/")) || w.starts_with(".") || is_digit(w.byte(0)) { return .None }
+    let key = squash(w)
+    let most: u64 = if key.len() < 14 { 1 } else { 2 }
+    let best: Option<str> = .None
+    let near = most + 1
+    for t in terms {
+        if !(t.shape is .File | .Path) { continue }
+        // A path is known by its two ends: "source" is how src is said.
+        let d = if t.shape is .Path && w.contains("/") && same_ends(w, t.term) { 0 } else if (t.shape is .Path) != w.contains("/") { continue } else { distance(key, squash(t.term), most + 1) }
+        if d < near { near = d; best = .Some(t.term.clone()) } else if d == near && d <= most && best.is_some() { best = .None }
+    }
+    best
+}
+
+priv fn same_ends(a: str, b: str) -> bool {
+    let (x, y) = (std.text.split(a, "/"), std.text.split(b, "/"))
+    x.len() == y.len() && x.len() > 2 && same(x[0], y[0]) && distance(squash(x[x.len() - 1]), squash(y[y.len() - 1]), 2) < 2
+}
+
+/// How many letters differ, or `most` if it is at least that.
+fn distance(a: str, b: str, most: u64) -> u64 {
+    if a.len() > b.len() + most || b.len() > a.len() + most { return most }
+    let row: Vec<u64> = [i for i in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let up = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, corner + (if a.byte(i) == b.byte(j) { 0 } else { 1 }))
+            corner = up
+        }
+    }
+    std.num.min(row[b.len()], most)
+}
+
+/// A word that sounds like a name of the open thread, is close to it in letters, and does not occur there itself.
+fn by_sound(text: str, terms: Vec<Term>, about: About) -> str {
+    let names: Vec<Term> = [t.clone() for t in terms if t.seen && (t.shape is .Name) && t.term.len() > 4 && is_letters(t.term)]
+    if names.is_empty() { return text.clone() }
+    let out: Vec<str> = []
+    let words = std.text.split_whitespace(text)
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        let w = bare(word)
+        let to = word.clone()
+        // "The salary for this job": names do not stand like that.
+        let noun = i > 0 && i + 1 < words.len() && is_small(words[i - 1]) && tail(word).is_empty() && is_small(words[i + 1])
+        if !noun && w.len() > 4 && !is_common(w) && !names.any({ t => same(t.term, w) }) {
+            let key = sound(w)
+            let hits = [t.term.clone() for t in names if sound(t.term) == key]
+            // A third of the letters may differ, counted as they are said.
+            if hits.len() == 1 && distance(softened(w), softened(hits[0]), 9) * 3 <= hits[0].len() && !about.texts.any({ t => std.text.ascii_lower_str(t.clone()).contains(w) }) { to = "${hits[0]}${tail(word)}" }
+        }
+        out.push(to)
+    }
+    std.text.join(out, " ")
+}
+
+/// The letters that are heard: c is s before e, i and y, and else k.
+priv fn softened(w: str) -> str {
+    let l = std.text.ascii_lower_str(w.clone())
+    let out = std.bytes.Bytes.new()
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        let next = if i + 1 < l.len() { l.byte(i + 1) } else { 0 }
+        if !is_letter(b) { continue }
+        out.push_byte(if b == 'c' { if next == 'e' || next == 'i' || next == 'y' { 's' } else { 'k' } } else if b == 'q' { 'k' } else if b == 'z' { 's' } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Its consonants, each once in a row, and whether it begins with a vowel.
+fn sound(w: str) -> str {
+    let l = softened(w)
+    let out = std.bytes.Bytes.new()
+    let last: u8 = 0
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        let vowel = b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' || b == 'y' || b == 'h' || b == 'w'
+        if vowel { if i == 0 { out.push_byte('a') } } else if b != last { out.push_byte(b) }
+        last = if vowel { 0 } else { b }
+    }
+    out.to_str() ?? ""
+}

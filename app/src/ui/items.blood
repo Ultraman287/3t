@@ -1,0 +1,254 @@
+/// The timeline as the reader shows it: which items stand on their own, which fold into one line, and what each becomes.
+/// Pure. Nothing disappears: what is folded is counted, what is unknown is shown with whatever it carries.
+namespace threet.ui
+
+/// One thing in the reader. `sig` changes exactly when it would look different.
+pub struct Piece { id: str, sig: u64, source: Source }
+
+pub enum Source {
+    /// `at` counts into the items.
+    One { at: u64 },
+    /// `at` counts into the requests.
+    Asked { at: u64 },
+    /// What T3 suggests to say next.
+    Next { text: str },
+    /// Steps folded into a line.
+    Steps { tick: Tick, text: str },
+}
+
+/// How an entry is framed.
+@derive(Copy, Eq)
+pub enum Shell { Plain, Bubble, Box, Request, Line { tick: Tick } }
+
+/// A finished turn folds to its answer: its steps, thoughts and remarks become one line. In a running turn only
+/// neighbouring steps fold, to the newest one. Waiting requests come last, where a person starts reading.
+pub fn fold(items: [threet.model.Item], asks: [threet.model.Ask], assets: [threet.model.AssetFile]) -> Vec<Piece> {
+    let finished: Vec<str> = []
+    for i in items {
+        if i.body is .Agent { phase: .Final } { if !i.streaming && !i.turn.is_empty() { finished.push(i.turn.clone()) } }
+    }
+    let out: Vec<Piece> = []
+    let run = Run {}
+    for k in 0..items.len {
+        let i: view threet.model.Item = items[k]
+        // T3 notes every turn's changes, also when there are none; and a plan or queued message that waits stands below in full.
+        if changed_nothing(i) || asks.any({ a => a.item == i.id && (a.state is .Pending) && (a.kind is .Plan | .Queued) }) { continue }
+        let over = finished.any({ t => t == i.turn })
+        if folds(i, over) {
+            if run.count > 0 && run.over != over { run.close(items, mut out) }
+            run.over = over
+            run.add(i, k)
+            continue
+        }
+        run.close(items, mut out)
+        // The last place in the timeline is where the request itself stands.
+        if k + 1 == items.len && waits(i, asks) { continue }
+        out.push(Piece { id: i.id.clone(), sig: mixed(item_sig(i, asks), arrival(i, assets), ""), source: .One { at: k } })
+    }
+    run.close(items, mut out)
+    for k in 0..asks.len {
+        if asks[k].state is .Pending { out.push(Piece { id: "ask ${asks[k].id}", sig: mixed(3, asks[k].digest, asks[k].why_text), source: .Asked { at: k } }) }
+    }
+    out
+}
+
+priv fn changed_nothing(i: threet.model.Item) -> bool {
+    if i.body is .Tool { tool: .Changes, files, .. } { files == 0 && !(i.state is .Failed) } else { false }
+}
+
+priv fn waits(i: threet.model.Item, asks: [threet.model.Ask]) -> bool {
+    let .Ask { ask } = i.body else { return false }
+    asks.any({ a => a.id == ask && (a.state is .Pending) })
+}
+
+priv fn folds(i: threet.model.Item, over: bool) -> bool {
+    match i.body {
+        // What a turn changed stands at its end and can be opened.
+        .Tool { tool, files, .. } => !(tool is .Changes) || files == 0
+        .Reasoning => true
+        .Agent { phase } => over && !(phase is .Final)
+        .Todo { .. } => over
+        _ => false
+    }
+}
+
+/// Neighbouring items on their way into one line.
+priv struct Run { from: u64 = 0, last: u64 = 0, count: u64 = 0, over: bool = false, failed: u64 = 0, added: u64 = 0, removed: u64 = 0, files: u64 = 0 }
+
+priv fn Run.add(mut r: Run, i: threet.model.Item, at: u64) {
+    if r.count == 0 { r.from = at }
+    r.last = at
+    r.count += 1
+    if i.state is .Failed { r.failed += 1 }
+    if i.body is .Tool { tool, files, added, removed, .. } {
+        if tool is .Edit { r.files += files; r.added += added; r.removed += removed }
+    }
+}
+
+priv fn Run.close(mut r: Run, items: [threet.model.Item], mut out: Vec<Piece>) {
+    if r.count == 0 { return }
+    let last: view threet.model.Item = items[r.last]
+    let parts: Vec<str> = []
+    if r.count > 1 || (r.over && r.files == 0) { parts.push(if r.count == 1 { "1 step" } else { "${r.count} steps" }) }
+    if !r.over { parts.push(step_line(last)) }
+    if r.over && r.files > 0 { parts.push("${count_of(r.files, "file")} +${r.added} \u{2212}${r.removed}") }
+    if r.failed > 0 && r.count > 1 { parts.push("${r.failed} failed") }
+    let text = facts(parts)
+    let tick: Tick = if r.over { .Dropped } else { tick_of(last.state) }
+    // Named by its first item, so that the line keeps its place while it grows.
+    out.push(Piece { id: "steps ${items[r.from].id}", sig: mixed(1, text, if tick is .Active { "+" } else { "" }), source: .Steps { tick, text } })
+    r = Run {}
+}
+
+/// What a step did, in one line.
+priv fn step_line(i: threet.model.Item) -> str {
+    let name = first_line(if i.title.is_empty() { i.text } else { i.title })
+    match i.body {
+        .Tool { tool, files, added, removed, exited, exit_code, .. } => {
+            let verb = match tool { .Command => "Run  ", .Edit => "Edit  ", .Read => "Read  ", .Search => "Search  ", .Web => "Web  ", .Mcp | .Other => "Use  ", .Changes => "" }
+            let lines = if added + removed > 0 { "  +$added \u{2212}$removed" } else if files > 1 { "  in $files files" } else { "" }
+            let exit = if exited && exit_code != 0 { "  exit code $exit_code" } else if i.state is .Interrupted { "  stopped" } else { "" }
+            "$verb$name$lines$exit"
+        }
+        .Reasoning => "Thinking"
+        _ => name
+    }
+}
+
+pub fn first_line(text: str) -> str { text[0..(std.text.find_byte_from(text, 0) { b => b == 10 } ?? text.len())].clone() }
+pub fn count_of(n: u64, thing: str) -> str { if n == 1 { "1 $thing" } else { "$n ${thing}s" } }
+
+pub fn tick_of(s: threet.model.ItemState) -> Tick {
+    match s { .Pending => .Open, .Running | .Waiting => .Active, .Failed => .Failed, .Cancelled | .Interrupted => .Dropped, .Done | .Nothing => .Done }
+}
+
+priv fn state_word(s: threet.model.ItemState) -> str {
+    match s { .Nothing => "", .Pending => "not started", .Running => "working", .Waiting => "waiting", .Done => "done", .Failed => "failed", .Cancelled => "cancelled", .Interrupted => "stopped" }
+}
+
+priv fn item_sig(i: threet.model.Item, asks: [threet.model.Ask]) -> u64 {
+    let k = mixed(mixed(2, i.text, i.title), state_word(i.state), if i.streaming { "+" } else { "" })
+    match i.body {
+        .Todo { steps } => { for s in steps { k = mixed(k, s.text, state_word(s.state)) } }
+        .Subagent { model, result, .. } => { k = mixed(k, model, result) }
+        .Tool { files, added, removed, .. } => { k = mixed(k, "$files $added", "$removed") }
+        .Plan { plan_state, .. } => { k = mixed(k, plan_state, "") }
+        .Browser { url, live, .. } => { k = mixed(k, url, if live { "+" } else { "" }) }
+        .Ask { ask } => { k = mixed(k, ask_line(ask, i, asks), "") }
+        _ => {}
+    }
+    k
+}
+
+priv fn ask_line(id: str, i: threet.model.Item, asks: [threet.model.Ask]) -> str {
+    for a in asks {
+        if a.id == id { return if a.state is .Pending { "Asked: ${if a.title.is_empty() { ask_word(a) } else { a.title.clone() }}. It waits below." } else { ask_result(a) } }
+    }
+    if i.title.is_empty() { "A request, no longer known here" } else { i.title.clone() }
+}
+
+pub fn shell_of(i: threet.model.Item) -> Shell {
+    match i.body {
+        .User { .. } => .Bubble
+        .Agent { .. } | .Image { .. } | .Visual { .. } | .Browser { .. } => .Plain
+        .Plan { .. } | .Todo { .. } | .Subagent { .. } | .Sent | .Other { .. } => .Box
+        .Tool { tool: .Changes, files, .. } if files > 0 => .Plain
+        .Notice { level, .. } => .Line { tick: if level is .Info { .Dropped } else { .Failed } }
+        .Link { to_thread, .. } => if to_thread.is_empty() { .Line { tick: .Dropped } } else { .Plain }
+        .Ask { .. } => .Line { tick: .Dropped }
+        .Tool { .. } | .Reasoning => .Line { tick: tick_of(i.state) }
+    }
+}
+
+/// How the file behind a frame stands.
+priv fn arrival(i: threet.model.Item, assets: [threet.model.AssetFile]) -> str {
+    let ref = match i.body { .Image { ref, .. } | .Visual { ref, .. } | .Browser { ref, .. } => ref.clone(), _ => { return "" } }
+    for a in assets {
+        if a.ref == ref { return match a.state { .Loading => "loading", .Ready => if i.body is .Visual { .. } { "press to open" } else if a.mime.starts_with("image/") { "" } else { "look at it in T3" }, .Failed => if a.text.is_empty() { "could not be loaded" } else { a.text.clone() } } }
+    }
+    "press to load it"
+}
+
+pub fn item_blocks(i: threet.model.Item, asks: [threet.model.Ask], assets: [threet.model.AssetFile]) -> Vec<Block> {
+    let out: Vec<Block> = []
+    if i.cut > 0 { out.push(Block { kind: .Quiet, text: "The beginning is not shown (${size_of_text(i.cut)}).", tone: .Faint }) }
+    match i.body {
+        .User { from, from_name, intent } => {
+            let who = if !from_name.is_empty() { "From $from_name" } else if from.is_empty() || from == "person" { "" } else { "From a $from" }
+            let how = if intent == "steer" { "joined the running turn" } else if intent == "queue" { "queued" } else { "" }
+            let label = facts([who, how])
+            if !label.is_empty() { out.push(Block { kind: .Label, text: label, tone: .Soft }) }
+            out.append_move(parse_markdown(i.text, true))
+        }
+        .Tool { tool: .Changes, files, added, removed, .. } if files > 0 => out.push(Block { kind: .Frame, text: "${count_of(files, "file")} changed", mark: "$added $removed", depth: 104, card: .Some((i.id.clone(), .Changes)) })
+        .Agent { .. } | .Reasoning | .Tool { .. } => out.append_move(parse_markdown(if i.text.is_empty() { i.title } else { i.text }, false))
+        .Sent => {
+            out.push(Block { kind: .Label, text: "The agent wants you to know", tone: .Soft })
+            out.append_move(parse_markdown(i.text, false))
+        }
+        .Plan { plan_state, .. } => {
+            let word = if plan_state.is_empty() || plan_state == "active" { "" } else { "  \u{B7}  $plan_state" }
+            out.push(Block { kind: .Label, text: "Plan$word", tone: .Soft })
+            out.append_move(parse_markdown(i.text, false))
+        }
+        .Todo { steps } => {
+            let done: u64 = 0
+            for s in steps { if s.state is .Done { done += 1 } }
+            out.push(Block { kind: .Label, text: "${if i.title.is_empty() { "To do" } else { i.title.clone() }}  \u{B7}  $done of ${steps.len()}", tone: .Soft })
+            for s in steps { out.push(Block { kind: .Step { tick: tick_of(s.state) }, text: s.text.clone() }) }
+        }
+        .Subagent { model, result, .. } => {
+            out.push(Block { kind: .Label, text: facts(["Subagent", model.clone(), state_word(i.state)]), tone: if i.state is .Failed { .Bad } else { .Soft } })
+            out.push(Block { kind: .Para, text: i.title.clone() })
+            let said = if result.is_empty() { i.text } else { result }
+            if !said.is_empty() { out.push(Block { kind: .Quiet, text: plain(said), tone: .Soft }) }
+        }
+        .Image { ref, width, height, .. } => {
+            // T3 does not always say how large a picture is; its file does.
+            let (w, h) = if width == 0 || height == 0 { size_of_file(ref, assets) } else { (width, height) }
+            out.push(frame(i.title, "Picture", if w > 0 { "$w \u{D7} $h" } else { "" }, w, h, arrival(i, assets), ref))
+        }
+        .Visual { ref, .. } => out.push(Block { kind: .Frame, text: if i.title.is_empty() { "A page" } else { i.title.clone() }, mark: facts(["Page", arrival(i, assets)]), depth: 116, card: .Some((ref.clone(), .Page)) })
+        .Browser { ref, url, live, .. } => {
+            let b = frame("Browser: ${if i.title.is_empty() { url.clone() } else { i.title.clone() }}", "", if live { "press to watch it live" } else { url }, 1280, 800, if live { url } else { arrival(i, assets) }, ref)
+            if live && b.card.is_some() { b.card = .Some((ref.clone(), .Tab)) }
+            out.push(b)
+        }
+        .Link { rel, to_env, to_thread } => {
+            let verb = match rel { "created" => "Started", "forked" => "Forked to", "moved" => "Moved to", _ => "Thread" }
+            let name = if i.title.is_empty() { "A thread without a name" } else { one_line(i.title) }
+            out.push(if to_thread.is_empty() { Block { kind: .Quiet, text: "$verb: $name", tone: .Soft } } else { Block { kind: .Keys { row: true }, text: name, mark: verb, keys: "thread$PART$to_env$PART$to_thread" } })
+        }
+        .Notice { level, .. } => {
+            let text = facts([i.title.clone(), i.text.clone()])
+            out.push(Block { kind: .Quiet, text, tone: match level { .Info => .Faint, .Warning => .Soft, .Error => .Bad } })
+        }
+        .Ask { ask } => out.push(Block { kind: .Quiet, text: ask_line(ask, i, asks), tone: .Soft })
+        .Other { type } => {
+            out.push(Block { kind: .Label, text: "Not known to this version: $type", tone: .Soft })
+            if !i.title.is_empty() && i.title != type { out.push(Block { kind: .Para, text: i.title.clone() }) }
+            if !i.text.is_empty() { push_exact(mut out, i.text) }
+        }
+    }
+    // A link in prose is too small for a look. It stands below as something to press.
+    if (i.body is .User { .. } | .Agent { .. } | .Sent) && !i.streaming { push_links(mut out, i.text) }
+    out
+}
+
+priv fn size_of_file(ref: str, assets: [threet.model.AssetFile]) -> (u64, u64) {
+    for a in assets { if a.ref == ref { return (a.width, a.height) } }
+    (0, 0)
+}
+
+/// The tallest a picture stands in the reader, and the line under it.
+pub const PICTURE_H: f32 = 380.0
+pub const CAPTION_H: f32 = 46.0
+
+/// Keeps the room a picture will need, up to a size that leaves words in view.
+priv fn frame(title: str, what: str, size: str, w: u64, h: u64, arrival: str, ref: str) -> Block {
+    let tall = if w == 0 || h == 0 { 220.0f32 } else { COLUMN * h.to_i64().to_f32() / w.to_i64().to_f32() }
+    let mark = facts([what.clone(), size.clone(), arrival.clone()])
+    Block { kind: .Frame, text: if title.is_empty() { what.clone() } else { title.clone() }, mark, depth: (std.num.clamp(tall, 160.0f32, PICTURE_H) + CAPTION_H).to_u32(), card: if ref.is_empty() { .None } else { .Some((ref.clone(), .Picture)) } }
+}
+
+priv fn size_of_text(bytes: u64) -> str { if bytes < 1024 { "$bytes bytes" } else { "${(bytes + 1023) / 1024} KB" } }

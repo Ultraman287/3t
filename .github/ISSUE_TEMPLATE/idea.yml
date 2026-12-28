@@ -1,0 +1,12 @@
+name: An idea
+description: Something it could do, or do better
+labels: [idea]
+body:
+  - type: textarea
+    attributes:
+      label: What are you trying to do?
+      description: The situation matters more than the solution.
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: What would help?

@@ -1,0 +1,57 @@
+/// The web wrapper end to end: opens a page, clicks its button and its link, and leaves. Exit 0 when all of it happened.
+namespace threet.webpanel
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.sys.Host } { provide { threet.tx.Raw, threet.web.Raw } {
+        try { run()? } catch { _ => failed() }
+    } }
+}
+
+fn run() -> u8 needs { threet.tx.Raw, threet.web.Raw, std.Unsafe, std.sys.Host } fails { threet.tx.Error, std.sys.IoError, std.Malformed } {
+    threet.tx.init("web-blood")?
+    let html = std.sys.Fs.read_text("controls.html")?
+    let theme = std.sys.Fs.read_text("theme.json")?
+    let panel = threet.tx.Panel.create(1200, 900)?
+    let input = threet.tx.Input.empty()
+    let bad: u32 = 0
+    let scale: f32 = 1.5
+    let _ = threet.tx.poll(mut input)
+    let page = threet.web.page(html) ?? threet.web.Page { handle: 0 }
+    if !threet.web.open(panel.id, page, theme, scale) { bad += 1 }
+    if threet.web.open(panel.id, page, theme, scale) { bad += 1 }     // a page opens once
+    let link = ""
+    let loaded = false
+    let at = 0
+    for n in 0..1400 {
+        threet.tx.Panel.place(panel, threet.tx.Pose { px: 0.0, py: 0.0, pz: -1.5, qx: 0.0, qy: 0.0, qz: 0.0, qw: 1.0 }, 0.9, 0.675, 0)
+        for _ in 0..4 {
+            match threet.web.event(panel.id) {
+                .Some(.Loaded) => { loaded = true; at = n }
+                .Some(.Link(url)) => { link = url }
+                .Some(.Crashed(why)) => { std.sys.Stdio.eprintln("crashed: $why") }
+                .Some(.GaveUp(why)) => { std.sys.Stdio.eprintln("gave up: $why") }
+                .None => {}
+            }
+        }
+        if loaded && n == at + 30 { threet.web.point(panel.id, 100.0, 590.0, false) }
+        if loaded && n == at + 40 { threet.web.point(panel.id, 100.0, 590.0, true) }
+        if loaded && n == at + 44 { threet.web.point(panel.id, 100.0, 590.0, false) }
+        let _ = threet.tx.submit()
+        if loaded && n > at + 120 { break }
+        let _ = threet.tx.poll(mut input)
+    }
+    let i = threet.web.info(panel.id)
+    let ready = threet.web.browser() == threet.web.Browser.Ready
+    std.sys.Stdio.eprintln("loaded $loaded, height ${i.height_px}, images ${i.frames}, errors ${i.console_errors}, browser ready $ready, link $link")
+    if !loaded || i.height_px < 1000 || i.frames < 1 || !ready || link != "https://example.com/" || !(i.is() is .Shown) { bad += 1 }
+    threet.web.close(panel.id)
+    threet.web.shutdown()
+    threet.tx.shutdown()
+    std.sys.Stdio.eprintln(if bad == 0 { "passed" } else { "FAILED" })
+    if bad == 0 { 0 } else { 1 }
+}
+
+fn failed() -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("FAILED with an error")
+    1
+}

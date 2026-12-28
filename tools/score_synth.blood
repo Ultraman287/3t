@@ -1,0 +1,210 @@
+/// A made-up eye. It is built from published regularities (main sequence, blink rate, latency) and guesses about this
+/// headset. A good score here shows the logic copes with these faults. It is NOT evidence about any real eye.
+namespace score
+
+/// How one made-up person and their tracker differ from the next.
+@derive(Copy)
+pub struct Person {
+    bias_x: f32, bias_y: f32, gain: f32     // calibration error: offset plus a share of eccentricity
+    noise: f32, spike: f32                  // white noise per axis in degrees; chance of a wild sample
+    burst: f32                              // tracking losses per second
+    slip: f32                               // slow drift, degrees per root second
+    head_share: f32                         // how much of a large gaze shift the head does
+    hz: f32                                 // display rate
+    blink: f32                              // blinks per second
+    think: f32                              // scale of the time from landing to pressing
+}
+
+pub fn Person.new(mut r: std.rand.Rng) -> Person {
+    let poor = r.unit_f32() < 0.12
+    let rates: [f32; 3] = [72.0, 90.0, 120.0]
+    Person {
+        bias_x: 0.8 * r.normal_f32(), bias_y: 0.8 * r.normal_f32(), gain: 0.02 * r.normal_f32(),
+        noise: r.range_f32(0.15, 0.45) * (if poor { 1.7 } else { 1.0 }), spike: if poor { 0.02 } else { 0.004 },
+        burst: if poor { 0.08 } else { 0.015 }, slip: r.range_f32(0.01, 0.06),
+        head_share: r.range_f32(0.25, 0.7), hz: rates[r.below(3)], blink: r.range_f32(0.12, 0.45), think: r.range_f32(0.7, 1.4),
+    }
+}
+
+@derive(Copy)
+pub enum Mark {
+    None,
+    /// The cue came on.
+    Cue { index: u32, cue: threet.targeting.Cue },
+    /// The eye came to rest on the cue: engine delay is counted from here.
+    Landed,
+    Press,
+}
+
+@derive(Copy)
+pub struct Step { input: threet.targeting.Input, mark: Mark }
+
+pub struct Session { regions: Vec<threet.targeting.Region>, steps: Vec<Step> }
+
+/// Minimum-jerk progress for t in 0..1.
+fn ease(t: f32) -> f32 {
+    let k = t.clamp(0.0, 1.0)
+    k * k * k * (10.0 + k * (6.0 * k - 15.0))
+}
+
+/// A log-normal delay with the given median.
+fn wait(mut r: std.rand.Rng, median: f32, spread: f32, lo: f32, hi: f32) -> f32 {
+    (median * (spread * r.normal_f32()).exp()).clamp(lo, hi)
+}
+
+@derive(Copy)
+struct Move { from: threet.targeting.Deg, to: threet.targeting.Deg, start: f32, ms: f32 }
+
+fn still(p: threet.targeting.Deg) -> Move { Move { from: p, to: p, start: 0.0, ms: 1.0 } }
+fn Move.at(m: Move, t: f32) -> threet.targeting.Deg {
+    let k = ease((t - m.start) / m.ms)
+    threet.targeting.Deg { x: m.from.x + (m.to.x - m.from.x) * k, y: m.from.y + (m.to.y - m.from.y) * k }
+}
+fn Move.done(m: Move, t: f32) -> bool { t >= m.start + m.ms }
+
+/// A planned look: start a saccade to `to` at time `at`.
+@derive(Copy)
+struct Look { at: f32, to: threet.targeting.Deg, land: bool }
+
+/// Milliseconds of simulated time become ns on a base of 100 s.
+fn ns(t: f64) -> i64 { 100_000_000_000 + (t * 1_000_000.0).to_i64() }
+
+/// One person doing `blocks` of the real trial plan, simulated in 1 ms steps.
+/// Gaze is a world ray at capture time, as xr.c delivers it.
+pub fn session(seed: u64, blocks: u32) -> Session {
+    let r = std.rand.seeded(seed.wrapping_mul(0x9E3779B97F4A7C15))
+    let who = Person.new(mut r)
+    let regions = threet.targeting.default_regions(false)
+    let cues = threet.targeting.plan(seed.wrapping_add(5000), regions, blocks)
+    let steps: Vec<Step> = Vec.with_capacity(cues.len() * 330)
+    let centre = threet.targeting.Deg { x: 0.0, y: 0.0 }
+    let eye = still(centre)
+    let head = still(centre)
+    let t: f32 = 0.0                                                  // ms within the session; exact to 0.03 ms for 10 min
+    let slip = centre
+    let reported_ns: i64 = 0
+    let reported = centre
+    let reported_ok = false
+    let flight: Vec<(f32, f32, threet.targeting.Deg, bool)> = []     // arrives, captured, gaze, ok
+    let sent: u64 = 0
+    let next_cam: f32 = 0.0
+    let next_frame: f32 = 0.0
+    let shut_from: f32 = -1.0
+    let shut_to: f32 = -1.0
+    let lost_to: f32 = -1.0
+    let frozen_to: f32 = -1.0
+    let index: u32 = 0
+    for c in cues {
+        let cue_at = t
+        let looks: Vec<Look> = []
+        let a = t + wait(mut r, 230.0, 0.2, 140.0, 500.0)
+        // Sometimes another card catches the eye on the way.
+        if c.slot >= 0 && r.unit_f32() < 0.15 {
+            let o = regions[r.below(regions.len())].rect
+            looks.push(Look { at: a, to: threet.targeting.Deg { x: (o.x0 + o.x1) * 0.5, y: (o.y0 + o.y1) * 0.5 + r.range_f32(-3.0, 3.0) }, land: false })
+            a += r.range_f32(170.0, 330.0)
+        }
+        looks.push(Look { at: a, to: c.dot, land: true })
+        let press_at = a + 80.0 + wait(mut r, 420.0 * who.think, 0.4, 170.0, 2500.0)
+        // Reading moves the eye about inside the card. Edge dots are held.
+        if c.kind == .Plain || c.kind == .LookAway {
+            let b = a + 80.0 + r.range_f32(200.0, 400.0)
+            while b < press_at - 220.0 {
+                let g = regions[c.slot.to_u64()].rect
+                let q = threet.targeting.Deg { x: (c.dot.x + r.range_f32(-3.0, 3.0)).clamp(g.x0 + 1.0, g.x1 - 1.0), y: (c.dot.y + r.range_f32(-1.5, 1.5)).clamp(g.y0 + 1.0, g.y1 - 1.0) }
+                looks.push(Look { at: b, to: q, land: false })
+                b += r.range_f32(200.0, 400.0)
+            }
+        }
+        if c.kind == .LookAway { looks.push(Look { at: press_at - r.range_f32(20.0, 150.0), to: c.away_dot, land: false }) }
+        else if c.slot >= 0 && r.unit_f32() < 0.1 { looks.push(Look { at: press_at - r.range_f32(0.0, 80.0), to: centre, land: false }) }
+        let end = press_at + 250.0
+        looks.push(Look { at: end, to: centre, land: false })
+        let rest_to = end + r.range_f32(700.0, 1200.0)
+        let mark: Mark = .Cue { index: index, cue: c }
+        index += 1
+        let landing = false
+        let landed = false
+        let pressed = false
+        let fix_at: f32 = -1.0                                        // a corrective saccade is due
+        let fix_to = centre
+        let k: u64 = 0
+        while t < rest_to {
+            t += 1.0
+            // Saccades: duration grows with size (main sequence), they fall short and are corrected.
+            if k < looks.len() && t >= looks[k].at && eye.done(t) {
+                let l = looks[k]
+                k += 1
+                let from = eye.to
+                let size = from.dist(l.to)
+                let g = if size > 4.0 { r.range_f32(0.88, 1.0) } else { 1.0 }
+                let to = threet.targeting.Deg {
+                    x: from.x + (l.to.x - from.x) * g + 0.25 * r.normal_f32(), y: from.y + (l.to.y - from.y) * g + 0.25 * r.normal_f32(),
+                }
+                eye = Move { from: from, to: to, start: t, ms: 21.0 + 2.2 * size }
+                if to.dist(l.to) > 0.8 { fix_at = t + eye.ms + r.range_f32(110.0, 200.0); fix_to = l.to } else { fix_at = -1.0 }
+                if l.land { landing = true }
+                if size > 12.0 {
+                    let h = head.at(t)
+                    let goal = threet.targeting.Deg { x: l.to.x * who.head_share, y: l.to.y * who.head_share * 0.6 }
+                    head = Move { from: h, to: goal, start: t + 30.0, ms: r.range_f32(350.0, 600.0) }
+                    if r.unit_f32() < 0.12 && shut_to < t { shut_from = t; shut_to = t + wait(mut r, 170.0, 0.3, 90.0, 400.0) }
+                }
+            } else if fix_at > 0.0 && t >= fix_at && eye.done(t) {
+                eye = Move { from: eye.to, to: fix_to, start: t, ms: 21.0 + 2.2 * eye.to.dist(fix_to) }
+                fix_at = -1.0
+            } else if eye.done(t) && r.unit_f32() < 0.0013 {          // microsaccade, about 1.3 a second
+                let p = eye.to
+                eye = Move { from: p, to: threet.targeting.Deg { x: p.x + 0.25 * r.normal_f32(), y: p.y + 0.15 * r.normal_f32() }, start: t, ms: 22.0 }
+            }
+            if landing && eye.done(t) { landing = false; landed = true }
+            if shut_to < t && r.unit_f32() < who.blink * 0.001 { shut_from = t; shut_to = t + wait(mut r, 170.0, 0.3, 90.0, 400.0) }
+            if lost_to < t && r.unit_f32() < who.burst * 0.001 { lost_to = t + r.range_f32(80.0, 700.0) }
+            if frozen_to < t && r.unit_f32() < 0.000025 { frozen_to = t + r.range_f32(50.0, 150.0) }
+            slip = threet.targeting.Deg { x: slip.x + who.slip * 0.0316 * r.normal_f32(), y: slip.y + who.slip * 0.0316 * r.normal_f32() }
+
+            if t >= next_cam {                                        // 71 Hz, 18 ms late
+                next_cam += 14.08 + 0.4 * r.normal_f32()
+                let p = eye.at(t)
+                let shut = t >= shut_from && t <= shut_to
+                let ok = !shut && t > lost_to && r.unit_f32() > 0.012
+                let x = p.x * (1.0 + who.gain) + who.bias_x + slip.x + (who.noise + 0.02) * r.normal_f32()
+                let y = p.y * (1.0 + who.gain) + who.bias_y + slip.y + (who.noise + 0.02) * r.normal_f32()
+                // The lid drags the measured pupil down just before it shuts and just after it opens.
+                if (shut_from - t > 0.0 && shut_from - t < 30.0) || (t > shut_to && t - shut_to < 30.0) { y -= r.range_f32(0.0, 6.0) }
+                if r.unit_f32() < who.spike { x += 5.0 * r.normal_f32(); y += 5.0 * r.normal_f32() }
+                flight.push((t + 18.0 + (3.5 * r.normal_f32()).clamp(-7.0, 12.0), t, threet.targeting.Deg { x: x, y: y }, ok))
+            }
+            if t >= next_frame {
+                next_frame += 1000.0 / who.hz
+                if t > frozen_to {
+                    while sent < flight.len() && flight[sent].0 <= t {
+                        let f = flight[sent]
+                        sent += 1
+                        reported_ns = ns(f.1.to_f64())
+                        reported = f.2
+                        reported_ok = f.3
+                    }
+                }
+                // The runtime predicts the head 22 ms ahead from its present speed.
+                let h = head.at(t)
+                let v = head.at(t - 2.0)
+                let hp = threet.targeting.Deg { x: h.x + (h.x - v.x) * 11.0, y: h.y + (h.y - v.y) * 11.0 }
+                if mark is .None {
+                    if landed { mark = .Landed; landed = false }
+                    if t >= press_at && !pressed { mark = .Press; pressed = true }
+                }
+                steps.push(Step {
+                    input: threet.targeting.Input {
+                        now_ns: ns(t.to_f64()), gaze_ns: reported_ns,
+                        gaze: if reported_ok { .Some(reported) } else { .None },
+                        head: .Some(hp),
+                    },
+                    mark: mark,
+                })
+                mark = .None
+            }
+        }
+    }
+    Session { regions: move regions, steps: move steps }
+}

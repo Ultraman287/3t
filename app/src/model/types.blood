@@ -1,0 +1,496 @@
+/// Contracts shared by every module. Pure data, no I/O.
+namespace threet.model
+
+// Protocol 2, as core/src/protocol.ts defines it and docs/PROTOCOL.md explains it. A key absent on the wire has its default
+// here. A word this version lacks becomes the variant marked as the fallback, never an error.
+// Ids are only unique within one machine: key everything by `Key`.
+
+/// A thread, item, request or project on one machine.
+@derive(Eq)
+pub struct Key { env: str, id: str }
+
+@derive(Copy)
+pub enum EnvPhase { Connecting, Syncing, Online, Reconnecting, Offline, Blocked }
+
+/// Why a machine is not online. `Other` is the fallback.
+@derive(Copy, Eq)
+pub enum EnvReason {
+    Nothing, HeadsetOffline, Unreachable, Timeout, ServerError, ApprovalPending, NotPaired, Expired, Revoked, Permission,
+    ServerTooOld, ServerTooNew, Configuration, Other,
+}
+
+/// What would help. `Nothing` is the fallback.
+@derive(Copy)
+pub enum Fix { Nothing, Wait, Retry, Pair, UpdateServer, UpdateApp, ApproveOnServer }
+
+/// One machine running T3.
+pub struct Env {
+    id: str,
+    name: str,
+    icon: str = "",
+    phase: EnvPhase,
+    reason: EnvReason = .Nothing,
+    detail: str = "",
+    fix: Fix = .Nothing,
+    /// Known to sleep or be switched off, so being away is no fault.
+    away_is_normal: bool = false,
+    attempt: u64 = 0,
+    retry_at_ms: i64 = 0,
+    seen_ms: i64 = 0,
+    scopes: Vec<str> = [],
+    server_version: str = "",
+    insecure: bool = false,
+    hidden: u64 = 0,
+    over_limit: u64 = 0,
+    /// Why no thread can be started there, if the core says so.
+    why: Why = .Nothing,
+    /// Plans of its providers that are nearly used up, the fullest first.
+    limits: Vec<Limit> = [],
+}
+
+pub struct Limit { name: str, label: str, percent: u64, resets_ms: i64 = 0 }
+
+/// T3's thirteen. `Other` is the fallback, with T3's word in `reason`. Ready and unread together mean Done.
+@derive(Copy)
+pub enum ThreadStatus {
+    Approval, Input, Action, Request, Connecting, Reconnecting, Offline, Preparing, Working, Waiting, Failed, Limited, Ready, Other,
+}
+
+/// `Active` is the fallback.
+@derive(Copy, Eq)
+pub enum Section { Pinned, Active, Working, Snoozed, Settled }
+
+/// One row of a machine's thread list. The machine is the message's, and the group's id decides membership, not its name.
+pub struct ThreadRow {
+    id: str,
+    rev: u64,
+    title: str,
+    project: str,
+    project_name: str = "",
+    group: str = "",
+    group_name: str = "",
+    group_icon: str = "",
+    status: ThreadStatus,
+    reason: str = "",
+    unread: bool = false,
+    /// Came back from Snooze and was not looked at since.
+    woke: bool = false,
+    section: Section,
+    pinned: bool = false,
+    order: str = "",
+    snoozed_until_ms: i64 = 0,
+    settled: bool = false,
+    error: str = "",
+    limit_reset_ms: i64 = 0,
+    preview: str = "",
+    needs_you: u64 = 0,
+    /// `needs_you` is a lower bound: show "1 or more".
+    needs_you_min: bool = false,
+    agents: u64 = 0,
+    tasks: u64 = 0,
+    provider: str = "",
+    model: str = "",
+    run: str = "",
+    run_since_ms: i64 = 0,
+    updated_ms: i64,
+    parent_env: str = "",
+    parent_thread: str = "",
+    /// Why nothing can be sent there, if the core says so.
+    why: Why = .Nothing,
+    /// Set when the status above is that of a thread under this one: which one waits, and for what.
+    waiter_env: str = "",
+    waiter_thread: str = "",
+    waiter_title: str = "",
+    /// `Other` when nothing under it waits.
+    waiter_status: ThreadStatus = .Other,
+    /// The open ones first.
+    pulls: Vec<Pull> = [],
+    /// As people call the model, and how hard it is told to think: an id and its name.
+    model_name: str = "",
+    effort: str = "",
+    effort_name: str = "",
+}
+
+/// How a thread came from the one above it. `Other` is the fallback.
+@derive(Copy, Eq)
+pub enum Rel { Other, Subagent, SideChat, Delegated, Step, Fork, Moved }
+
+/// Who made an agent. T3's own are threads that take messages. A provider's live inside its session.
+@derive(Copy, Eq)
+pub enum Maker { Unknown, T3, Provider }
+
+/// Why something cannot be opened, or takes no messages, by its nature. `Other` is the fallback.
+@derive(Copy, Eq)
+pub enum Bar { Nothing, Provider, NotPaired, NoThread, Other }
+
+/// A thread above an open one.
+pub struct Ancestor {
+    thread: Key,
+    title: str,
+    /// How it came from the one before it.
+    rel: Rel = .Other,
+    /// Its machine's name, when that is not in `envs`.
+    machine: str = "",
+    opens: bool,
+}
+
+/// Where the open thread comes from, and how its agents stand.
+pub struct Lineage {
+    /// The threads it lives inside, the outermost first and its parent last.
+    up: Vec<Ancestor> = [],
+    /// Threads are missing before the first of `up`.
+    up_cut: bool = false,
+    /// How it came from the last of `up`.
+    rel: Rel = .Other,
+    /// What a thread of its own was forked or moved from.
+    from: Option<Ancestor> = .None,
+    by: Maker = .Unknown,
+    talks: bool,
+    why: Bar = .Nothing,
+    /// Its row, when its machine's list does not have it.
+    row: Option<ThreadRow> = .None,
+    live: u64,
+    needs_you: u64 = 0,
+    over: u64 = 0,
+    /// `over` is the whole number.
+    complete: bool = false,
+}
+
+/// `Other` is the fallback.
+@derive(Copy, Eq)
+pub enum NodeKind { Other, Subagent, SideChat, Fork, Workflow, Step }
+
+/// `Idle` is the fallback: neither at work nor finished.
+@derive(Copy, Eq)
+pub enum NodeState { Idle, Pending, Running, Waiting, Done, Failed, Cancelled, Interrupted }
+
+/// What an agent waits for. The first four are a person. `Other` is the fallback.
+@derive(Copy, Eq)
+pub enum Waits { Nothing, Approval, Input, Action, Request, Agents, Tasks, Thread, Other }
+
+/// One agent of the open thread.
+pub struct Node {
+    /// Unique within the tree. Not a thread's id.
+    id: str,
+    /// The node above it. Empty: directly under the open thread. One that is not known counts as empty.
+    under: str = "",
+    order: str,
+    kind: NodeKind,
+    by: Maker = .Unknown,
+    /// None: it has no thread of its own.
+    thread: Option<Key> = .None,
+    machine: str = "",
+    title: str,
+    provider: str = "",
+    model: str = "",
+    state: NodeState,
+    waits: Waits = .Nothing,
+    waits_text: str = "",
+    needs_you: u64 = 0,
+    phase: str = "",
+    text: str = "",
+    agents: u64 = 0,
+    since_ms: i64 = 0,
+    ended_ms: i64 = 0,
+    opens: bool,
+    talks: bool,
+    why: Bar = .Nothing,
+}
+
+/// `Nothing` is an item without a state, and the fallback.
+@derive(Copy)
+pub enum ItemState { Nothing, Pending, Running, Waiting, Done, Failed, Cancelled, Interrupted }
+
+@derive(Copy)
+pub enum Phrase { Plain, Commentary, Partial, Final }
+
+@derive(Copy)
+pub enum ToolKind { Command, Edit, Read, Search, Web, Mcp, Changes, Other }
+
+@derive(Copy)
+pub enum Level { Info, Warning, Error }
+
+pub struct Step { text: str, state: ItemState }
+pub struct HeightAt { width: u64, height: u64 }
+
+/// What only one kind of item has.
+pub enum Body {
+    User { from: str, from_name: str, intent: str },
+    Agent { phase: Phrase },
+    Reasoning,
+    Tool { tool: ToolKind, detail: str, more: bool, exited: bool, exit_code: i64, files: u64, added: u64, removed: u64 },
+    Plan { plan: str, plan_state: str },
+    Todo { steps: Vec<Step> },
+    Subagent { child_env: str, child_thread: str, model: str, result: str },
+    Image { ref: str, mime: str, width: u64, height: u64 },
+    /// An HTML page an agent made. `heights` reserves its space before it is drawn.
+    Visual { ref: str, height: u64, heights: Vec<HeightAt> },
+    Browser { tab: str, url: str, ref: str, live: bool },
+    Link { rel: str, to_env: str, to_thread: str },
+    Notice { level: Level, what: str },
+    /// What the agent said through send_to_user.
+    Sent,
+    Ask { ask: str },
+    /// The fallback: `type` is T3's or the core's word. Show the title and text.
+    Other { type: str },
+}
+
+pub struct Item {
+    id: str,
+    at_ms: i64,
+    turn: str = "",
+    parent: str = "",
+    state: ItemState = .Nothing,
+    title: str = "",
+    text: str = "",
+    /// Bytes missing at the start of `text`.
+    cut: u64 = 0,
+    streaming: bool = false,
+    body: Body,
+}
+
+/// `Other` is the fallback.
+@derive(Copy)
+pub enum AskKind {
+    Approval, Question, Secret, LinkMachine, Handoff, Feedback, SignIn, Outside, App, Plan, Queued, Guest, Workflow, Other,
+}
+
+@derive(Copy)
+pub enum AskState { Pending, Answered, Expired, Cancelled, Other }
+
+/// Why it cannot be answered here. `Unsupported` is the fallback.
+@derive(Copy)
+pub enum Why { Nothing, ReadOnly, NotAllowed, OtherDevice, NothingToAnswer, Scope, Offline, NotPending, NotResumable, Incomplete, Unsupported }
+
+/// `Hold`, the stricter one, is the fallback.
+@derive(Copy)
+pub enum Confirm { Hold, Press }
+
+pub struct Choice {
+    id: str,
+    label: str,
+    text: str = "",
+    preview: str = "",
+    warning: str = "",
+    project_wide: bool = false,
+    needs_words: bool = false,
+}
+
+pub struct Question {
+    id: str,
+    header: str = "",
+    text: str,
+    options: Vec<Choice> = [],
+    multi: bool = false,
+    min: u64 = 0,
+    custom: bool = false,
+    required: bool = false,
+    initial: str = "",
+}
+
+pub struct Field { name: str, label: str, secret: bool = false, optional: bool = false }
+
+/// Something T3 waits for a person to answer.
+pub struct Ask {
+    id: str,
+    owner: str = "",
+    item: str = "",
+    kind: AskKind,
+    what: str = "",
+    state: AskState,
+    blocking: bool = false,
+    created_ms: i64,
+    title: str,
+    text: str = "",
+    reason: str = "",
+    warning: str = "",
+    from: str = "",
+    options: Vec<Choice> = [],
+    questions: Vec<Question> = [],
+    fields: Vec<Field> = [],
+    complete: bool,
+    digest: str,
+    can_answer: bool = false,
+    can_decline: bool = false,
+    can_dismiss: bool = false,
+    why: Why = .Nothing,
+    why_text: str = "",
+    confirm: Confirm = .Hold,
+    result: str = "",
+    result_by: str = "",
+}
+
+/// `Cached` is the fallback: old data is never shown as live.
+@derive(Copy)
+pub enum Sync { Cached, Loading, Live }
+
+/// `Failed` is the fallback.
+@derive(Copy)
+pub enum ViewState { Failed, Loading, Live, Cached, Gone, Closed }
+
+/// Only `Refused` says that nothing happened. `Unknown` is the fallback.
+@derive(Copy)
+pub enum AckState { Unknown, Sent, Recorded, Delivered, Refused, Superseded }
+
+/// `Working` is the fallback.
+@derive(Copy)
+pub enum PairStep { Working, Checking, Reaching, Redeeming, AwaitingApproval, Saving, Done, Failed }
+
+@derive(Copy)
+pub enum AssetState { Failed, Loading, Ready }
+
+/// Where a new thread can be started, and the model it gets there by itself.
+pub struct Project { id: str, title: str, provider: str = "", model: str = "" }
+
+/// A model that a machine offers. `effort_id` names the option that says how hard it thinks, `effort` what that is by itself.
+pub struct ModelChoice {
+    provider: str,
+    provider_name: str = "",
+    model: str,
+    name: str,
+    effort_id: str = "",
+    effort: str = "",
+    efforts: Vec<Choice> = [],
+}
+
+/// Tailscale inside this app.
+@derive(Copy, Eq)
+pub enum TailState { Missing, Off, Starting, SignIn, Approve, On, Failed }
+
+pub struct Tailnet {
+    state: TailState,
+    /// Where its owner signs this headset in, and the same as a QR code: a row of 0 and 1 each.
+    url: str,
+    qr: Vec<str>,
+    /// This headset's name in the tailnet.
+    name: str,
+    text: str,
+}
+
+/// Core -> app.
+pub enum FromCore {
+    Welcome { v: u64, core: str, writes: bool, features: Vec<str> },
+    Bye { reason: str, v: u64, text: str },
+    Envs { items: Vec<Env> },
+    EnvIs { item: Env },
+    EnvGone { id: str },
+    Pairing { u: str, step: PairStep, code: str, env: str, name: str, insecure: bool, reason: str, text: str },
+    Tail { tail: Tailnet },
+    /// `first` starts the list anew, `last` completes it; show it only then.
+    Rows { env: str, sync: Sync, first: bool, last: bool, items: Vec<ThreadRow> },
+    RowIs { env: str, item: ThreadRow },
+    RowGone { env: str, id: str },
+    /// One machine's projects, whole.
+    Projects { env: str, first: bool, last: bool, items: Vec<Project> },
+    /// The models of one machine, the last used first.
+    Models { env: str, items: Vec<ModelChoice> },
+    /// `next`: what T3 suggests to say next.
+    View { thread: Key, state: ViewState, has_older: bool, text: str, next: str = "" },
+    Items { thread: Key, first: bool, last: bool, items: Vec<Item> },
+    ItemsBefore { thread: Key, before: str, items: Vec<Item>, has_older: bool },
+    ItemIs { thread: Key, after: str, item: Item },
+    ItemGone { thread: Key, id: str },
+    LineageIs { thread: Key, lineage: Lineage },
+    /// Loading, Live, Cached, or Failed with `text`.
+    Tree { thread: Key, state: ViewState, first: bool, last: bool, items: Vec<Node>, over_limit: u64, text: str },
+    NodeIs { thread: Key, item: Node },
+    NodeGone { thread: Key, id: str },
+    /// `at` counts the UTF-8 bytes of `text` held. If it differs, send Open again.
+    Append { thread: Key, id: str, at: u64, text: str, streaming: bool },
+    DetailIs { thread: Key, item: str, ok: bool, text: str, cut: u64, reason: str },
+    /// An empty `item`: the whole thread. `more` files were left out; `cut`: T3 left something out.
+    DiffIs { thread: Key, item: str, ok: bool, first: bool, last: bool, files: Vec<DiffFile>, more: u64, cut: bool, text: str },
+    PullIs { thread: Key, repo: str, number: u64, ok: bool, facts: PullFacts, text: str },
+    /// An empty thread id holds what belongs to the machine.
+    Asks { thread: Key, first: bool, last: bool, items: Vec<Ask> },
+    AskIs { thread: Key, item: Ask },
+    /// How a watched browser tab looks now.
+    Frame { env: str, ref: str, state: AssetState, path: str, text: str },
+    Asset { env: str, ref: str, state: AssetState, path: str, mime: str, bytes: u64, width: u64, height: u64, reason: str, text: str },
+    /// `thread`: the one that a launch made.
+    Ack { u: str, state: AckState, reason: str, text: str, thread: str = "" },
+    /// All that was found so far, the best first. It comes again while `waiting` machines have not answered.
+    Found { u: str, items: Vec<Hit>, waiting: u64, missed: Vec<str> },
+    Told { level: Level, env: str, what: str, text: str, count: u64 },
+    Pong { n: u64 },
+    /// A message this version does not know, by name.
+    Strange { t: str },
+}
+
+/// The core as the app sees it: a child process that the network thread starts and restarts.
+@derive(Copy, Eq)
+pub enum CoreLink {
+    /// Started for the first time, no greeting yet.
+    Starting,
+    Ready,
+    /// It ended or fell silent, and is started again after a pause.
+    Restarting,
+    /// It cannot run here: not installed, or of another version. Trying again would not help.
+    Broken,
+}
+
+/// Network thread -> app.
+pub enum FromNet {
+    Link { link: CoreLink, detail: str },
+    Said { message: FromCore },
+    /// A message this version knows, but damaged. `t` is its name.
+    Damaged { t: str },
+}
+
+pub struct Answered { question: str, values: Vec<str> }
+pub struct Setting { id: str, value: str }
+
+/// An action. `welcome.writes` and the login's scopes say whether the core takes any.
+pub enum Op {
+    /// `run`: the turn the wearer saw at work, or "". If it is no longer that one, nothing is sent.
+    Send { text: str, mode: str, run: str, plan: str, guest: str,
+        /// A picture that goes along: a file on this device.
+        picture: str = "" },
+    Answer { ask: str, digest: str, option: str, answers: Vec<Answered>, feedback: str },
+    Dismiss { ask: str, digest: str },
+    /// Names the run the wearer saw.
+    Stop { run: str },
+    ForceStop { run: str },
+    Queue { run: str, act: str },
+    Visit,
+    Pin { on: bool },
+    Settle { on: bool },
+    Snooze { until_ms: i64 },
+    Group { from: str, id: str, name: str },
+    Model { provider: str, model: str, options: Vec<Setting> },
+    Access { mode: str },
+    PlanMode { on: bool },
+    /// For the machine: the thread id is empty. Without a model it gets the project's own.
+    Launch { project: str, text: str, group: str, group_name: str, title: str, provider: str = "", model: str = "", options: Vec<Setting> = [] },
+    /// Asks on the side: in a new thread that knows what this one knows.
+    Aside { text: str },
+}
+
+@derive(Copy)
+pub enum WakeWhy { Worn, Resumed, Network }
+
+/// App -> core.
+pub enum ToCore {
+    Pair { u: str, url: str },
+    PairCancel { u: str },
+    Forget { u: str, env: str },
+    /// An empty `env` retries every machine.
+    Retry { env: str },
+    Open { thread: Key },
+    Close { thread: Key },
+    Older { thread: Key },
+    Detail { thread: Key, item: str },
+    /// Whether the agents of an open thread are looked at.
+    Agents { thread: Key, on: bool },
+    Diff { thread: Key, item: str },
+    Pull { thread: Key, repo: str, number: u64 },
+    Fetch { env: str, ref: str },
+    /// Whether a live browser tab is looked at.
+    Watch { env: str, ref: str, on: bool },
+    Do { u: str, thread: Key, op: Op },
+    Query { u: str },
+    /// Looks for threads on every machine, and only reads. A newer one replaces it.
+    Find { u: str, text: str },
+    Wake { why: WakeWhy },
+    TailSet { on: bool },
+}

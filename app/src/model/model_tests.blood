@@ -1,0 +1,936 @@
+namespace threet.model
+
+// Helpers. One machine, "e", unless a test says otherwise.
+
+priv fn on(env: str, id: str) -> Key { Key { env: env.clone(), id: id.clone() } }
+priv fn key(id: str) -> Key { on("e", id) }
+
+priv fn row(id: str, at: i64) -> ThreadRow {
+    ThreadRow { id: id.clone(), rev: 1, title: "title $id", project: "p", status: .Ready, section: .Active, updated_ms: at }
+}
+
+/// t0 newest.
+priv fn rows(n: u64) -> Vec<ThreadRow> { [row("t$i", 1000 - i.to_i64()) for i in 0..n] }
+
+priv fn machine(id: str, phase: EnvPhase) -> Env { Env { id: id.clone(), name: "Machine $id", phase } }
+priv fn core_says(move message: FromCore) -> Event { .Net { event: .Said { message } } }
+priv fn greeting(core: str) -> Event {
+    core_says(.Welcome { v: 2, core: core.clone(), writes: true, features: ["pairing", "older", "detail", "assets"] })
+}
+priv fn list(env: str, sync: Sync, items: Vec<ThreadRow>) -> Event {
+    core_says(.Rows { env: env.clone(), sync, first: true, last: true, items: items.clone() })
+}
+priv fn live(items: Vec<ThreadRow>) -> Event { list("e", .Live, items) }
+priv fn one(move item: ThreadRow) -> Event { core_says(.RowIs { env: "e", item }) }
+priv fn gone(id: str) -> Event { core_says(.RowGone { env: "e", id: id.clone() }) }
+priv fn ack(u: str, state: AckState) -> Event { core_says(.Ack { u: u.clone(), state, reason: "", text: "no" }) }
+priv fn down() -> Event { .Net { event: .Link { link: .Restarting, detail: "" } } }
+
+/// Machine "e" online with n threads, listed at time 0; everything settled by time 1000.
+priv fn ready(n: u64, allow: Vec<str>) -> State {
+    let s = State.new("run", [key(a) for a in allow])
+    connect(mut s, "core-1", 0)
+    let out: Vec<Effect> = []
+    s.step(live(rows(n)), 0, mut out)
+    s
+}
+
+/// A core greets and names machine "e".
+priv fn connect(mut s: State, core: str, now: i64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    s.step(greeting(core), now, mut out)
+    s.step(core_says(.Envs { items: [machine("e", .Online)] }), now, mut out)
+    out
+}
+
+priv fn item(id: str, text: str) -> Item {
+    Item { id: id.clone(), at_ms: 0, text: text.clone(), body: .Agent { phase: .Plain } }
+}
+
+priv fn item_ids(s: State) -> str { std.text.join([i.id.clone() for i in s.items], " ") }
+
+priv fn count(out: Vec<Effect>, what: str) -> u64 {
+    let n: u64 = 0
+    for e in out {
+        if e is .Core { command } {
+            let is = match command { .Do { .. } => "do", .Query { .. } => "query", .Open { .. } => "open", .Older { .. } => "older", .Fetch { .. } => "fetch", .Retry { .. } => "retry", .Pair { .. } => "pair", .PairCancel { .. } => "cancel", _ => "" }
+            if is == what { n += 1 }
+        }
+    }
+    n
+}
+priv fn sends(out: Vec<Effect>) -> u64 { count(out, "do") }
+
+/// Dictates `text` at `aim`, ending in Review at `at + 2000`.
+priv fn dictate(mut s: State, aim: Aim, text: str, at: i64, mut out: Vec<Effect>) -> str {
+    let id = "${s.session}.${s.next_utterance}"
+    s.step(.TalkDown { aim }, at, mut out)
+    s.step(.TalkUp, at + 1000, mut out)
+    s.step(.Heard { utterance_id: id.clone(), text: text.clone() }, at + 2000, mut out)
+    id
+}
+
+priv fn slot_id(s: State, i: u64) -> str {
+    if s.slot(i) is .Some(p) { if p.gone { "(${p.row.id})" } else { p.row.id.clone() } } else { "-" }
+}
+
+priv fn page_ids(s: State) -> str { std.text.join([slot_id(s, i) for i in 0..SLOTS], " ") }
+
+priv fn draft_of(s: State, id: str) -> str {
+    if s.draft_index(key(id)) is .Some(i) { s.drafts[i].text.clone() } else { "" }
+}
+
+priv fn live_target(s: State) -> str {
+    if s.live() is .Some(u) { if u.target is .Some(t) { t.id.clone() } else { "?" } } else { "" }
+}
+
+// Behaviour by example
+
+priv fn question(id: str, title: str) -> Ask {
+    Ask { id: id.clone(), kind: .Question, state: .Pending, created_ms: 0, title: title.clone(), complete: true, digest: "d" }
+}
+
+test "slots hold while threads change, vanish, return and arrive" {
+    let s = ready(8, [])
+    let out: Vec<Effect> = []
+    assert page_ids(s) == "t0 t1 t2 t3 t4 t5"
+    s.step(one(row("t5", 9999)), 2000, mut out)
+    s.step(gone("t1"), 2000, mut out)
+    s.step(one(row("new", 9999)), 2000, mut out)
+    assert page_ids(s) == "t0 (t1) t2 t3 t4 t5"
+    s.step(live([]), 2100, mut out)
+    s.step(live(rows(8)), 2200, mut out)
+    assert page_ids(s) == "t0 t1 t2 t3 t4 t5"
+    s.step(.Next, 3000, mut out)
+    assert page_ids(s) == "t6 t7 (new) - - -"
+    s.step(.Next, 3000, mut out)
+    assert s.page == 1
+}
+
+test "a blank place is reused only on a page that is not showing" {
+    let s = ready(8, [])
+    let out: Vec<Effect> = []
+    s.step(gone("t1"), 2000, mut out)
+    s.step(.Next, 2000, mut out)
+    s.step(one(row("new", 1)), 2100, mut out)
+    assert page_ids(s) == "t6 t7 - - - -"
+    s.step(.Prev, 2200, mut out)
+    assert page_ids(s) == "t0 new t2 t3 t4 t5"
+}
+
+test "arrange is the only way to reorder" {
+    let s = ready(8, [])
+    let out: Vec<Effect> = []
+    s.step(one(row("t7", 5000)), 2000, mut out)
+    s.step(gone("t0"), 2000, mut out)
+    s.step(.Arrange, 3000, mut out)
+    assert page_ids(s) == "t7 t1 t2 t3 t4 t5"
+}
+
+test "dictate, look away, turn the page, send: it goes to the thread under TALK" {
+    let s = ready(8, ["t2"])
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim: .Slot { index: 2 } }, 1000, mut out)
+    assert live_target(s) == "t2"
+    s.step(.Next, 1500, mut out)
+    s.step(.TalkUp, 2000, mut out)
+    s.step(.Heard { utterance_id: "run.0", text: " run the tests " }, 3000, mut out)
+    out.clear()
+    s.step(.Select { aim: .Slot { index: 0 } }, 3100, mut out)
+    assert sends(out) == 0
+    // Aiming at another thread's card does not send either, nor does a look that says nothing. Looking at the words does.
+    s.step(.Select { aim: .Slot { index: 0 } }, 3400, mut out)
+    assert sends(out) == 0 && s.notice is .Elsewhere
+    for aim in [Aim.Nothing, .Ambiguous, .Reader, .Bar] { s.step(.Select { aim }, 3420, mut out) }
+    assert sends(out) == 0
+    s.step(.Select { aim: .Words }, 3450, mut out)
+    let sent = ""
+    for e in out {
+        if e is .Core { command: .Do { u, thread, op: .Send { text, .. } } } { sent = "$u>${thread.env}/${thread.id}:$text" }
+    }
+    assert sent == "run.0>e/t2:run the tests"
+    s.step(.Select { aim: .Words }, 3500, mut out)
+    assert sends(out) == 1
+}
+
+test "an unclear aim records, asks, and needs a pick and then a second press" {
+    let s = ready(8, ["t1"])
+    let out: Vec<Effect> = []
+    let _ = dictate(mut s, .Ambiguous, "hello", 1000, mut out)
+    assert live_target(s) == "?"
+    assert s.notice is .WhoFor
+    s.step(.Select { aim: .Ambiguous }, 4000, mut out)
+    s.step(.Select { aim: .Nothing }, 4000, mut out)
+    s.step(.Back, 4000, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 0 } }, 4000, mut out)
+    assert live_target(s) == "?"
+    s.step(.Select { aim: .Slot { index: 1 } }, 5000, mut out)
+    assert live_target(s) == "t1"
+    s.step(.Select { aim: .Slot { index: 1 } }, 5050, mut out)
+    assert sends(out) == 0
+    s.step(.Select { aim: .Slot { index: 3 } }, 6000, mut out)
+    assert sends(out) == 0
+    s.step(.Select { aim: .Slot { index: 1 } }, 6100, mut out)
+    assert sends(out) == 1
+}
+
+test "an aim taken just before the cards changed is unclear" {
+    let s = ready(12, [])
+    let out: Vec<Effect> = []
+    s.step(.Next, 1000, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 2 } }, 1100, mut out)
+    assert live_target(s) == "?"
+}
+
+test "refusals keep the words: empty allow-list, offline, thread gone" {
+    let out: Vec<Effect> = []
+    let s = ready(6, [])
+    let _ = dictate(mut s, .Slot { index: 0 }, "a", 1000, mut out)
+    s.step(.Select { aim: .Words }, 5000, mut out)
+    assert s.notice is .NotAllowed { .. }
+    let s2 = ready(6, ["t0"])
+    let _ = dictate(mut s2, .Slot { index: 0 }, "a", 1000, mut out)
+    s2.step(core_says(.EnvIs { item: machine("e", .Reconnecting) }), 4000, mut out)
+    s2.step(.Select { aim: .Words }, 5000, mut out)
+    assert s2.notice is .Offline
+    s2.step(core_says(.EnvIs { item: machine("e", .Online) }), 5500, mut out)
+    s2.step(gone("t0"), 5500, mut out)
+    s2.step(.Select { aim: .Words }, 6000, mut out)
+    assert s2.notice is .Gone
+    assert sends(out) == 0
+    s2.step(.Back, 6000, mut out)
+    assert draft_of(s2, "t0") == "a"
+}
+
+test "words spoken while the last ones are still written down: each stays with its own thread" {
+    let s = ready(8, ["t0", "t1"])
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim: .Slot { index: 0 } }, 1000, mut out)
+    s.step(.TalkUp, 2000, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 1 } }, 2300, mut out)
+    assert live_target(s) == "t1"
+    // One may wait, not two.
+    s.step(.TalkUp, 3300, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 2 } }, 3400, mut out)
+    assert live_target(s) == "t1" && s.notice is .Busy
+    // The first words come while the second are on their way: nothing of them is on show, so nothing of them can be sent.
+    s.step(.Heard { utterance_id: "run.0", text: "first" }, 3500, mut out)
+    assert draft_of(s, "t0") == "first" && live_target(s) == "t1"
+    s.step(.Heard { utterance_id: "run.1", text: "second" }, 4000, mut out)
+    s.step(.Select { aim: .Words }, 5000, mut out)
+    assert sends(out) == 1 && draft_of(s, "t0") == "first" && draft_of(s, "t1") == ""
+}
+
+test "two in a row for one thread keep their order, and one that fails takes nothing with it" {
+    let s = ready(8, ["t0"])
+    let out: Vec<Effect> = []
+    for at in [1000i64, 2500] { s.step(.TalkDown { aim: .Slot { index: 0 } }, at, mut out); s.step(.TalkUp, at + 1000, mut out) }
+    s.step(.Heard { utterance_id: "run.0", text: "one" }, 3600, mut out)
+    s.step(.Heard { utterance_id: "run.1", text: "two" }, 3700, mut out)
+    assert s.live() is .Some(u) && u.text == "one two"
+    s.step(.TalkDown { aim: .Slot { index: 3 } }, 5000, mut out)
+    s.step(.TalkUp, 6000, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 4 } }, 6100, mut out)
+    s.step(.VoiceFailed { utterance_id: "run.2", reason: "x" }, 6200, mut out)
+    assert live_target(s) == "t4" && draft_of(s, "t0") == "one two" && s.utterances.len() == 1
+}
+
+test "a draft joins the next dictation and comes back through the reader" {
+    let s = ready(6, ["t0"])
+    let out: Vec<Effect> = []
+    let _ = dictate(mut s, .Slot { index: 0 }, "one", 1000, mut out)
+    let _ = dictate(mut s, .Slot { index: 0 }, "two", 4000, mut out)
+    if s.live() is .Some(u) { assert u.text == "one two" } else { assert false }
+    s.step(.Back, 7000, mut out)
+    s.step(.Select { aim: .Slot { index: 0 } }, 8000, mut out)
+    s.step(.Select { aim: .Reader }, 9000, mut out)
+    assert sends(out) == 0
+    s.step(.Select { aim: .Reader }, 10_000, mut out)
+    assert sends(out) == 1
+    assert draft_of(s, "t0") == ""
+}
+
+test "a lost answer: asks the next core once, never sends again, settles only by an answer" {
+    let s = ready(6, ["t0"])
+    let out: Vec<Effect> = []
+    let id = dictate(mut s, .Slot { index: 0 }, "x", 1000, mut out)
+    s.step(.Select { aim: .Words }, 4000, mut out)
+    out.clear()
+    s.step(down(), 4100, mut out)
+    assert s.utterances[0].phase is .Unknown && out.any({ e => e is .Persist })
+    assert count(out, "query") == 0
+    out = connect(mut s, "core-2", 5000)
+    s.step(ack(id, .Unknown), 5100, mut out)
+    s.step(ack(id, .Unknown), 5200, mut out)
+    assert count(out, "query") == 1 && sends(out) == 0
+    let refused = s.clone()
+    refused.step(ack(id, .Refused), 6000, mut out)
+    assert draft_of(refused, "t0") == "x"
+    // Stored is not delivered: the words are held until the agent has them, and cannot be sent again.
+    s.step(ack(id, .Recorded), 6000, mut out)
+    assert s.utterances[0].phase is .Recorded && s.live().is_none() && s.notice is .Recorded
+    s.step(ack(id, .Refused), 6100, mut out)
+    assert s.utterances.len() == 1 && draft_of(s, "t0") == ""
+    s.step(ack(id, .Delivered), 6200, mut out)
+    assert s.utterances.is_empty() && s.notice is .Delivered && draft_of(s, "t0") == ""
+}
+
+test "time: slip, runaway recording, silent transcriber, silent server, notice" {
+    let s = ready(6, ["t0"])
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim: .Slot { index: 0 } }, 1000, mut out)
+    s.step(.TalkUp, 1100, mut out)
+    assert s.live().is_none()
+    s.step(.TalkDown { aim: .Slot { index: 0 } }, 2000, mut out)
+    s.step(.Tick, 2000 + MAX_TALK_MS, mut out)
+    if s.live() is .Some(u) { assert u.phase is .Transcribing } else { assert false }
+    s.step(.Tick, 2000 + MAX_TALK_MS + TRANSCRIBE_MS, mut out)
+    assert s.live().is_none()
+    assert s.notice is .VoiceFailed { .. }
+    s.step(.Tick, 2000 + MAX_TALK_MS + TRANSCRIBE_MS + NOTICE_MS, mut out)
+    assert s.notice is .None
+    let _ = dictate(mut s, .Slot { index: 0 }, "x", 200_000, mut out)
+    s.step(.Select { aim: .Words }, 210_000, mut out)
+    s.step(.Tick, 210_000 + ACK_MS, mut out)
+    assert s.utterances[0].phase is .Unknown
+}
+
+test "reader: opens, orders, streams, holds the scroll, closes" {
+    let s = ready(6, [])
+    let out: Vec<Effect> = []
+    let k = key("t1")
+    s.step(.Select { aim: .Slot { index: 1 } }, 1000, mut out)
+    assert s.open == .Some(k.clone()) && count(out, "open") == 1
+    s.step(core_says(.View { thread: k.clone(), state: .Live, has_older: true, text: "" }), 1000, mut out)
+    s.step(core_says(.Items { thread: k.clone(), first: true, last: true, items: [item("a", "1"), item("c", "é")] }), 1000, mut out)
+    s.step(core_says(.ItemIs { thread: k.clone(), after: "a", item: item("b", "2") }), 1000, mut out)
+    s.step(core_says(.ItemIs { thread: k.clone(), after: "", item: item("top", "0") }), 1000, mut out)
+    s.step(core_says(.ItemIs { thread: k.clone(), after: "a", item: item("c", "é") }), 1000, mut out)
+    s.step(core_says(.ItemIs { thread: key("t2"), after: "", item: item("other", "") }), 1000, mut out)
+    assert item_ids(s) == "top a b c"
+    s.step(core_says(.Append { thread: k.clone(), id: "c", at: 2, text: "!", streaming: true }), 1000, mut out)
+    assert s.items[3].text == "é!" && s.items[3].streaming
+    out.clear()
+    // Two misfits, one question.
+    s.step(core_says(.Append { thread: k.clone(), id: "c", at: 2, text: "?", streaming: true }), 1000, mut out)
+    s.step(core_says(.ItemIs { thread: k.clone(), after: "nowhere", item: item("z", "") }), 1000, mut out)
+    assert count(out, "open") == 1 && s.items[3].text == "é!"
+    s.step(core_says(.Items { thread: k.clone(), first: true, last: true, items: [item("a", "1")] }), 1000, mut out)
+    s.step(.ReaderExtent { max: 500.0 }, 1000, mut out)
+    assert s.scroll == 0.0
+    s.step(.Scroll { by: 100.0 }, 1000, mut out)
+    s.step(.ReaderExtent { max: 540.0 }, 1000, mut out)
+    assert s.scroll == 140.0 && count(out, "older") == 0
+    s.step(.Scroll { by: 9999.0 }, 1000, mut out)
+    s.step(.Scroll { by: 9999.0 }, 1000, mut out)
+    assert s.scroll == 540.0 && count(out, "older") == 1
+    // What was read stays where it was when older items appear above it.
+    s.step(core_says(.ItemsBefore { thread: k.clone(), before: "a", items: [item("y", "")], has_older: false }), 1000, mut out)
+    s.step(.ReaderExtent { max: 900.0 }, 1000, mut out)
+    assert item_ids(s) == "y a" && s.scroll == 540.0 && !s.has_older
+    s.step(core_says(.ItemsBefore { thread: k.clone(), before: "a", items: [item("late", "")], has_older: true }), 1000, mut out)
+    assert item_ids(s) == "y a"
+    s.step(.Back, 1000, mut out)
+    assert s.open.is_none() && s.items.is_empty() && !s.loaded
+}
+
+test "a timeline is bounded, and says that there is more" {
+    let s = ready(6, [])
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Slot { index: 0 } }, 1000, mut out)
+    s.step(core_says(.Items { thread: key("t0"), first: true, last: true, items: [item("i$n", "") for n in 0..(MAX_ITEMS + 5)] }), 1000, mut out)
+    assert s.items.len() == MAX_ITEMS && s.items[0].id == "i5" && s.has_older
+}
+
+test "pictures of the open thread are fetched once, the newest ones" {
+    let s = ready(6, [])
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Slot { index: 0 } }, 1000, mut out)
+    let some: Vec<Item> = [Item { id: "p$n", at_ms: 0, body: .Image { ref: "r$n", mime: "", width: 0, height: 0 } } for n in 0..12]
+    s.step(core_says(.Items { thread: key("t0"), first: true, last: true, items: some.clone() }), 1000, mut out)
+    s.step(core_says(.Items { thread: key("t0"), first: true, last: true, items: some.clone() }), 1000, mut out)
+    assert count(out, "fetch") == AUTO_ASSETS
+    s.step(core_says(.Asset { env: "e", ref: "r11", state: .Ready, path: "/x.png", mime: "image/png", bytes: 1, width: 2, height: 3, reason: "", text: "" }), 1000, mut out)
+    assert s.asset("e", "r11") is .Some(a) && a.path == "/x.png" && a.state is .Ready
+    assert s.asset("other", "r11").is_none()
+}
+
+test "requests: those of the open thread and of machines, replaced one by one" {
+    let s = ready(6, [])
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Slot { index: 0 } }, 1000, mut out)
+    s.step(core_says(.Asks { thread: key("t0"), first: true, last: true, items: [question("a", "1"), question("b", "2")] }), 1000, mut out)
+    s.step(core_says(.Asks { thread: key("t1"), first: true, last: true, items: [question("x", "")] }), 1000, mut out)
+    s.step(core_says(.Asks { thread: key(""), first: true, last: true, items: [question("w", "")] }), 1000, mut out)
+    s.step(core_says(.AskIs { thread: key("t0"), item: question("a", "3") }), 1000, mut out)
+    let held = s.asks_of(key("t0"))
+    assert held.len() == 2 && held[0].title == "3"
+    assert s.asks_of(key("t1")).is_empty() && s.asks_of(key("")).len() == 1
+    s.step(.Back, 1000, mut out)
+    assert s.asks_of(key("t0")).is_empty() && s.asks_of(key("")).len() == 1
+}
+
+test "a squeezed hand cannot send, and CANCEL beats SELECT" {
+    let out: Vec<Event> = []
+    button_events(BTN_SELECT | BTN_TALK, 0, .Reader, .Nothing, mut out)
+    assert out.len() == 1
+    assert out[0] is .TalkDown { .. }
+    out.clear()
+    button_events(BTN_SELECT | BTN_CANCEL | BTN_BACK, BTN_TALK, .Reader, .Nothing, mut out)
+    assert out.len() == 2
+    assert out[0] is .Cancel
+    assert out[1] is .TalkUp
+}
+
+test "save and restore: order, drafts, review and a send in progress" {
+    let s = ready(8, ["t0"])
+    let out: Vec<Effect> = []
+    let _ = dictate(mut s, .Slot { index: 0 }, "say \"hi\"\n\u{1F600}", 1000, mut out)
+    s.step(.Select { aim: .Words }, 4000, mut out)
+    let _ = dictate(mut s, .Slot { index: 3 }, "later", 5000, mut out)
+    s.step(.Back, 8000, mut out)
+    let _ = dictate(mut s, .Ambiguous, "whose", 9000, mut out)
+    s.step(.Mode, 9000, mut out)
+    let .Some(r) = State.restore(s.save(), "run", [key("t0")], 0) else { assert false; return }
+    assert r.pointer is .Head
+    assert r.utterances[0].phase is .Unknown
+    assert r.utterances[0].text == "say \"hi\"\n\u{1F600}"
+    assert live_target(r) == "?"
+    assert draft_of(r, "t3") == "later"
+    // The review came back under a new id.
+    assert r.next_utterance == s.next_utterance + 1
+    // Saved again before anything arrived, the order is not lost.
+    let .Some(r2) = State.restore(r.save(), "run", [key("t0")], 0) else { assert false; return }
+    let asked = connect(mut r2, "core-9", 1000)
+    assert count(asked, "query") == 1
+    let list = rows(8)
+    list.reverse()
+    r2.step(live(list), 1000, mut out)
+    assert page_ids(r2) == "t0 t1 t2 t3 t4 t5"
+    assert State.restore("{\"version\":3}", "run", [], 0).is_none()
+    assert State.restore("not json", "run", [], 0).is_none()
+}
+
+test "a save of version 1 keeps its order and words, and learns which machine they belong to" {
+    let v1 = "{\"version\":1,\"next_utterance\":7,\"order\":[\"t2\",\"t0\",\"t1\"],\"drafts\":[{\"thread_id\":\"t1\",\"text\":\"one\"},{\"thread_id\":\"both\",\"text\":\"two\"}],\"utterances\":[{\"id\":\"old.3\",\"target\":\"t0\",\"text\":\"left\",\"left\":true}],\"head_pointing\":true}"
+    let .Some(s) = State.restore(v1, "run", [], 0) else { assert false; return }
+    let out: Vec<Effect> = []
+    s.step(greeting("c"), 0, mut out)
+    s.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Online)] }), 0, mut out)
+    s.step(live([row("t0", 1), row("t1", 2), row("t2", 3), row("both", 4)]), 0, mut out)
+    assert s.draft_index(key("t1")).is_none()
+    s.step(list("f", .Live, [row("both", 5)]), 0, mut out)
+    assert page_ids(s) == "t2 t0 t1 both both -"
+    assert s.pointer is .Head && draft_of(s, "t1") == "one"
+    // Two machines have it: nobody guesses, and nothing is lost.
+    assert s.draft_index(on("", "both")).is_some()
+    // No core knows what the bridge of version 1 sent, so none is asked and only a person can settle it.
+    assert count(out, "query") == 0 && s.utterances[0].phase is .Unknown && s.utterances[0].target == .Some(key("t0"))
+    let .Some(again) = State.restore(s.save(), "run", [], 0) else { assert false; return }
+    assert again.utterances[0].orphan
+}
+
+// Machines
+
+test "the same id on two machines is two threads" {
+    let s = State.new("run", [])
+    let out: Vec<Effect> = []
+    s.step(greeting("c"), 0, mut out)
+    s.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Online)] }), 0, mut out)
+    s.step(live([row("t", 2)]), 0, mut out)
+    assert s.slot(0).is_none()
+    s.step(list("f", .Live, [row("t", 1)]), 0, mut out)
+    assert s.places.len() == 2 && s.is_present(on("e", "t")) && s.is_present(on("f", "t"))
+    s.step(gone("t"), 10, mut out)
+    assert !s.is_present(on("e", "t")) && s.is_present(on("f", "t"))
+    s.step(core_says(.EnvGone { id: "f" }), 20, mut out)
+    assert !s.is_present(on("f", "t")) && s.places.len() == 2
+}
+
+test "the first cards wait for every machine, but not for long, and then stay" {
+    let s = State.new("run", [])
+    let out: Vec<Effect> = []
+    s.step(greeting("c"), 0, mut out)
+    s.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Connecting)] }), 100, mut out)
+    s.step(live([row("t0", 1)]), 100, mut out)
+    s.step(list("f", .Loading, []), 100, mut out)
+    s.step(.Tick, 99 + GATHER_MS, mut out)
+    assert !s.laid_out && s.recovery() is .Waiting
+    s.step(.Tick, 100 + GATHER_MS, mut out)
+    assert page_ids(s) == "t0 - - - - -"
+    let failed = row("bad", 1)
+    failed.status = .Failed
+    s.step(list("f", .Live, [failed]), 5000, mut out)
+    assert page_ids(s) == "t0 bad - - - -"
+}
+
+test "a machine that is late finds its threads' places kept" {
+    let s = State.new("run", [])
+    let out: Vec<Effect> = []
+    s.step(greeting("c"), 0, mut out)
+    s.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Online)] }), 0, mut out)
+    s.step(list("f", .Live, [row("f0", 9), row("f1", 8)]), 0, mut out)
+    s.step(live([row("t0", 7)]), 0, mut out)
+    let .Some(r) = State.restore(s.save(), "run", [], 0) else { assert false; return }
+    r.step(greeting("c2"), 0, mut out)
+    r.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Connecting)] }), 0, mut out)
+    r.step(live([row("t0", 7), row("t1", 6)]), 0, mut out)
+    r.step(.Tick, GATHER_MS, mut out)
+    assert page_ids(r) == "(f0) (f1) t0 t1 - -"
+    r.step(list("f", .Live, [row("f1", 8), row("f0", 9)]), 9000, mut out)
+    assert page_ids(r) == "f0 f1 t0 t1 - -"
+}
+
+test "old lists and a new core take nothing away" {
+    let s = ready(3, [])
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Slot { index: 0 } }, 1000, mut out)
+    s.step(core_says(.Items { thread: key("t0"), first: true, last: true, items: [item("a", "1")] }), 1000, mut out)
+    assert s.is_live("e")
+    s.step(down(), 2000, mut out)
+    assert !s.is_live("e") && s.recovery() is .CoreRestarting { .. }
+    let back = connect(mut s, "core-2", 3000)
+    assert count(back, "open") == 1 && s.view is .Cached && s.items.len() == 1
+    s.step(list("e", .Loading, []), 3000, mut out)
+    s.step(list("e", .Cached, [row("t1", 1)]), 3000, mut out)
+    assert page_ids(s) == "t0 t1 t2 - - -" && !s.is_live("e")
+    s.step(live([row("t1", 1)]), 3000, mut out)
+    assert page_ids(s) == "(t0) t1 (t2) - - -" && s.is_live("e")
+}
+
+test "T3's order lays out the first start and Arrange, nothing else" {
+    let placed: Vec<(str, Section, str)> = [("late", .Active, "a2"), ("work", .Working, "a0"), ("pin", .Pinned, "a9"), ("early", .Active, "a1"), ("loose", .Active, "")]
+    let some = [ThreadRow { section: p.1, order: p.2.clone(), ..row(p.0, 50) } for p in placed]
+    some.push(ThreadRow { section: .Settled, status: .Failed, order: "a0", ..row("settled", 99) })
+    // Put off by its owner, whatever it asks.
+    let later = ThreadRow { section: .Snoozed, status: .Input, needs_you: 1, ..row("later", 1) }
+    assert attention(later) == .None
+    some.push(later)
+    let s = State.new("run", [])
+    let out: Vec<Effect> = []
+    let _ = connect(mut s, "c", 0)
+    s.step(live(some), 0, mut out)
+    assert page_ids(s) == "pin early late loose work -"
+    s.step(one(ThreadRow { status: .Approval, order: "a0", ..row("late", 1) }), 1000, mut out)
+    s.step(.Tick, 9000, mut out)
+    assert page_ids(s) == "pin early late loose work -"
+    // Settled since: it stays where it is until Arrange.
+    s.step(one(ThreadRow { section: .Settled, ..row("early", 1) }), 9000, mut out)
+    assert page_ids(s) == "pin early late loose work -" && s.tally().needs_you == 1
+    s.step(.Arrange, 9000, mut out)
+    assert page_ids(s) == "pin late loose work - -"
+}
+
+test "groups join by id over machines, never by name" {
+    let s = State.new("run", [])
+    let out: Vec<Effect> = []
+    s.step(greeting("c"), 0, mut out)
+    s.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Online)] }), 0, mut out)
+    s.step(live([member("t0", 1, "a", "Release", ""), member("t1", 5, "b", "Release", ""), row("t2", 1)]), 0, mut out)
+    s.step(list("f", .Live, [member("t0", 3, "a", "Release 2", "rocket")]), 0, mut out)
+    assert s.group("a") is .Some(g) && g.members.len() == 2 && g.spans && g.name == "Release 2" && g.icon == "rocket"
+    assert s.group("b") is .Some(h) && h.members.len() == 1 && !h.spans && h.name == "Release"
+    assert s.group("").is_none() && s.group("Release").is_none()
+}
+
+test "a file that failed is fetched again, once" {
+    let s = ready(1, [])
+    s.features = ["assets"]
+    let out: Vec<Effect> = []
+    s.step(.FetchFile { ref: "f" }, 1000, mut out)
+    assert count(out, "fetch") == 0
+    s.open = .Some(key("t0"))
+    s.step(.FetchFile { ref: "f" }, 1000, mut out)
+    s.step(.FetchFile { ref: "f" }, 1000, mut out)
+    assert count(out, "fetch") == 2 && s.assets.len() == 1
+}
+
+priv fn member(id: str, at: i64, group: str, name: str, icon: str) -> ThreadRow {
+    ThreadRow { group: group.clone(), group_name: name.clone(), group_icon: icon.clone(), ..row(id, at) }
+}
+
+test "recovery says the first thing that is in the way" {
+    let s = State.new("run", [])
+    let out: Vec<Effect> = []
+    assert s.recovery() is .CoreStarting
+    s.step(.Net { event: .Link { link: .Broken, detail: "x" } }, 0, mut out)
+    assert s.recovery() is .CoreBroken { .. }
+    s.step(.Select { aim: .Nothing }, 0, mut out)
+    assert count(out, "retry") == 1
+    s.step(greeting("c"), 0, mut out)
+    assert s.recovery() is .CoreStarting
+    s.step(core_says(.Envs { items: [] }), 0, mut out)
+    assert s.recovery() is .Unpaired
+    s.step(core_says(.Envs { items: [machine("e", .Offline), machine("f", .Blocked)] }), 0, mut out)
+    assert s.recovery() is .AllAway { env } && env == "f"
+    s.step(core_says(.EnvIs { item: machine("e", .Online) }), 0, mut out)
+    s.step(live([]), 0, mut out)
+    s.step(list("f", .Cached, []), 0, mut out)
+    assert s.recovery() is .Fine { away: 1 }
+}
+
+test "pairing: one at a time, its steps, and no trace of the link" {
+    let s = ready(1, [])
+    let out: Vec<Effect> = []
+    s.step(.Pair { url: "https://t3.example/pair#EXAMPLE" }, 0, mut out)
+    s.step(.Pair { url: "https://t3.example/pair#EXAMPLE" }, 0, mut out)
+    assert count(out, "pair") == 1 && s.is_pairing()
+    let u = if s.pairing is .Some(p) { p.u.clone() } else { "" }
+    let step = core_says(.Pairing { u: u, step: .AwaitingApproval, code: "4821", env: "", name: "Laptop", insecure: true, reason: "", text: "" })
+    s.step(step, 0, mut out)
+    assert s.pairing is .Some(p) && p.code == "4821" && p.insecure
+    assert !std.text.contains(s.save(), "EXAMPLE")
+    s.step(.Cancel, 0, mut out)
+    assert count(out, "cancel") == 1
+    s.step(down(), 0, mut out)
+    assert !s.is_pairing() && s.pairing is .Some(p2) && p2.step is .Failed
+    s.step(.Back, 0, mut out)
+    assert s.pairing.is_none()
+}
+
+test "what the core says waits behind what the person is being told" {
+    let s = ready(1, [])
+    let out: Vec<Effect> = []
+    s.step(core_says(.Strange { t: "hologram" }), 0, mut out)
+    s.step(core_says(.Told { level: .Warning, env: "e", what: "", text: "3 entries", count: 3 }), 100, mut out)
+    assert s.notice is .Strange { name } && name == "hologram"
+    s.step(.Tick, NOTICE_MS, mut out)
+    assert s.notice is .Told { machine, count: 3, .. } && machine == "Machine e"
+    s.step(.Tick, 2 * NOTICE_MS, mut out)
+    assert s.notice is .None
+}
+
+test "the core decides about writing, whatever the allow-list says" {
+    let s = ready(6, ["t0"])
+    let out: Vec<Effect> = []
+    s.writes = false
+    let _ = dictate(mut s, .Slot { index: 0 }, "a", 1000, mut out)
+    s.step(.Select { aim: .Words }, 5000, mut out)
+    assert s.notice is .NotAllowed { .. } && sends(out) == 0
+}
+
+// Properties over generated event sequences. The checker keeps its own books from events and effects,
+// and plays a truthful server: it remembers what arrived, whatever happened to the acknowledgement.
+
+/// What the checker expects of one utterance.
+priv struct Expect {
+    id: str,
+    /// From the TALK aim, or from the pick when the app asked. "" = not clear yet.
+    target: str,
+    cancelled: bool,
+    sent: bool,
+    arrived: bool,
+}
+
+@derive(Copy)
+priv struct Score { sends: u64 = 0, arrived: u64 = 0, picks: u64 = 0, cancels: u64 = 0, unknowns: u64 = 0, crashes: u64 = 0, reused: u64 = 0, refused: u64 = 0, behind: u64 = 0, groups: u64 = 0 }
+
+priv struct World {
+    s: State,
+    now: i64,
+    run: u64,
+    disk: str,
+    expects: Vec<Expect>,
+    /// Every word ever heard is unique, so each can be followed.
+    words: u64,
+    dropped: Vec<str>,
+    delivered: Vec<str>,
+    /// Reconcile questions the server has not answered.
+    asked: Vec<str>,
+    tally: Score,
+}
+
+priv fn open_id(s: State) -> str { if s.open is .Some(k) { k.id.clone() } else { "" } }
+priv fn target_id(u: Utterance) -> str { if u.target is .Some(k) { k.id.clone() } else { "" } }
+
+priv fn must(ok: bool, what: str) needs { std.test.Asserts } { if !ok { std.test.assert_eq(what, "broken", "kept") } }
+
+priv fn expect_index(w: World, id: str) -> Option<u64> { w.expects.find_index({ e => e.id == id }) }
+
+priv fn draw_id(mut t: std.Tape) -> str { "t${t.pick(20)}" }
+
+priv fn draw_aim(mut t: std.Tape) -> Aim {
+    match t.pick(12) { 0 => .Ambiguous, 1 => .Nothing, 2 | 3 => .Reader, 4 => .Words, 5 => .Choice { index: t.pick(6) }, 6 => .Bar, _ => .Slot { index: t.pick(SLOTS) } }
+}
+
+/// Threads come, change their group, and are put aside and taken up again.
+priv fn draw_row(mut t: std.Tape, id: str) -> ThreadRow {
+    let g = t.pick(6)
+    let section: Section = match t.pick(8) { 0 => .Settled, 1 => .Snoozed, 2 => .Pinned, 3 => .Working, _ => .Active }
+    ThreadRow { group: if g < 3 { "g$g" } else { "" }, group_name: if g < 3 { "Group $g" } else { "" }, section, ..row(id, t.pick(1000).to_i64()) }
+}
+
+priv fn draw_list(mut t: std.Tape) -> Vec<ThreadRow> {
+    let keep = 1 + t.pick(4)
+    let items: Vec<ThreadRow> = []
+    for i in 0..20 {
+        let id: u64 = i
+        if t.pick(4) < keep { items.push(draw_row(mut t, "t$id")) }
+    }
+    items
+}
+
+/// The server's word on an utterance: true when it is sure, Unknown or silence when not.
+priv fn server_answer(mut w: World, mut t: std.Tape, id: str) -> Option<Event> {
+    let .Some(i) = expect_index(w, id) else { return .None }
+    match t.pick(4) {
+        0 => .None,
+        1 => .Some(ack(id, .Unknown)),
+        _ => if w.expects[i].arrived {
+            .Some(ack(id, if t.bool() { .Recorded } else { .Delivered }))
+        } else {
+            .Some(ack(id, .Refused))
+        },
+    }
+}
+
+/// The thread a clear aim means, worked out from the slots on show.
+priv fn seen_thread(w: World, aim: Aim) -> str {
+    let id = match aim {
+        .Slot { index } => if w.now - w.s.slots_changed_ms < SETTLE_MS { "" } else { slot_id(w.s, index) },
+        .Reader => open_id(w.s),
+        _ => "",
+    }
+    if id == "-" || !w.s.is_present(key(id)) { "" } else { id }
+}
+
+priv fn split_words(text: str) -> Vec<str> { [x.clone() for x in text.split(" ") if !x.is_empty()] }
+
+priv fn hear(mut w: World, id: str) -> Event {
+    w.words += 1
+    .Heard { utterance_id: id.clone(), text: "w${w.words}" }
+}
+
+/// What a user who gets on with it would do next. Purely random events rarely reach a send.
+priv fn draw_progress(mut w: World, mut t: std.Tape) -> Event {
+    if w.s.core != .Ready { return greeting("c${w.now}") }
+    if !w.s.envs_known { return core_says(.Envs { items: [machine("e", .Online)] }) }
+    if !w.s.envs.any({ e => e.phase is .Online }) { return core_says(.EnvIs { item: machine("e", .Online) }) }
+    if w.s.places.is_empty() || !w.s.is_live("e") { return live(draw_list(mut t)) }
+    let live: Option<Utterance> = if w.s.live() is .Some(u) { .Some(u.to_owned()) } else { .None }
+    let .Some(u) = live else { return .TalkDown { aim: draw_aim(mut t) } }
+    match u.phase {
+        .Recording => .TalkUp,
+        .Transcribing => hear(mut w, u.id),
+        _ => .Select { aim: if u.target.is_some() && t.bool() { .Words } else { draw_aim(mut t) } },
+    }
+}
+
+priv fn draw_event(mut w: World, mut t: std.Tape) -> Event {
+    if t.pick(3) == 0 { return draw_progress(mut w, mut t) }
+    let live_id = if w.s.live() is .Some(u) { u.id.clone() } else { "" }
+    match t.pick(30) {
+        0 | 1 | 2 => .TalkDown { aim: draw_aim(mut t) },
+        3 | 4 | 5 => .TalkUp,
+        6 | 7 | 8 | 9 => {
+            let id = if t.pick(10) == 0 { "run0.${t.pick(9)}" } else { live_id }
+            if w.s.utterances.find_index({ u => u.phase is .Behind }) is .Some(b) { if t.bool() { id = w.s.utterances[b].id.clone(); w.tally.behind += 1 } }
+            if t.pick(8) == 0 { return .Heard { utterance_id: id, text: " " } }
+            hear(mut w, id)
+        },
+        10 | 11 | 12 | 13 | 14 => .Select { aim: draw_aim(mut t) },
+        15 => .Cancel,
+        16 => .Back,
+        17 => .Next,
+        18 => .Prev,
+        19 => live(draw_list(mut t)),
+        20 => gone(draw_id(mut t)),
+        21 => { let id = draw_id(mut t); one(draw_row(mut t, id)) },
+        22 => down(),
+        23 | 24 | 25 => core_says(.EnvIs { item: machine("e", if t.pick(4) == 0 { .Reconnecting } else { .Online }) }),
+        26 | 27 => {
+            // Any utterance ever made: late, repeated and unasked answers included.
+            if w.expects.is_empty() { return .Tick }
+            let i = w.expects.len() - 1 - t.pick(std.num.min(w.expects.len(), 6))
+            let id = w.expects[i].id.clone()
+            if !w.expects[i].sent { return .Tick }
+            server_answer(mut w, mut t, id) ?? .Tick
+        },
+        28 => if t.pick(4) == 0 { .VoiceFailed { utterance_id: live_id, reason: "x" } } else { .Tick },
+        _ => if t.pick(5) == 0 { .Arrange } else { .Mode },
+    }
+}
+
+priv fn step_world(mut w: World, mut t: std.Tape) needs { std.test.Asserts } {
+    w.now += match t.pick(15) { 0 | 1 => 0, 2 | 3 => 50, 14 => 25_000, _ => 400 }
+    let ev = if !w.asked.is_empty() && t.bool() {
+        let id = w.asked[0].clone()
+        w.asked.retain({ x => x != id })
+        server_answer(mut w, mut t, id) ?? .Tick
+    } else { draw_event(mut w, mut t) }
+
+    // Before.
+    let before = w.s.clone()
+    let was_live: Option<Utterance> = if before.live() is .Some(u) { .Some(u.to_owned()) } else { .None }
+    let next_id = "${w.s.session}.${w.s.next_utterance}"
+    let aimed = match ev { .Select { aim } => seen_thread(w, aim), .TalkDown { aim } => seen_thread(w, aim), _ => "" }
+    let is_select = ev is .Select { .. }
+    let presses_words = match ev { .Select { aim: .Words } => true, .Select { aim: .Reader } => before.open.is_some(), _ => !aimed.is_empty() }
+    let is_talk = ev is .TalkDown { .. }
+    let on_words = ev is .TalkDown { aim: .Words }
+    let is_cancel = ev is .Cancel
+    let is_prev = ev is .Prev
+    let is_arrange = ev is .Arrange
+    let is_turn = ev is .Next | .Prev
+    let ev_is_back = ev is .Back
+    let out: Vec<Effect> = []
+    w.s.step(move ev, w.now, mut out)
+
+    // Nothing moves without a button.
+    let moved = w.s.nav.group != before.nav.group
+    must(!moved || is_select || ev_is_back || !before.laid_out, "a group opened or closed by itself")
+    must(w.s.page == before.page || is_turn || is_arrange || moved, "page turned by itself")
+    if before.laid_out && !is_turn && !is_arrange && !moved {
+        for i in 0..SLOTS { if before.entry(i) is .Some(x) { must(if w.s.entry(i) is .Some(y) { x == y || (x is .Empty) } else { false }, "a visible place changed its meaning") } }
+    } else { w.tally.reused += 1 }
+    if before.laid_out && !is_arrange { for i in 0..before.nav.entries.len() {
+        // One that was gone may have lost its place to another.
+        if !stands(before, before.nav.entries[i]) { continue }
+        if w.s.nav.entries.find_index({ e => e == before.nav.entries[i] }) is .Some(k) { must(k == i, "an entry moved") }
+    } }
+    for i in 0..w.s.nav.entries.len() { if !(w.s.nav.entries[i] is .Empty) { must(w.s.nav.entries.find_index({ e => e == w.s.nav.entries[i] }) == .Some(i), "an entry stands twice") } }
+    if w.s.laid_out { for p in w.s.places {
+        if p.gone || !p.row.in_play() { continue }
+        let by_itself: Entry = .Thread { key: p.key() }
+        let by_group: Entry = .Group { id: p.row.group.clone() }
+        must(w.s.nav.entries.contains(by_itself) || w.s.nav.entries.contains(by_group), "a thread that no place leads to")
+        if w.s.nav.group == .Some(p.row.group.clone()) { must(w.s.nav.members.contains(by_itself), "a member that the open group does not show") }
+    } }
+    w.tally.groups += if w.s.nav.group.is_some() { 1 } else { 0 }
+
+    // The target is fixed by TALK, or by the pick when unclear.
+    if is_talk && w.s.next_utterance > before.next_utterance {
+        // Talking to the words themselves adds to them.
+        let to = if on_words && was_live is .Some(u) { target_id(u) } else { aimed.clone() }
+        w.expects.push(Expect { id: next_id.clone(), target: to, cancelled: false, sent: false, arrived: false })
+    }
+    if is_select && w.s.next_utterance > before.next_utterance {
+        // A draft recalled in the reader.
+        w.expects.push(Expect { id: next_id.clone(), target: open_id(w.s), cancelled: false, sent: false, arrived: false })
+    }
+    if is_select { if was_live is .Some(u) { if u.target.is_none() && (u.phase is .Review) && !aimed.is_empty() {
+        let k = expect_index(w, u.id) ?? 0
+        w.expects[k].target = aimed.clone()
+        w.tally.picks += 1
+    } } }
+    // An addition that came to nothing: the words it was for are shown again, for the same thread.
+    if was_live is .Some(u) { if u.adds { for n in w.s.utterances {
+        if n.id == next_id && (n.phase is .Review) && expect_index(w, n.id).is_none() {
+            w.expects.push(Expect { id: n.id.clone(), target: target_id(u), cancelled: false, sent: false, arrived: false })
+        }
+    } } }
+    for u in w.s.utterances {
+        let .Some(k) = expect_index(w, u.id) else { must(false, "utterance from nowhere"); return }
+        must(target_id(u) == w.expects[k].target, "target differs from the lock")
+        must(!w.expects[k].cancelled, "cancelled utterance came back")
+        if u.phase is .Unknown { w.tally.unknowns += 1 }
+    }
+    if is_cancel { if was_live is .Some(u) {
+        let k = expect_index(w, u.id) ?? 0
+        w.expects[k].cancelled = true
+        for x in split_words(u.text) { w.dropped.push(x.clone()) }
+        w.tally.cancels += 1
+    } else {
+        // Settled by hand in the reader.
+        for u in before.utterances {
+            if w.s.utterances.find_index({ x => x.id == u.id }).is_none() { for x in split_words(u.text) { w.dropped.push(x.clone()) } }
+        }
+    } }
+    // PREV takes the last sentence back, or the only one.
+    if is_prev { if was_live is .Some(u) {
+        if (u.phase is .Review) && u.target.is_some() { let left = if w.s.live() is .Some(now) { split_words(now.text) } else { [] }; for x in split_words(u.text) { if !left.contains(x) { w.dropped.push(x.clone()) } } }
+    } }
+
+    // Effects, in order.
+    let crash = t.pick(100) == 0
+    let persisted = false
+    for e in out {
+        match e {
+            .Persist => { w.disk = w.s.save(); persisted = true },
+            .Core { command: .Query { u: utterance_id } } => {
+                let .Some(k) = expect_index(w, utterance_id) else { must(false, "question about nothing"); return }
+                must(w.expects[k].sent || w.run > 0, "question about something never sent")
+                w.asked.push(utterance_id.clone())
+            },
+            .Core { command: .Do { u: utterance_id, thread, op: .Send { text, .. } } } => {
+                let thread_id = thread.id.clone()
+                let .Some(k) = expect_index(w, utterance_id) else { must(false, "send from nowhere"); return }
+                must(is_select, "send without SELECT")
+                must(presses_words && (aimed.is_empty() || aimed == thread_id), "sent by a press on something else")
+                must(!w.expects[k].sent, "sent twice")
+                must(!w.expects[k].cancelled, "sent after CANCEL")
+                must(!w.expects[k].target.is_empty() && w.expects[k].target == thread_id, "wrong target")
+                must(w.s.allow.contains(thread), "thread not allowed")
+                must(before.is_present(thread) && before.is_live("e"), "sent to nowhere")
+                must(persisted, "sent before it was on disk")
+                if was_live is .Some(u) {
+                    must(u.id == utterance_id && u.text == text && w.now - u.since_ms >= READ_MS, "sent unseen text")
+                } else { must(false, "sent nothing on show") }
+                w.expects[k].sent = true
+                w.tally.sends += 1
+                if !crash && t.pick(5) != 0 {
+                    w.expects[k].arrived = true
+                    w.tally.arrived += 1
+                    for x in split_words(text) {
+                        must(!w.delivered.contains(x), "words delivered twice")
+                        w.delivered.push(x.clone())
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if is_select && was_live.is_some() && sends(out) == 0 { w.tally.refused += 1 }
+
+    if crash {
+        w.run += 1
+        w.tally.crashes += 1
+        let .Some(r) = State.restore(w.disk, "run${w.run}", w.s.allow, w.now) else { must(false, "restore"); return }
+        w.s = r
+        // Words under review come back under an id of the new run.
+        for u in w.s.utterances { if u.phase is .Review {
+            w.expects.push(Expect { id: u.id.clone(), target: target_id(u), cancelled: false, sent: false, arrived: false })
+        } }
+        w.asked.clear()
+    }
+
+    // Every word heard is a draft, an utterance, delivered, or dropped by CANCEL; and in one place only.
+    let held: Vec<str> = []
+    for d in w.s.drafts { for x in split_words(d.text) { held.push(x.clone()) } }
+    for u in w.s.utterances { for x in split_words(u.text) { held.push(x.clone()) } }
+    for i in 0..held.len() { for j in 0..i { must(held[i] != held[j], "words kept twice") } }
+    for d in before.drafts { for x in split_words(d.text) {
+        must(held.contains(x) || w.dropped.contains(x) || w.delivered.contains(x), "draft lost")
+    } }
+    for u in before.utterances { for x in split_words(u.text) {
+        must(held.contains(x) || w.dropped.contains(x) || w.delivered.contains(x), "words lost")
+    } }
+}
+
+priv fn play(mut t: std.Tape, steps: u64) -> Score needs { std.test.Asserts } {
+    let allow: Vec<Key> = []
+    if t.pick(5) != 0 { for i in 0..20 { let n: u64 = i; if t.pick(4) != 0 { allow.push(key("t$n")) } } }
+    let s = State.new("run0", allow)
+    let w = World { disk: s.save(), s, now: 1000, run: 0, expects: [], words: 0, dropped: [], delivered: [], asked: [], tally: Score {} }
+    for _ in 0..steps { step_world(mut w, mut t) }
+    if allow.is_empty() { must(w.tally.sends == 0, "empty allow-list sent") }
+    w.tally
+}
+
+test "invariants hold over generated sequences" (seed: u64, mut t: std.Tape) { let _ = play(mut t, 150) }
+
+test "invariants hold over many sequences, and the sequences reach every case" {
+    let sum = Score {}
+    for seed in 0..400 {
+        let t = std.tape.fresh(seed)
+        let a = play(mut t, 400)
+        sum = Score {
+            sends: sum.sends + a.sends, arrived: sum.arrived + a.arrived, picks: sum.picks + a.picks, cancels: sum.cancels + a.cancels,
+            unknowns: sum.unknowns + a.unknowns, crashes: sum.crashes + a.crashes, reused: sum.reused + a.reused, refused: sum.refused + a.refused, behind: sum.behind + a.behind, groups: sum.groups + a.groups,
+        }
+    }
+    let _ = dbg("sends ${sum.sends} arrived ${sum.arrived} picks ${sum.picks} cancels ${sum.cancels} unknown-steps ${sum.unknowns} crashes ${sum.crashes} turns ${sum.reused} refused ${sum.refused} behind ${sum.behind}")
+    assert sum.sends > 1000
+    assert sum.arrived < sum.sends
+    assert sum.picks > 100 && sum.cancels > 100 && sum.unknowns > 100 && sum.crashes > 100 && sum.refused > 100 && sum.behind > 100 && sum.groups > 1000
+}

@@ -1,0 +1,32 @@
+/// The core as a child process, through shim/core.c. It dies with the app, even when the app is killed.
+namespace threet.net
+
+/// Shareable: the C functions keep nothing between calls.
+pub shareable extern service Native {
+    fn start(command: [u8], mut fd: i32, mut pid: i32) -> i32 = "core_start"
+    fn end(pid: i32, wait_ms: i32) -> i32 = "core_end"
+}
+
+priv struct Child { fd: std.os.Fd, pid: i32 }
+
+/// Failed with this errno.
+priv struct NotStarted { errno: i32 }
+
+/// `args` must not hold a NUL.
+priv fn start_child(program: str, args: Vec<str>) -> Child needs { Native } fails { NotStarted } {
+    let fd: i32 = -1
+    let pid: i32 = 0
+    let words = program.clone()
+    for a in args { words = "$words\0$a" }
+    let command: [u8] = words
+    let errno = Native.start(command, mut fd, mut pid)
+    if errno != 0 { fail NotStarted { errno } }
+    Child { fd: std.os.from_raw(fd), pid }
+}
+
+/// Hangs up, which tells the core to leave, and kills it if it has not after `wait_ms`. Returns its exit code.
+priv fn end_child(move c: Child, wait_ms: i32) -> i32 needs { Native, std.sys.Net } {
+    let Child { fd, pid } = move c
+    try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+    Native.end(pid, wait_ms)
+}

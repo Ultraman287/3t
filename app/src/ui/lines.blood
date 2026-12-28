@@ -1,0 +1,58 @@
+/// One row of the list in the centre and of the agents page. Types only: the contract between what makes rows and what
+/// draws and presses them, see docs/NAVIGATION.md.
+namespace threet.ui
+
+/// What a row stands for. It is found again by this, not by its number, after rows came and went.
+@derive(Eq)
+pub enum LineOf {
+    Thread { thread: threet.model.Key },
+    /// A group has a row in each section it has members in.
+    Group { section: threet.model.Section, id: str },
+    /// Snoozed and Settled, as one row that folds.
+    Section { section: threet.model.Section },
+    /// Of the open thread's tree, by the node's id.
+    Agent { id: str },
+    /// The finished agents under this one. Empty: under the open thread.
+    Finished { under: str },
+    /// The agents under this one that have not begun, when they are many.
+    Coming { under: str },
+    /// A thread above the open one.
+    Above { thread: threet.model.Key },
+    Machine { env: str },
+    /// A request that belongs to a machine and to no thread.
+    Waiting { env: str, ask: str },
+    Pair,
+    /// A changed file, counted in the review on show.
+    File { index: u64, what: threet.model.What },
+    /// Words only.
+    Note { text: str },
+}
+
+/// What a press does.
+@derive(Copy, Eq)
+pub enum Press { Nothing, Open, Unfold, Fold, Pair, Retry }
+
+pub struct Line {
+    of: LineOf,
+    press: Press = .Nothing,
+    /// Said when it is pressed and `press` is Nothing. Empty: the row has nothing to press and does not light.
+    refusal: str = "",
+    /// Steps to the right. 5 and more are drawn as 5, with the number.
+    depth: u64 = 0,
+    mood: Mood = .Quiet,
+    /// Small, above the title: the name of the section on its first row, or of the workflow's phase.
+    eyebrow: str = "",
+    title: str,
+    /// What it waits for, or its last words. One line.
+    text: str = "",
+    /// At the right edge, under the time: the machine, the model, a count.
+    right: str = "",
+    /// Lines added and removed, in the place of a time.
+    added: u64 = 0,
+    removed: u64 = 0,
+    /// How long: still counting if `until_ms` is 0. Both 0: no time.
+    since_ms: i64 = 0,
+    until_ms: i64 = 0,
+    /// A state from before its machine went away.
+    old: bool = false,
+}

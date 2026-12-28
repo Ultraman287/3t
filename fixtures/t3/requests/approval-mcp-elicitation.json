@@ -1,0 +1,374 @@
+{
+ "type": "approval-mcp-elicitation",
+ "about": "An MCP server asks for consent. Only consent forms arrive this way.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 77,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "waiting",
+    "pendingRuntimeRequest": {
+     "id": "request-approval-mcp-elicitation",
+     "kind": "mcp-elicitation",
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "blocking": true
+    },
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 78,
+   "event": {
+    "id": "event-78",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "runtime-request.updated",
+    "payload": {
+     "id": "request-approval-mcp-elicitation",
+     "nodeId": "node-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeRequestRef": null,
+     "kind": "mcp-elicitation",
+     "status": "pending",
+     "responseCapability": {
+      "type": "live",
+      "providerSessionId": "provider-session-1"
+     },
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "resolvedAt": null
+    }
+   }
+  },
+  {
+   "kind": "event",
+   "sequence": 79,
+   "event": {
+    "id": "event-79",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-approval-mcp-elicitation",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "approval_request",
+     "requestId": "request-approval-mcp-elicitation",
+     "requestKind": "mcp-elicitation",
+     "prompt": "Allow Calendar to read this week's events?",
+     "appName": "Calendar",
+     "options": [
+      {
+       "decision": "cancel",
+       "label": "Cancel"
+      },
+      {
+       "decision": "decline",
+       "label": "Decline"
+      },
+      {
+       "decision": "acceptForSession",
+       "label": "Always allow this session"
+      },
+      {
+       "decision": "accept",
+       "label": "Approve"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "approval-mcp-elicitation.accept",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-approval-mcp-elicitation.accept",
+    "threadId": "thread-1",
+    "requestId": "request-approval-mcp-elicitation",
+    "decision": "accept"
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "approval-mcp-elicitation.decline",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-approval-mcp-elicitation.decline",
+    "threadId": "thread-1",
+    "requestId": "request-approval-mcp-elicitation",
+    "decision": "decline"
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "approval-mcp-elicitation.cancel",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-approval-mcp-elicitation.cancel",
+    "threadId": "thread-1",
+    "requestId": "request-approval-mcp-elicitation",
+    "decision": "cancel"
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "accepted": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 80,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "status": "running",
+      "pendingRuntimeRequest": null,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ],
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 81,
+     "event": {
+      "id": "event-81",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-mcp-elicitation",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "mcp-elicitation",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "decision": "accept"
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 82,
+     "event": {
+      "id": "event-82",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-approval-mcp-elicitation",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "approval_request",
+       "requestId": "request-approval-mcp-elicitation",
+       "requestKind": "mcp-elicitation",
+       "prompt": "Allow Calendar to read this week's events?",
+       "appName": "Calendar",
+       "options": [
+        {
+         "decision": "cancel",
+         "label": "Cancel"
+        },
+        {
+         "decision": "decline",
+         "label": "Decline"
+        },
+        {
+         "decision": "acceptForSession",
+         "label": "Always allow this session"
+        },
+        {
+         "decision": "accept",
+         "label": "Approve"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "declined": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 83,
+     "event": {
+      "id": "event-83",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-mcp-elicitation",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "mcp-elicitation",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "decision": "decline"
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 84,
+     "event": {
+      "id": "event-84",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-approval-mcp-elicitation",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "approval_request",
+       "requestId": "request-approval-mcp-elicitation",
+       "requestKind": "mcp-elicitation",
+       "prompt": "Allow Calendar to read this week's events?",
+       "appName": "Calendar",
+       "options": [
+        {
+         "decision": "cancel",
+         "label": "Cancel"
+        },
+        {
+         "decision": "decline",
+         "label": "Decline"
+        },
+        {
+         "decision": "acceptForSession",
+         "label": "Always allow this session"
+        },
+        {
+         "decision": "accept",
+         "label": "Approve"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "expired": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 85,
+     "event": {
+      "id": "event-85",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-approval-mcp-elicitation",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "mcp-elicitation",
+       "status": "expired",
+       "responseCapability": {
+        "type": "not_resumable",
+        "reason": "The server restarted before this runtime request was resolved."
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-approval-mcp-elicitation.accept",
+    "commandType": "runtime-request.respond",
+    "message": "Runtime request request-approval-mcp-elicitation is resolved."
+   }
+  }
+ ]
+}

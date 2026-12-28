@@ -1,0 +1,124 @@
+/// A thread's pull request: its line in the reader's header, and a page with the checks that failed and what reviewers wrote.
+namespace threet.ui
+
+/// "Open  ·  2 checks failing". Whether it needs a look comes with it.
+pub fn pull_words(p: threet.model.Pull) -> (str, Mood) {
+    let state = match p.state { "open" => if p.draft { "Draft" } else { "Open" }, "merged" => "Merged", "closed" => "Closed", _ => "" }
+    if p.state != "open" { return (state, if p.state == "merged" { .Done } else { .Quiet }) }
+    let checks = match p.checks { "failing" => "checks failing", "pending" => "checks running", "passing" => "checks passed", _ => "" }
+    let review = match p.review { "approved" => "approved", "changes" => "changes asked for", "wanted" => "waits for a review", _ => "" }
+    let mood: Mood = if p.checks == "failing" || p.review == "changes" { .Failed } else if p.checks == "pending" { .Waiting } else if p.checks == "passing" || p.review == "approved" { .Done } else { .Quiet }
+    (facts([state, checks, review]), mood)
+}
+
+/// What the page says below its head.
+pub fn pull_blocks(p: threet.model.Pull, r: threet.model.Review, now_ms: i64) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let title = if p.title.is_empty() { "Pull request #${p.number}" } else { one_line(p.title) }
+    out.push(Block { kind: .Lead, text: title })
+    let (words, mood) = pull_words(p)
+    if !words.is_empty() { out.push(Block { kind: .Quiet, text: words, tone: if mood is .Failed { .Bad } else { .Soft } }) }
+    match r.state {
+        .Loading => { out.push(Block { kind: .Quiet, text: "Loading checks and remarks", tone: .Faint }); return out }
+        .Failed => { out.push(Block { kind: .Quiet, text: "${r.text}.", tone: .Bad }); return out }
+        _ => {}
+    }
+    let f: view threet.model.PullFacts = r.facts
+    if !r.text.is_empty() { out.push(Block { kind: .Quiet, text: "${r.text}.", tone: .Bad }) }
+    if !f.checks.is_empty() || f.passed > 0 { out.push(Block { kind: .Label, text: "Checks", tone: .Soft }) }
+    for c in f.checks { out.push(Block { kind: .Step { tick: if c.failed { .Failed } else { .Active } }, text: facts([one_line(c.name), one_line(c.text)]) }) }
+    if f.passed > 0 { out.push(Block { kind: .Step { tick: .Done }, text: "${f.passed} passed" }) }
+    if f.notes.is_empty() { if r.text.is_empty() { out.push(Block { kind: .Quiet, text: "No remarks", tone: .Faint }) }; return out }
+    for n in f.notes {
+        let (name, _) = split_path(n.path)
+        let place = if n.path.is_empty() { "" } else if n.line > 0 { "$name, line ${n.line}" } else { name }
+        out.push(Block { kind: .Label, text: facts([one_line(n.who), n.verdict.clone(), place, if n.old { "since changed" } else { "" }, "${age(now_ms, n.at_ms)}${if now_ms - n.at_ms < 60_000 { "" } else { " ago" }}"]), tone: if n.path.is_empty() { .Soft } else { .Ink } })
+        out.append_move(parse_markdown(n.text, true))
+    }
+    if f.more > 0 { out.push(Block { kind: .Quiet, text: "There are more. See them in T3.", tone: .Faint }) }
+    out
+}
+
+pub struct PullPage {
+    priv of: u64 = 0
+    priv blocks: Vec<Block> = []
+    priv height: f32 = 0.0
+}
+
+/// Lays it out, a little in each frame. True when all of it is measured.
+fn PullPage.follow(mut d: PullPage, key: u64, p: threet.model.Pull, r: threet.model.Review, now_ms: i64, until: u64) -> bool needs { threet.tx.Raw } {
+    if d.of != key { d.of = key; d.blocks = pull_blocks(p, r, now_ms); d.height = -1.0 }
+    if d.height >= 0.0 { return true }
+    let sum: f32 = 0.0
+    for i in 0..d.blocks.len() {
+        if d.blocks[i].height < 0.0 {
+            if std.perf.now_ns() > until { return false }
+            d.blocks[i].height = measure_block(d.blocks[i], COLUMN)
+        }
+        sum += d.blocks[i].height + (if i > 0 { gap_between(d.blocks[i - 1], d.blocks[i]) } else { 0.0 })
+    }
+    d.height = sum
+    true
+}
+
+fn PullPage.extent(d: PullPage, bottom: f32) -> f32 { std.num.max(d.height + 70.0 - (bottom - DIFF_TOP), 0.0f32) }
+
+fn PullPage.draw(d: PullPage, p: threet.tx.Panel, of: threet.model.Pull, place: str, scroll: f32, bottom: f32) needs { threet.tx.Raw } {
+    draw_review_head(p, "Pull request #${of.number}", place, of.repo)
+    p.clip(0.0, DIFF_TOP, READER_PX_W, bottom - DIFF_TOP)
+    let y = DIFF_TOP + 20.0 - scroll
+    for i in 0..d.blocks.len() {
+        let b: view Block = d.blocks[i]
+        if i > 0 { y += gap_between(d.blocks[i - 1], b) }
+        if y + b.height > DIFF_TOP && y < bottom { draw_block(p, b, SIDE, y, COLUMN, INK, DIFF_TOP, bottom) }
+        y += b.height
+    }
+    p.unclip()
+    if scroll > 2.0 { fade(p, DIFF_TOP, true) }
+    if scroll < d.extent(bottom) - 2.0 { fade(p, bottom, false) }
+}
+
+/// The page of the file or pull request on show, and what the model has to hear of it.
+pub struct ReviewPage {
+    priv diff: DiffPage = DiffPage {}
+    priv pull: PullPage = PullPage {}
+    priv told: Option<(f32, u64, u64)> = .None
+}
+
+/// How far it scrolls and which lines are looked at, when that has changed: send it to the model as `ReviewSeen`.
+pub fn Ui.take_review(mut u: Ui) -> Option<(f32, u64, u64)> { std.mem.replace(mut u.review.told, .None) }
+
+fn Ui.show_review(mut u: Ui, s: threet.model.State, look: Look, now_ms: i64) needs { threet.tx.Raw } {
+    let bottom = if u.strip_h > 0.0 { READER_PX_H - u.strip_h - 30.0 } else { READER_PX_H - 6.0 }
+    let r: view threet.model.Review = s.review
+    let mark = "${r.serial} ${r.at} ${r.scroll.to_bits()} ${bottom.to_i32()}"
+    let max: f32 = 0.0
+    let seen: (u64, u64) = (0, 0)
+    if s.nav.face == .Diff {
+        let .Some(f) = r.file() else { return }
+        u.review.diff.follow(r, f)
+        // While words are said they stay about what they began with.
+        if s.live().is_none() { u.review.diff.lit = if look.at is .Some(p) { u.review.diff.stretch_at(p.1, r.scroll) } else { .None } }
+        max = u.review.diff.extent(bottom)
+        seen = if s.live().is_none() { u.review.diff.seen(bottom, r.scroll) } else { (r.from, r.to) }
+        if u.center.start(mixed(80, mark, if u.review.diff.lit is .Some(k) { "$k" } else { "" }), CLEAR) {
+            u.drawings += 1
+            u.review.diff.draw(u.center.panel, r, f, bottom)
+            u.center.finish()
+        }
+    } else {
+        let all = s.pulls()
+        if r.at >= all.len() { return }
+        let (words, _) = pull_words(all[r.at])
+        let key = mixed(mixed(81, "${r.serial} ${r.state is .Loading} ${now_ms / 60_000}", words), all[r.at].title, "${all[r.at].number}")
+        if !u.review.pull.follow(key, all[r.at], r, now_ms, std.perf.now_ns() + 600_000) { return }
+        max = u.review.pull.extent(bottom)
+        if u.center.start(mixed(key, mark, ""), CLEAR) {
+            u.drawings += 1
+            u.review.pull.draw(u.center.panel, all[r.at], if all.len() > 1 { "${r.at + 1} of ${all.len()}" } else { "" }, r.scroll, bottom)
+            u.center.finish()
+        }
+    }
+    if max != r.scroll_max || seen.0 != r.from || seen.1 != r.to { u.review.told = .Some((max, seen.0, seen.1)) }
+    u.center.at(1, reader_area())
+}

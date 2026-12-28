@@ -1,0 +1,333 @@
+/// Attacks on the way through groups, threads and agents. tests/nav/run.sh puts this beside model_tests.blood and
+/// nav_tests.blood, whose helpers it uses.
+namespace threet.model
+
+priv fn holds(ok: bool, what: str) needs { std.test.Asserts } { if !ok { same(what, "broken", "kept") } }
+priv fn same(what: str, got: str, want: str) needs { std.test.Asserts } {
+    if got == want { return }
+    let _ = dbg("$what: got \"$got\", want \"$want\"")
+    std.test.assert_eq(what, got, want)
+}
+
+priv fn agents_orders(out: Vec<Effect>) -> str {
+    let said: Vec<str> = []
+    for e in out {
+        if e is .Core { command } {
+            match command {
+                .Open { thread } => said.push("open ${thread.id}")
+                .Agents { thread, on } => said.push("agents ${thread.id} $on")
+                _ => {}
+            }
+        }
+    }
+    std.text.join(said, ", ")
+}
+
+// Problems that were here once
+
+// heard.blood, `reopen`: only Open was sent, and the page went stale. The core keeps the look now too: nav_core.test.ts.
+test "NAV the agents page is asked for again when the open thread is loaded anew" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 0, 1000)
+    seen_live(mut s, "a", ["1"], 1000)
+    s.step(.Turn { face: .Agents }, 2000, mut out)
+    out.clear()
+    // Words for an entry that never came: a gap.
+    s.step(core_says(.Append { thread: key("a"), id: "9", at: 40, text: "x", streaming: true }), 3000, mut out)
+    same("orders", agents_orders(out), "open a, agents a true")
+}
+
+// places.blood, `aimed_thread(.Reader)`, and words.blood, `talk_down`: neither looked at `nav.face`.
+test "NAV talking at a row of the agents page records nothing for the thread above it" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 0, 1000)
+    seen_live(mut s, "a", ["1"], 1000)
+    s.step(.Turn { face: .Agents }, 2000, mut out)
+    s.step(.TalkDown { aim: .Reader }, 3000, mut out)
+    same("the words are for", live_target(s), "")
+    holds(!out.any({ e => e is .MicStart { .. } }) && (s.notice is .Say { .. }), "nothing is recorded, and it says why")
+    // Words said at nothing are not given to the thread above by a press on the page either.
+    let _ = dictate(mut s, .Nothing, "hello", 4000, mut out)
+    s.step(.Select { aim: .Reader }, 9000, mut out)
+    same("picked", live_target(s), "?")
+}
+
+// nav.blood, `next_need`: `is_live` was asked of the row's machine only.
+test "NAV a child on a machine that is away is not offered as what needs you" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    s.step(core_says(.EnvIs { item: machine("f", .Offline) }), 1000, mut out)
+    s.step(one(ThreadRow { status: .Input, waiter_env: "f", waiter_thread: "kid", waiter_title: "Reviewer", waiter_status: .Input, ..in_group("a", "01", "") }), 1000, mut out)
+    let to = if s.next_need() is .Some(n) { "${n.thread.env}/${n.thread.id}" } else { "" }
+    holds(to != "f/kid", "nothing behind a machine that is away")
+    s.step(core_says(.EnvIs { item: machine("f", .Online) }), 2000, mut out)
+    s.step(list("f", .Live, []), 2000, mut out)
+    same("once it is back", if s.next_need() is .Some(n) { "${n.thread.env}/${n.thread.id}" } else { "" }, "f/kid")
+}
+
+// nav.blood, `next_need`: every row counted, although two may name the same thread below them.
+test "NAV one waiting child under two listed threads counts once" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    for id in ["a", "b"] { s.step(one(ThreadRow { status: .Input, waiter_env: "e", waiter_thread: "kid", waiter_title: "Reviewer", waiter_status: .Input, ..in_group(id, "0${id}", "") }), 1000, mut out) }
+    same("more", if s.next_need() is .Some(n) { "${n.more}" } else { "none" }, "0")
+}
+
+// reduce.blood, `back`: with words that wait for a thread, the group was left although the reader stood in front.
+test "NAV back with waiting words and an open thread does not leave the group behind it" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 2, 1000)
+    let _ = press_card(mut s, 0, 2000)
+    let _ = dictate(mut s, .Nothing, "hello", 3000, mut out)
+    s.step(.Back, 6000, mut out)
+    same("group", if s.nav.group is .Some(g) { g.clone() } else { "left" }, "g")
+}
+
+// places.blood, `lay_out`: a group none of whose members was listed after GATHER_MS was closed for good.
+test "NAV the open group survives a restart when its machine answers late" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    s.step(core_says(.EnvIs { item: machine("f", .Online) }), 500, mut out)
+    s.step(list("f", .Live, [in_group("x", "30", "far")]), 500, mut out)
+    s.step(.Next, 800, mut out)
+    s.step(.Next, 900, mut out)
+    let at: u64 = 9
+    for i in 0..SLOTS { if s.entry(i) is .Some(.Group { id }) { if id == "far" { at = i } } }
+    holds(at < 9, "the group is on show")
+    let _ = press_card(mut s, at, 2000)
+    let .Some(r) = State.restore(s.save(), "run2", [], 0) else { assert false; return }
+    r.step(core_says(.Welcome { v: 2, core: "c2", writes: true, features: ["lineage"] }), 0, mut out)
+    r.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Connecting)] }), 0, mut out)
+    r.step(live([in_group("a", "01", "")]), 100, mut out)
+    for t in 1..40 { r.step(.Tick, 100 * t.to_i64(), mut out) }
+    r.step(core_says(.EnvIs { item: machine("f", .Online) }), 5000, mut out)
+    r.step(list("f", .Live, [in_group("x", "30", "far")]), 5000, mut out)
+    same("group", if r.nav.group is .Some(g) { g.clone() } else { "closed" }, "far")
+    same("its member", stands_at(r), "x - - - - -")
+}
+
+test "NAV a group that nobody knows after a restart waits for the slow machine, and back leads out of it" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 2, 1000)
+    let .Some(r) = State.restore(s.save(), "run2", [], 0) else { assert false; return }
+    r.step(core_says(.Welcome { v: 2, core: "c2", writes: true, features: ["lineage"] }), 0, mut out)
+    r.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Connecting)] }), 0, mut out)
+    r.step(live([in_group("a", "01", "")]), 100, mut out)
+    for t in 1..40 { r.step(.Tick, 100 * t.to_i64(), mut out) }
+    same("while one is awaited", if r.nav.group is .Some(g) { g.clone() } else { "closed" }, "g")
+    r.step(core_says(.EnvIs { item: machine("f", .Online) }), 5000, mut out)
+    r.step(list("f", .Live, []), 5000, mut out)
+    r.step(.Back, 6000, mut out)
+    holds(r.nav.group.is_none() && r.slot_of(key("a")).is_some(), "back leads to the threads")
+    // With every machine quick it is not even opened.
+    let .Some(q) = State.restore(s.save(), "run3", [], 0) else { assert false; return }
+    q.step(core_says(.Welcome { v: 2, core: "c3", writes: true, features: ["lineage"] }), 0, mut out)
+    q.step(core_says(.Envs { items: [machine("e", .Online)] }), 0, mut out)
+    q.step(live([in_group("a", "01", "")]), 100, mut out)
+    holds(q.laid_out && q.nav.group.is_none(), "a group that is certainly gone is closed")
+}
+
+// Attacks that ought to hold
+
+priv struct Dice { seed: u64 }
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 { d.seed = std.hash.mix64(d.seed.wrapping_add(0x9E3779B97F4A7C15)); (d.seed >> 20) % n }
+
+priv fn entries_on_show(s: State) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..SLOTS { if s.entry(i) is .Some(e) { out.push(e.to_owned()) } else { out.push(.Empty) } }
+    out
+}
+
+/// Every listed thread in play has exactly one place; so has every group; and members of the open one stand in it.
+priv fn all_have_a_place(s: State) -> str {
+    for p in s.places {
+        if p.gone || !p.row.in_play() { continue }
+        let e = entry_for(p.env, p.row)
+        let n = s.nav.entries.filter({ x => x == e }).len()
+        if n != 1 { return "${p.env}/${p.row.id} of \"${p.row.group}\" stands $n times" }
+        if s.nav.group == .Some(p.row.group.clone()) {
+            let own: Entry = .Thread { key: p.key() }
+            let m = s.nav.members.filter({ x => x == own }).len()
+            if m != 1 { return "${p.env}/${p.row.id} stands $m times in its open group" }
+        }
+    }
+    ""
+}
+
+// Two machines with the same ids, titles and groups. Threads come, go, regroup, are put aside; machines drop and return;
+// the person opens, turns and goes back. A filled place on show never turns into something else by itself, a press opens
+// what stood there, and nobody loses a place.
+test "NAV random lives: places keep their meaning, a press opens what stood there, everyone has a place" {
+    for seed in 0..60 {
+        let d = Dice { seed: seed * 7919 + 1 }
+        let s = grouped()
+        let out: Vec<Effect> = []
+        s.step(core_says(.EnvIs { item: machine("f", .Online) }), 10, mut out)
+        s.step(list("f", .Live, [in_group("a", "01", ""), in_group("c", "03", "g"), in_group("i", "07", "h")]), 10, mut out)
+        let now: i64 = 1000
+        let ids: Vec<str> = ["a", "b", "c", "d", "e", "f", "i", "n0", "n1", "n2", "n3", "n4", "n5", "n6", "x0", "x1", "x2"]
+        let groups: Vec<str> = ["", "", "g", "h", "k"]
+        for step in 0..250 {
+            now += [20i64, 90, 400][d.roll(3)]
+            let before = entries_on_show(s)
+            let was_open = s.open.clone()
+            let env = if d.roll(3) == 0 { "f" } else { "e" }
+            let id = ids[d.roll(ids.len())].clone()
+            let what = d.roll(16)
+            let mine = false
+            match what {
+                x if x <= 5 => {
+                    let r = in_group(id, "${10 + d.roll(80)}", groups[d.roll(5)])
+                    if d.roll(6) == 0 { r.section = .Settled }
+                    s.step(core_says(.RowIs { env, item: r }), now, mut out)
+                },
+                6 | 7 => s.step(core_says(.RowGone { env, id }), now, mut out),
+                8 => {
+                    // A whole list again, with a few missing.
+                    let still: Vec<ThreadRow> = [p.row.clone() for p in s.places if p.env == env && !p.gone]
+                    s.step(list(env, .Live, [r.clone() for r in still if d.roll(5) != 0]), now, mut out)
+                },
+                9 => s.step(core_says(.EnvIs { item: machine(env, if d.roll(2) == 0 { .Offline } else { .Online }) }), now, mut out),
+                10 => { mine = true; s.step(if d.roll(2) == 0 { .Next } else { .Prev }, now, mut out) },
+                11 => { mine = true; s.step(.Back, now, mut out) },
+                _ => {
+                    mine = true
+                    let slot = d.roll(6)
+                    let meant = before[slot].clone()
+                    let settled = now - s.slots_changed_ms >= SETTLE_MS
+                    s.step(.Select { aim: .Slot { index: slot } }, now, mut out)
+                    if s.open != was_open {
+                        holds(settled && if meant is .Thread { key } { s.open == .Some(key.clone()) } else { false }, "seed $seed step $step: the press opened what stood there")
+                    }
+                    if meant is .Group { id: g } { if s.open != was_open { holds(false, "seed $seed step $step: group $g opened a thread") } }
+                },
+            }
+            if !mine {
+                let after = entries_on_show(s)
+                for i in 0..SLOTS {
+                    holds(before[i] == .Empty || after[i] == before[i], "seed $seed step $step event $what: place $i keeps its meaning")
+                    // A blank that fills up counts as news.
+                    if before[i] != after[i] { holds(s.slots_changed_ms == now, "seed $seed step $step event $what: place $i filled without a pause") }
+                }
+            }
+            let lost = all_have_a_place(s)
+            if !lost.is_empty() { same("seed $seed step $step event $what", lost, "") }
+        }
+    }
+}
+
+test "NAV random ways: every back undoes one step, drafts stay with their thread, nothing is ever sent" {
+    for seed in 0..80 {
+        let d = Dice { seed: seed * 104729 + 3 }
+        let s = grouped()
+        let out: Vec<Effect> = []
+        let now: i64 = 1000
+        let _ = press_card(mut s, 2, now)
+        let _ = press_card(mut s, 0, now + 500)
+        now += 1000
+        let way: Vec<Key> = [key("c")]
+        let spoken: Vec<(str, str)> = []
+        for step in 0..60 {
+            now += 3000
+            let here = way[way.len() - 1].id.clone()
+            match d.roll(5) {
+                0 | 1 => {
+                    let to = ["a", "b", "c", "kid", "grandkid"][d.roll(5)].clone()
+                    if way.len() < 30 { if to != here { way.push(key(to)) }; s.step(.Go { thread: key(to), mark: .None }, now, mut out) }
+                    // Lineage in a circle: each is above all others.
+                    s.step(relative(to.clone(), ["a", "kid", "grandkid", to.clone()], true), now, mut out)
+                },
+                2 => { s.step(.Turn { face: .Agents }, now, mut out); s.step(.Back, now + 10, mut out) },
+                3 => {
+                    if s.is_present(key(here)) {
+                        let words = "w$step"
+                        let _ = dictate(mut s, .Reader, words, now, mut out)
+                        now += 3000
+                        s.step(.Back, now, mut out)
+                        let at = spoken.find_index({ x => x.0 == here })
+                        if at is .Some(i) { spoken[i].1 = "${spoken[i].1} $words" } else { spoken.push((here.clone(), words)) }
+                    }
+                },
+                _ => if way.len() > 1 { s.step(.Back, now, mut out); let _ = way.remove(way.len() - 1) ?? key("") },
+            }
+            let want = way[way.len() - 1].clone()
+            same("seed $seed step $step open", if s.open is .Some(k) { k.id.clone() } else { "none" }, want.id)
+            for w in spoken { same("seed $seed step $step draft of ${w.0}", draft_of(s, w.0), w.1) }
+        }
+        for _ in 0..way.len() { now += 1000; s.step(.Back, now, mut out) }
+        holds(s.open.is_none() && s.nav.group == .Some("g") && s.nav.trail.is_empty(), "seed $seed: the way ends in the group")
+        same("seed $seed sends", "${sends(out)}", "0")
+    }
+}
+
+test "NAV words recorded in one thread stay for it while the person moves on" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 0, 1000)
+    let id = "${s.session}.${s.next_utterance}"
+    s.step(.TalkDown { aim: .Reader }, 2000, mut out)
+    s.step(.TalkUp, 3000, mut out)
+    s.step(.Go { thread: key("b"), mark: .None }, 3100, mut out)
+    s.step(.Heard { utterance_id: id, text: "for a" }, 4000, mut out)
+    same("target", live_target(s), "a")
+    s.step(.Back, 5000, mut out)
+    same("draft", draft_of(s, "a"), "for a")
+    same("open", if s.open is .Some(k) { k.id.clone() } else { "" }, "b")
+    // The draft of another thread is not picked up here.
+    s.step(.Select { aim: .Reader }, 6000, mut out)
+    holds(s.live().is_none(), "no words of a in b")
+    // Over a restart too.
+    let .Some(r) = State.restore(s.save(), "run2", [], 0) else { assert false; return }
+    same("after a restart", draft_of(r, "a"), "for a")
+}
+
+test "NAV the same ids on two machines: steps, rows and backs keep them apart" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    s.step(core_says(.EnvIs { item: machine("f", .Online) }), 1000, mut out)
+    s.step(list("f", .Live, [in_group("a", "01", ""), in_group("b", "02", "")]), 1000, mut out)
+    s.step(.Go { thread: on("e", "a"), mark: .None }, 2000, mut out)
+    s.step(.Go { thread: on("f", "a"), mark: .None }, 3000, mut out)
+    holds(s.open == .Some(on("f", "a")) && s.nav.trail.len() == 1, "the namesake is another thread")
+    // What the other one says does not land here.
+    s.step(core_says(.Items { thread: on("e", "a"), first: true, last: true, items: [item("1", "old one")] }), 3100, mut out)
+    holds(s.items.is_empty(), "no text of the namesake")
+    s.step(core_says(.LineageIs { thread: on("e", "a"), lineage: Lineage { up: [], talks: false, live: 4 } }), 3100, mut out)
+    holds(s.nav.tree.lineage.is_none() && !s.only_reads(), "no lineage of the namesake")
+    s.step(core_says(.RowGone { env: "e", id: "a" }), 3200, mut out)
+    holds(s.is_present(on("f", "a")), "the other machine's deletion is not ours")
+    s.step(core_says(.RowIs { env: "e", item: in_group("a", "01", "") }), 3300, mut out)
+    s.step(.Back, 4000, mut out)
+    holds(s.open == .Some(on("e", "a")), "back to the first")
+}
+
+test "NAV two hundred threads in groups: every one is reached by pages" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    s.step(live([in_group("t$i", "${1000 + i}", if i % 3 == 0 { "g${i / 30}" } else { "" }) for i in 0..200]), 1000, mut out)
+    s.step(.Arrange, 1500, mut out)
+    let found: Vec<str> = []
+    let now: i64 = 2000
+    let pages = s.pages()
+    for p in 0..pages {
+        for slot in 0..SLOTS {
+            now += 1000
+            let e = entries_on_show(s)[slot].clone()
+            if e is .Thread { key } { found.push(key.id.clone()) }
+            if e is .Group { .. } {
+                let _ = press_card(mut s, slot, now)
+                for _ in 0..s.pages() { for m in entries_on_show(s) { if m is .Thread { key } { if !found.contains(key.id) { found.push(key.id.clone()) } } }; now += 500; s.step(.Next, now, mut out) }
+                now += 500
+                s.step(.Back, now, mut out)
+                same("page after the group", "${s.page}", "$p")
+            }
+        }
+        now += 500
+        s.step(.Next, now, mut out)
+    }
+    same("threads reached", "${found.len()}", "200")
+}

@@ -1,0 +1,76 @@
+# The whole app on the scripted feed, in real time (REALTIME=1, --fake --fake-sends --no-mic "...").
+# Slots from the top: left a group with fake-1 in it, fake-2, fake-3 at yaw -28; right fake-4, fake-5, fake-6 at yaw 28. Rows at 13, 0, -13.
+0      gaze=0,0
+300    shot=01-connecting
+1500   shot=02-overview
+# Look and open; the answer to fake-1 starts to stream at 3 s.
+1800   gaze=-28,13
+2300   shot=03-look
+2400   down=select
+2450   down=
+2750   down=select
+2800   down=
+2950   gaze=0,0
+4800   shot=04-reader-streaming
+5000   down=back
+5050   down=
+5100   down=back
+5150   down=
+# A long thread, scrolled.
+5300   gaze=28,-13
+5800   down=select
+5850   down=
+6000   gaze=0,0
+6500   shot=05-long
+6600   scroll=1
+7400   scroll=0
+7600   shot=06-scrolled
+# Dictate to fake-2 while the reader shows fake-6; looking away must not move the target.
+7900   gaze=-28,0
+8400   down=talk
+8500   gaze=28,13
+9000   shot=07-listening
+9600   down=
+9800   shot=08-writing-down
+10600  shot=09-review
+11000  down=select
+11050  down=
+11150  shot=10-sending
+11600  shot=11-sent
+# Eyes shut at the press: it must ask, and one press may only name the card.
+13500  gaze=off
+13600  down=talk
+14300  down= gaze=0,0
+15200  shot=12-who-for
+15400  gaze=-28,-13
+15900  down=select
+15950  down=
+16400  shot=13-named
+16600  down=cancel
+16650  down=
+17000  shot=14-discarded
+# The second page, then head pointing.
+18500  down=next
+18550  down=
+19000  shot=15-page-2
+19200  down=prev
+19250  down=
+19500  down=mode
+19550  down= gaze=0,0 head=-26,-12
+20200  shot=16-head-pointing
+20400  down=mode
+20450  down= head=0,0
+# The link goes at 26 s and is back at 31 s.
+27500  shot=17-offline
+28000  gaze=28,0
+28500  down=talk
+29200  down=
+30200  shot=18-review-offline
+30400  down=select
+30450  down=
+30600  shot=19-not-sent-offline
+31800  down=select
+31850  down=
+32600  shot=20-sent-after-return
+33000  gaze=0,0
+33500  shot=21-end

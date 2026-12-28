@@ -1,0 +1,37 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "${{ github.workflow }}-${{ github.ref }}", cancel-in-progress: true }
+# Everything that is fetched is pinned: actions by commit, Blood, Node, headers and fonts by hash (tools/sim.sh, tools/node.sh), T3 by commit (tools/core.sh).
+jobs:
+  private:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - run: bash tools/public_check.sh
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - run: bash tools/node.sh "$HOME/node" && echo "$HOME/node" >> "$GITHUB_PATH"
+      - run: bash tools/core.sh fetch
+      - run: bash tools/core.sh build
+      - run: bash tools/core.sh check
+      - run: bash tools/core.sh test
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - run: sudo apt-get update -q && sudo apt-get install -qy clang lld libglib2.0-dev libcairo2-dev libpango1.0-dev libpipewire-0.3-dev libvulkan-dev rsync
+      - run: make -C shim -j4 all # both backends: the headset's and the simulator's
+      - run: bash tools/sim.sh unit
+      - run: bash tools/sim.sh raster
+      - run: bash tools/sim.sh # the real app with invented threads

@@ -1,0 +1,264 @@
+/// What the core says, applied to the state.
+namespace threet.model
+
+priv fn from_net(mut s: State, move ev: FromNet, now_ms: i64, mut out: Vec<Effect>) {
+    match move ev {
+        .Link { link, detail } => {
+            s.core = link
+            s.core_detail = detail
+            if link == .Ready { return }
+            let_go(mut s)
+            for i in 0..s.utterances.len() { if s.utterances[i].phase is .Sending { lose_answer(mut s, i, now_ms, mut out) } }
+            drop_lost(mut s, now_ms)
+            if s.is_pairing() { if s.pairing.clone() is .Some(p) {
+                s.pairing = .Some(PairingState { step: .Failed, reason: "other", text: "The connection to T3 was restarted. Create a new link.", ..p })
+            } }
+        },
+        .Damaged { t } => {
+            mention(mut s, .Told { level: .Warning, machine: "", text: "A damaged message was skipped: $t", count: 0 }, now_ms)
+            reopen(mut s, mut out)
+        },
+        .Said { message } => { said(mut s, move message, now_ms, mut out); mind_sheet(mut s, now_ms) },
+    }
+}
+
+priv fn said(mut s: State, move m: FromCore, now_ms: i64, mut out: Vec<Effect>) {
+    match move m {
+        .Welcome { core, writes, features, .. } => { welcome(mut s, core, writes, move features, mut out) },
+        // The end of the connection, which follows, says the rest.
+        .Bye { .. } | .Pong { .. } | .DetailIs { .. } => {},
+        .Envs { items } => {
+            s.envs_known = true
+            for id in [e.id.clone() for e in s.envs] { if !items.any({ e => e.id == id }) { forget_env(mut s, id) } }
+            s.envs = items
+            if !s.laid_out && !s.envs.is_empty() && s.gathering_since_ms.is_none() { s.gathering_since_ms = .Some(now_ms) }
+        },
+        .EnvIs { item } => {
+            if s.envs.find_index({ e => e.id == item.id }) is .Some(i) { s.envs[i] = item } else { s.envs.push(item) }
+            if !s.laid_out && s.gathering_since_ms.is_none() { s.gathering_since_ms = .Some(now_ms) }
+            s.reader_rev += 1
+        },
+        .EnvGone { id } => { forget_env(mut s, id) },
+        .Pairing { u, step, code, env, name, insecure, reason, text } => {
+            let .Some(p) = s.pairing.clone() else { return }
+            if p.u != u { return }
+            // Later steps leave out what earlier ones said.
+            s.pairing = .Some(PairingState {
+                u, step, env, reason, text, code: if step is .AwaitingApproval { code } else { "" },
+                name: if name.is_empty() { p.name.clone() } else { name }, insecure: insecure || p.insecure,
+            })
+        },
+        .Tail { tail } => { s.tail = tail },
+        .Rows { env, sync, items, .. } => { put_rows(mut s, env, sync, move items, now_ms, mut out) },
+        .RowIs { env, item } => {
+            if s.env(env).is_none() { return }
+            let k = Key { env: env.clone(), id: item.id.clone() }
+            let was: Option<ThreadRow> = if s.place_of(k) is .Some(i) { if s.places[i].gone { .None } else { .Some(s.places[i].row.clone()) } } else { .None }
+            if put_row(mut s, env, move item, now_ms) { out.push(.Persist) }
+            if was is .Some(r) { notice_news(mut s, k, r, now_ms, mut out) }
+        },
+        .Projects { env, items, .. } => {
+            s.projects.retain({ p => p.0 != env })
+            s.projects.push((env, items))
+        },
+        .Models { env, items } => {
+            s.models.retain({ m => m.0 != env })
+            s.models.push((env, items))
+        },
+        .RowGone { env, id } => { if s.place_of(Key { env, id }) is .Some(i) { s.places[i].gone = true } },
+        .Asks { thread, items, .. } => {
+            if !thread.id.is_empty() && !is_open(s, thread) { return }
+            put_asks(mut s, thread, move items)
+        },
+        .AskIs { thread, item } => {
+            if !thread.id.is_empty() && !is_open(s, thread) { return }
+            let items = s.asks_of(thread)
+            if items.find_index({ a => a.id == item.id }) is .Some(i) { items[i] = item } else { items.push(item) }
+            put_asks(mut s, thread, move items)
+        },
+        .Frame { env, ref, state, path, text } => {
+            if s.tab is .Some(t) { if t.env == env && t.ref == ref {
+                // The last picture stays while nothing better is known.
+                s.tab = .Some(Watched { env, ref, state, path: if path.is_empty() { t.path.clone() } else { path }, text })
+            } }
+        }
+        .Asset { env, ref, state, path, mime, width, height, text, .. } => {
+            let .Some(i) = s.assets.find_index({ a => a.ref == ref && a.env == env }) else { return }
+            s.assets[i] = AssetFile { env, ref, state, path, mime, width, height, text }
+            s.reader_rev += 1
+        },
+        .Ack { u, state, reason, text, thread } => {
+            if !thread.is_empty() && (state is .Recorded | .Delivered) { follow_launch(mut s, u, thread, now_ms) }
+            acked(mut s, u, state, reason, text, now_ms, mut out)
+        },
+        .Found { u, items, waiting, missed } => { found(mut s, u, move items, waiting, move missed) },
+        .Told { level, env, text, count, .. } => {
+            let machine = if env.is_empty() { "" } else { s.env_name(env) }
+            mention(mut s, .Told { level, machine, text, count }, now_ms)
+        },
+        .Strange { t } => { mention(mut s, .Strange { name: t }, now_ms) },
+        .View { thread, .. } | .Items { thread, .. } | .ItemsBefore { thread, .. } | .ItemIs { thread, .. } | .ItemGone { thread, .. } | .Append { thread, .. }
+            | .LineageIs { thread, .. } | .Tree { thread, .. } | .NodeIs { thread, .. } | .NodeGone { thread, .. } if !is_open(s, thread) => {},
+        .DiffIs { thread, item, ok, files, more, cut, text, .. } => { if is_open(s, thread) { took_diff(mut s, item, ok, move files, more, cut, text, now_ms, mut out) } },
+        .PullIs { thread, repo, number, ok, facts, text } => { if is_open(s, thread) { took_pull(mut s, repo, number, ok, move facts, text) } },
+        .LineageIs { lineage, .. } => { s.nav.tree.lineage = .Some(lineage); s.reader_rev += 1 },
+        .Tree { state, items, over_limit, text, .. } => { put_tree(mut s.nav.tree, state, move items, over_limit, text); s.reader_rev += 1 },
+        .NodeIs { item, .. } => { put_node(mut s.nav.tree, move item); s.reader_rev += 1 },
+        .NodeGone { id, .. } => { s.nav.tree.nodes.retain({ n => n.id != id }); s.reader_rev += 1 },
+        .View { state, has_older, text, next, .. } => {
+            s.view = state
+            s.view_text = text
+            s.has_older = has_older
+            s.next = next
+            s.reader_rev += 1
+            visit(mut s, now_ms, mut out)
+        },
+        .Items { items, .. } => {
+            s.items = items
+            s.loaded = true
+            s.asked_older = false
+            s.reopening = false
+            s.grew_above = false
+            touched(mut s, mut out)
+        },
+        .ItemsBefore { before, items, has_older, .. } => {
+            s.asked_older = false
+            // An answer about a timeline that has been replaced since.
+            if s.items.is_empty() || s.items[0].id != before { return }
+            s.has_older = has_older
+            let all = items
+            for i in move std.mem.take(mut s.items) { all.push(move i) }
+            s.items = all
+            s.grew_above = true
+            touched(mut s, mut out)
+        },
+        .ItemIs { after, item, .. } => {
+            if !put_item(mut s, after, move item) { reopen(mut s, mut out); return }
+            touched(mut s, mut out)
+        },
+        .ItemGone { id, .. } => {
+            s.items.retain({ i => i.id != id })
+            s.reader_rev += 1
+        },
+        .Append { id, at, text, streaming, .. } => {
+            // Streaming touches the last items many times a second, so look there first.
+            let i = s.items.len()
+            while i > 0 && s.items[i - 1].id != id { i -= 1 }
+            if i == 0 || s.items[i - 1].text.len() != at { reopen(mut s, mut out); return }
+            s.items[i - 1].text.push(text)
+            s.items[i - 1].streaming = streaming
+            s.reader_rev += 1
+        },
+    }
+}
+
+/// A new core knows nothing of what the last one said. What is on show stays, marked as old.
+priv fn welcome(mut s: State, core: str, writes: bool, move features: Vec<str>, mut out: Vec<Effect>) {
+    s.core = .Ready
+    s.core_detail = ""
+    s.core_run = core.clone()
+    s.writes = writes
+    s.features = features
+    s.envs_known = false
+    s.tail = no_tailnet()
+    s.listings.clear()
+    s.projects.clear()
+    s.models.clear()
+    s.asks.clear()
+    s.assets.clear()
+    s.tab = .None
+    s.asked_older = false
+    s.reopening = false
+    cut_off(mut s)
+    if s.open.clone() is .Some(k) {
+        s.view = if s.loaded { .Cached } else { .Loading }
+        out.push(.Core { command: .Open { thread: k.clone() } })
+        if s.nav.tree.state is .Live { s.nav.tree.state = .Cached }
+        if s.nav.face == .Agents { if s.features.contains("lineage") { out.push(.Core { command: .Agents { thread: k, on: true } }) } else { s.nav.face = .Text } }
+        // The core that was asked is gone. What has come stays.
+        if s.is_review() && (s.review.state is .Loading) { ask_review(s, mut out) }
+    }
+    s.reader_rev += 1
+    for i in 0..s.utterances.len() { if s.utterances[i].phase is .Recorded | .Unknown { ask_after(s, i, mut out) } }
+}
+
+/// A machine that is no longer paired. Drafts for it stay: they are the person's words.
+priv fn forget_env(mut s: State, id: str) {
+    s.envs.retain({ e => e.id != id })
+    s.listings.retain({ l => l.env != id })
+    s.projects.retain({ p => p.0 != id })
+    s.models.retain({ m => m.0 != id })
+    s.asks.retain({ a => a.thread.env != id })
+    s.assets.retain({ a => a.env != id })
+    for p in mut s.places { if p.env == id { p.gone = true } }
+    if s.open is .Some(k) { if k.env == id { s.view = .Gone; s.view_text = ""; s.reader_rev += 1 } }
+}
+
+priv fn is_open(s: State, thread: Key) -> bool { s.open == .Some(thread.clone()) }
+
+/// Something about the open thread does not fit: ask for all of it again, once.
+priv fn reopen(mut s: State, mut out: Vec<Effect>) {
+    if s.reopening || s.core != .Ready { return }
+    let .Some(k) = s.open.clone() else { return }
+    s.reopening = true
+    out.push(.Core { command: .Open { thread: k.clone() } })
+    if s.nav.face == .Agents && s.features.contains("lineage") { out.push(.Core { command: .Agents { thread: k, on: true } }) }
+}
+
+priv fn put_asks(mut s: State, thread: Key, move items: Vec<Ask>) {
+    if s.asks.find_index({ a => a.thread == thread }) is .Some(i) { s.asks[i].items = items }
+    else { s.asks.push(AskList { thread: thread.clone(), items }) }
+    s.reader_rev += 1
+}
+
+/// Replaces an item where it stands, or adds it behind `after`. False when `after` is not here.
+priv fn put_item(mut s: State, after: str, move item: Item) -> bool {
+    let i = s.items.len()
+    while i > 0 {
+        if s.items[i - 1].id == item.id { s.items[i - 1] = item; return true }
+        i -= 1
+    }
+    i = s.items.len()
+    while i > 0 && s.items[i - 1].id != after { i -= 1 }
+    if i == 0 && !after.is_empty() { return false }
+    s.items.push(move item)
+    let at = s.items.len() - 1
+    while at > i { s.items.swap(at, at - 1); at -= 1 }
+    true
+}
+
+/// The timeline changed: keep it bounded and fetch the pictures now in it.
+priv fn touched(mut s: State, mut out: Vec<Effect>) {
+    s.reader_rev += 1
+    if s.items.len() > MAX_ITEMS {
+        s.items.reverse()
+        s.items.truncate(MAX_ITEMS)
+        s.items.reverse()
+        s.has_older = true
+    }
+    if !s.features.contains("assets") { return }
+    let .Some(k) = s.open.clone() else { return }
+    let left = AUTO_ASSETS
+    let i = s.items.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        let ref = ref_of(s.items[i].body)
+        if ref.is_empty() { continue }
+        left -= 1
+        if s.asset(k.env, ref).is_some() { continue }
+        fetch(mut s, ref, mut out)
+    }
+}
+
+/// Asks for a file of the open thread, again if it is already known.
+priv fn fetch(mut s: State, ref: str, mut out: Vec<Effect>) {
+    let .Some(k) = s.open.clone() else { return }
+    if !s.features.contains("assets") { return }
+    s.assets.retain({ a => a.ref != ref || a.env != k.env })
+    s.assets.push(AssetFile { env: k.env.clone(), ref: ref.clone(), state: .Loading, path: "", mime: "", width: 0, height: 0, text: "" })
+    out.push(.Core { command: .Fetch { env: k.env.clone(), ref: ref.clone() } })
+}
+
+priv fn ref_of(b: Body) -> str {
+    match b { .Image { ref, .. } => ref.clone(), .Visual { ref, .. } => ref.clone(), .Browser { ref, .. } => ref.clone(), _ => "" }
+}

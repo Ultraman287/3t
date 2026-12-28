@@ -1,0 +1,48 @@
+{"t":"hello","v":2,"run":"run-00000001","app":"fixture"}
+{"t":"welcome","v":2,"core":"core-0001","version":"0.0.0","t3_commit":"75f4e27f","writes":false,"features":["pairing","older","detail","assets"]}
+{"t":"envs","items":[{"id":"env-workstation","name":"Workstation","icon":"desktop","phase":"offline","reason":"unreachable","fix":"wait","away_is_normal":true,"detail":"Last seen an hour ago"},{"id":"env-server","name":"Server","icon":"server","phase":"connecting","attempt":1}]}
+{"t":"threads","env":"env-workstation","sync":"cached","first":true,"last":true,"items":[{"id":"thread-1","rev":1,"title":"Fix the indexing stall","project":"project-1","project_name":"Search","status":"offline","section":"active","updated_ms":1798142400000,"provider":"Claude","model":"Opus"}]}
+{"t":"threads","env":"env-server","sync":"loading","first":true,"last":true,"items":[]}
+{"t":"open","env":"env-workstation","thread":"thread-1"}
+{"t":"view","env":"env-workstation","thread":"thread-1","state":"cached","has_older":false}
+{"t":"items","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[{"kind":"agent","id":"a1","at_ms":1798142400000,"text":"The last answer that was seen."}]}
+{"t":"asks","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[]}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"syncing"}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"online","scopes":["orchestration:read"],"seen_ms":1798142400000,"server_version":"0.1.18"}}
+{"t":"threads","env":"env-server","sync":"live","first":true,"last":true,"items":[{"id":"thread-1","rev":1,"title":"Rotate the backups","project":"project-1","project_name":"Search","status":"ready","section":"active","updated_ms":1798142400000,"provider":"Claude","model":"Opus"}]}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"reconnecting","reason":"unreachable","fix":"wait","seen_ms":1798142400000,"attempt":3,"retry_at_ms":1798142408000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"reconnecting","reason":"timeout","fix":"retry","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"reconnecting","reason":"server_error","fix":"wait","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"reconnecting","reason":"approval_pending","fix":"approve_on_server","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"offline","reason":"headset_offline","fix":"wait","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"not_paired","fix":"pair","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"expired","fix":"pair","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"revoked","fix":"pair","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"permission","fix":"pair","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"server_too_old","fix":"update_server","seen_ms":1798142400000,"server_version":"0.1.2"}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"server_too_new","fix":"update_app","seen_ms":1798142400000,"server_version":"0.9.0"}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"configuration","fix":"pair","seen_ms":1798142400000}}
+{"t":"env","item":{"id":"env-server","name":"Server","icon":"server","phase":"blocked","reason":"other","fix":"retry","seen_ms":1798142400000,"detail":"T3 answered: 418"}}
+{"t":"threads","env":"env-server","sync":"cached","first":true,"last":true,"items":[{"id":"thread-1","rev":1,"title":"Rotate the backups","project":"project-1","project_name":"Search","status":"ready","section":"active","updated_ms":1798142400000,"provider":"Claude","model":"Opus"}]}
+{"t":"retry","env":"env-server"}
+{"t":"retry"}
+{"t":"wake","why":"worn"}
+{"t":"wake","why":"network"}
+{"t":"wake","why":"resumed"}
+{"t":"env","item":{"id":"env-workstation","name":"Workstation","icon":"desktop","phase":"online","scopes":["orchestration:read"],"seen_ms":1798142400000,"server_version":"0.1.18"}}
+{"t":"threads","env":"env-workstation","sync":"live","first":true,"last":true,"items":[{"id":"thread-1","rev":2,"title":"Fix the indexing stall","project":"project-1","project_name":"Search","status":"ready","section":"active","updated_ms":1798142400000,"provider":"Claude","model":"Opus"}]}
+{"t":"view","env":"env-workstation","thread":"thread-1","state":"live"}
+{"t":"items","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[{"kind":"agent","id":"a1","at_ms":1798142400000,"text":"The last answer that was seen."},{"kind":"agent","id":"a2","at_ms":1798142401000,"text":"A new one."}]}
+{"t":"asks","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[]}
+{"t":"view","env":"env-workstation","thread":"thread-1","state":"gone","text":"This thread was deleted"}
+{"t":"thread_gone","env":"env-workstation","id":"thread-1"}
+{"t":"open","env":"env-workstation","thread":"thread-9"}
+{"t":"view","env":"env-workstation","thread":"thread-9","state":"failed","text":"T3 refused to open it"}
+{"t":"query","u":"run-00000000.4"}
+{"t":"ack","u":"run-00000000.4","state":"refused","reason":"never_seen"}
+{"t":"ack","u":"reserved.sent","state":"sent"}
+{"t":"ack","u":"reserved.recorded","state":"recorded"}
+{"t":"ack","u":"reserved.delivered","state":"delivered"}
+{"t":"ack","u":"reserved.unknown","state":"unknown","text":"The answer was lost"}
+{"t":"ack","u":"reserved.superseded","state":"superseded","text":"Already answered: declined"}
+{"t":"bye","reason":"stopping"}

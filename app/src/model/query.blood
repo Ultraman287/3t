@@ -1,0 +1,276 @@
+/// Read-only questions about the state. The interface decides what to draw from these and from State's fields.
+namespace threet.model
+
+pub fn Place.key(p: Place) -> Key { Key { env: p.env.clone(), id: p.row.id.clone() } }
+
+pub fn Place.is(p: Place, k: Key) -> bool { p.row.id == k.id && p.env == k.env }
+
+// Places
+
+pub fn State.pages(s: State) -> u64 { if s.laid_out { std.num.max(1, (s.entry_count() + SLOTS - 1) / SLOTS) } else { 1 } }
+
+/// The thread in a slot of the visible page. None for a group: nothing that sends can take one for a thread.
+pub fn State.slot(s: State, index: u64) -> Option<view Place> {
+    let .Some(.Thread { key }) = s.entry(index) else { return .None }
+    if s.place_of(key) is .Some(i) { s.places.get_view(i) } else { .None }
+}
+
+pub fn State.place_of(s: State, k: Key) -> Option<u64> { s.places.find_index({ p => p.is(k) }) }
+
+/// The thread is in its machine's current list.
+priv fn is_listed(s: State, k: Key) -> bool { if s.place_of(k) is .Some(i) { !s.places[i].gone } else { false } }
+
+/// The thread is there: listed, or open although no list has it, as an agent's.
+pub fn State.is_present(s: State, k: Key) -> bool {
+    if is_listed(s, k) { return true }
+    if s.open != .Some(k.clone()) || (s.view is .Gone) { return false }
+    if s.nav.tree.lineage is .Some(l) { l.row.is_some() } else { false }
+}
+
+// Machines
+
+pub fn State.env(s: State, id: str) -> Option<view Env> {
+    if s.envs.find_index({ e => e.id == id }) is .Some(i) { s.envs.get_view(i) } else { .None }
+}
+
+/// Its name, or its id if it has none.
+pub fn State.env_name(s: State, id: str) -> str {
+    if s.env(id) is .Some(e) { if !e.name.is_empty() { return e.name.clone() } }
+    id.clone()
+}
+
+/// What is shown of this machine is current: the core runs, the machine is online and its list is live.
+pub fn State.is_live(s: State, env: str) -> bool {
+    if s.core != .Ready { return false }
+    let online = if s.env(env) is .Some(e) { e.phase is .Online } else { false }
+    online && s.listings.any({ l => l.env == env && (l.sync is .Live) })
+}
+
+/// What stands between the person and their threads, worst first. `Fine` also when only some machines are away:
+/// their cards say so, and `away` counts them.
+pub enum Recovery {
+    Fine { away: u64 },
+    CoreStarting,
+    /// The core stopped and is started again. Cards show what was last known.
+    CoreRestarting { detail: str },
+    /// It cannot run: a broken installation.
+    CoreBroken { detail: str },
+    /// Nothing is paired yet.
+    Unpaired,
+    /// Machines are known, none has listed its threads yet.
+    Waiting,
+    /// No machine is live. The one named is the first that a person can do something about, else the first.
+    AllAway { env: str },
+}
+
+pub fn State.recovery(s: State) -> Recovery {
+    match s.core {
+        .Starting => { return .CoreStarting },
+        .Restarting => { return .CoreRestarting { detail: s.core_detail.clone() } },
+        .Broken => { return .CoreBroken { detail: s.core_detail.clone() } },
+        .Ready => {},
+    }
+    if !s.envs_known { return .CoreStarting }
+    if s.envs.is_empty() { return .Unpaired }
+    let away: u64 = 0
+    for e in s.envs { if !(e.phase is .Online | .Connecting | .Syncing) { away += 1 } }
+    if away < s.envs.len() { return if s.laid_out { .Fine { away } } else { .Waiting } }
+    let i = s.envs.find_index({ e => e.phase is .Blocked }) ?? s.envs.find_index({ e => !e.away_is_normal }) ?? 0
+    .AllAway { env: s.envs[i].id.clone() }
+}
+
+/// A button is held down for something: words are being recorded, or the bar confirms.
+pub fn State.is_held(s: State) -> bool {
+    if s.live() is .Some(u) { if u.phase is .Recording { return true } }
+    if s.sheet is .Some(sheet) { sheet.holding_ms.is_some() } else { false }
+}
+
+/// The pairing under way. A finished one stays in `pairing` until the next press.
+pub fn State.is_pairing(s: State) -> bool {
+    if s.pairing is .Some(p) { !(p.step is .Done | .Failed) } else { false }
+}
+
+// Writing
+
+/// Why nothing may be sent there from here, if so. An empty thread id asks about new threads on that machine.
+pub fn State.barred(s: State, k: Key) -> Option<Barred> {
+    if !s.writes { return .Some(.ReadOnly) }
+    let within = match s.reach {
+        .Listed => { if s.allow.is_empty() { return .Some(.ReadOnly) }; s.allow.contains(k) },
+        .All => true,
+        .These { ids } => ids.contains(if k.id.is_empty() { "new" } else { k.id }) || (!k.id.is_empty() && ids.contains("${k.env}/${k.id}")),
+    }
+    if s.open == .Some(k.clone()) && s.only_reads() { return .Some(.Provider) }
+    if !within { return .Some(.NotThis) }
+    // The core knows better than the start option, but it can only take away.
+    let said: Why = if k.id.is_empty() { if s.env(k.env) is .Some(e) { e.why } else { .Nothing } } else if s.row_of(k) is .Some(r) { r.why } else { .Nothing }
+    if said is .NotAllowed { return .Some(.NotThis) }
+    if said is .Scope { return .Some(.Scope) }
+    if s.env(k.env) is .Some(e) { if !e.scopes.is_empty() && !e.scopes.contains("orchestration:operate") { return .Some(.Scope) } }
+    .None
+}
+
+/// The run of a thread as its row has it. Empty when nothing runs.
+pub fn State.run_of(s: State, k: Key) -> str { if s.row_of(k) is .Some(r) { r.run.clone() } else { "" } }
+
+pub fn State.has_project(s: State, env: str, project: str) -> bool {
+    s.projects.any({ p => p.0 == env && p.1.any({ x => x.id == project }) })
+}
+
+/// An action of this kind on its way: about the same request, or the same run.
+pub fn State.is_under_way(s: State, target: Key, goal: Goal) -> bool {
+    s.utterances.any({ u => (u.phase is .Sending | .Recorded | .Unknown) && u.target == .Some(target.clone()) && match (u.goal, goal) {
+        (.Answer { ask: a, .. }, .Answer { ask: b, .. }) => a == b,
+        (.Stop { run: a }, .Stop { run: b }) => a == b,
+        (.Set { what: a, id: x }, .Set { what: b, id: y }) => a == b && x == y,
+        _ => false,
+    } })
+}
+
+/// What became of the last words sent to a thread.
+@derive(Copy, Eq)
+pub enum Fate {
+    Sending,
+    /// T3 stored them. Whether the agent has them is not known yet.
+    Stored,
+    /// They may or may not have arrived.
+    Unsure,
+    /// They are a draft again.
+    Refused,
+    Delivered,
+}
+
+pub fn State.fate(s: State, k: Key) -> Option<Fate> {
+    // What needs the wearer goes before what is well under way.
+    let of: Vec<Phase> = [u.phase for u in s.utterances if u.target == .Some(k.clone()) && (u.phase is .Sending | .Recorded | .Unknown) && !(u.goal is .Set { .. } | .Aside)]
+    if of.any({ p => p is .Unknown }) { return .Some(.Unsure) }
+    if s.draft_index(k).is_some() && s.refusals.any({ r => r.thread == k }) { return .Some(.Refused) }
+    if of.any({ p => p is .Sending }) { return .Some(.Sending) }
+    if !of.is_empty() { return .Some(.Stored) }
+    if s.lately.any({ l => l.thread == k }) { .Some(.Delivered) } else { .None }
+}
+
+// Attention
+
+/// Why a thread should be looked at, most pressing first.
+@derive(Copy, Eq)
+pub enum Attention { NeedsYou, Failed, Done, None }
+
+pub fn attention(r: ThreadRow) -> Attention {
+    // Put aside by its owner: it may wait, whatever it asks.
+    if r.section is .Snoozed | .Settled { return .None }
+    if r.needs_you > 0 || (r.status is .Approval | .Input | .Action | .Request) { return .NeedsYou }
+    if r.status is .Failed { return .Failed }
+    if r.unread && (r.status is .Ready) { return .Done }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct Tally {
+    threads: u64 = 0,
+    needs_you: u64 = 0,
+    failed: u64 = 0,
+    done: u64 = 0,
+    /// Preparing, working or waiting for its own subagents or tasks.
+    working: u64 = 0,
+    /// Needed the user when their machine was last heard. They are in none of the counts above but `threads`.
+    needed_you: u64 = 0,
+}
+
+priv fn Tally.add(mut t: Tally, r: ThreadRow, live: bool) {
+    t.threads += 1
+    if !live { if attention(r) == .NeedsYou { t.needed_you += 1 }; return }
+    match attention(r) { .NeedsYou => { t.needs_you += 1 }, .Failed => { t.failed += 1 }, .Done => { t.done += 1 }, .None => {} }
+    if r.status is .Preparing | .Working | .Waiting { t.working += 1 }
+}
+
+/// Counts threads on every machine. What an absent machine last said is counted apart: it may no longer be true.
+pub fn State.tally(s: State) -> Tally {
+    let t = Tally {}
+    for p in s.places { if !p.gone { t.add(p.row, s.is_live(p.env)) } }
+    t
+}
+
+// Groups
+
+pub struct Group {
+    id: str,
+    /// The name most recently given to it. Members may still carry an older one.
+    name: str,
+    icon: str,
+    members: Vec<Key>,
+    /// It has members on more than one machine: name the machine on each.
+    spans: bool,
+    tally: Tally,
+}
+
+/// The group with this id, over all machines. None if nobody is in it. Two groups may have the same name.
+pub fn State.group(s: State, id: str) -> Option<Group> {
+    if id.is_empty() { return .None }
+    let g = Group { id: id.clone(), name: "", icon: "", members: [], spans: false, tally: Tally {} }
+    let named_ms: i64 = -1
+    for p in s.places {
+        if p.gone || p.row.group != id { continue }
+        if !p.row.group_name.is_empty() && p.row.updated_ms > named_ms { g.name = p.row.group_name.clone(); named_ms = p.row.updated_ms }
+        if g.icon.is_empty() { g.icon = p.row.group_icon.clone() }
+        if !g.members.is_empty() && g.members[0].env != p.env { g.spans = true }
+        g.members.push(p.key())
+        g.tally.add(p.row, s.is_live(p.env))
+    }
+    if g.members.is_empty() { .None } else { .Some(g) }
+}
+
+// The open thread
+
+/// Where requests of the machine itself are kept.
+pub fn Key.machine(k: Key) -> Key { Key { env: k.env.clone(), id: "" } }
+
+/// Requests of a thread, or of a machine under an empty thread id. Known only for the open thread and for machines.
+pub fn State.asks_of(s: State, thread: Key) -> Vec<Ask> {
+    if s.asks.find_index({ a => a.thread == thread }) is .Some(i) { s.asks[i].items.clone() } else { [] }
+}
+
+/// What the reader of `thread` shows: its own requests, and those of its machine that grew out of it, such as a workflow's question.
+pub fn State.asks_shown(s: State, thread: Key) -> Vec<Ask> {
+    let out = s.asks_of(thread)
+    for a in s.asks_of(thread.machine()) { if a.owner == thread.id { out.push(a.clone()) } }
+    // A press on it is on its way: it takes no other.
+    for a in mut out { if (a.kind is .Queued) && is_answering(s, thread, a.id) { a.can_answer = false; a.why_text = "One moment" } }
+    out
+}
+
+/// The oldest request that waits at a machine and not in a thread, and how many there are. No card counts them.
+pub fn State.waiting_at_machines(s: State) -> Option<(Key, Ask, u64)> {
+    let first: Option<(Key, Ask)> = .None
+    let n: u64 = 0
+    for l in s.asks {
+        if !l.thread.id.is_empty() { continue }
+        for a in l.items {
+            if !(a.state is .Pending) { continue }
+            n += 1
+            if first.is_none() { first = .Some((l.thread.clone(), a.clone())) }
+        }
+    }
+    let .Some(f) = first else { return .None }
+    .Some((f.0.clone(), f.1.clone(), n))
+}
+
+pub fn State.asset(s: State, env: str, ref: str) -> Option<view AssetFile> {
+    if s.assets.find_index({ a => a.ref == ref && a.env == env }) is .Some(i) { s.assets.get_view(i) } else { .None }
+}
+
+// Words
+
+pub fn State.draft_index(s: State, thread: Key) -> Option<u64> { s.draft_in(thread, "") }
+
+/// For a new thread, `project` names where it would be.
+pub fn State.draft_in(s: State, thread: Key, project: str) -> Option<u64> { s.drafts.find_index({ d => d.thread == thread && d.project == project }) }
+
+pub fn Goal.project(g: Goal) -> str { match g { .Launch { project, .. } => project.clone(), .Aside => SIDE, _ => "" } }
+
+/// The utterance being spoken, transcribed or reviewed.
+pub fn State.live_index(s: State) -> Option<u64> { s.utterances.find_index({ u => u.phase is .Recording | .Transcribing | .Review }) }
+
+pub fn State.live(s: State) -> Option<view Utterance> {
+    if s.live_index() is .Some(i) { s.utterances.get_view(i) } else { .None }
+}

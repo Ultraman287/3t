@@ -1,0 +1,207 @@
+{
+ "type": "handoff-request",
+ "about": "An agent asks to move the thread to another machine. Not shown in the shell row.",
+ "shell": [],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 154,
+   "event": {
+    "id": "event-154",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-handoff-request",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": null,
+     "providerTurnId": null,
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "handoff_request",
+     "environmentId": "environment-desktop",
+     "label": "Desktop",
+     "projectId": "project-9",
+     "continuationPrompt": "Continue with the GPU run.",
+     "handoffStatus": "pending"
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "handoff-request.options",
+   "method": "threadHandoff.options",
+   "scope": [
+    "orchestration:read"
+   ],
+   "payload": {
+    "threadId": "thread-1"
+   }
+  },
+  {
+   "name": "handoff-request.accept",
+   "method": "threadHandoff.start",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "environmentId": "environment-desktop",
+    "projectId": "project-9",
+    "turnItemId": "item-handoff-request"
+   }
+  },
+  {
+   "name": "handoff-request.decline",
+   "method": "threadHandoff.cancel",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "turnItemId": "item-handoff-request"
+   },
+   "success": {}
+  }
+ ],
+ "outcomes": {
+  "accepted": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 155,
+     "event": {
+      "id": "event-155",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-handoff-request",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "handoff_request",
+       "environmentId": "environment-desktop",
+       "label": "Desktop",
+       "projectId": "project-9",
+       "continuationPrompt": "Continue with the GPU run.",
+       "handoffStatus": "accepted",
+       "acceptedEnvironmentId": "environment-desktop",
+       "acceptedLabel": "Desktop",
+       "acceptedHandoffId": "handoff-1"
+      }
+     }
+    }
+   ]
+  },
+  "declined": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 156,
+     "event": {
+      "id": "event-156",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-handoff-request",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "handoff_request",
+       "environmentId": "environment-desktop",
+       "label": "Desktop",
+       "projectId": "project-9",
+       "continuationPrompt": "Continue with the GPU run.",
+       "handoffStatus": "declined"
+      }
+     }
+    }
+   ]
+  },
+  "cancelled": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 157,
+     "event": {
+      "id": "event-157",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-handoff-request",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "handoff_request",
+       "environmentId": "environment-desktop",
+       "label": "Desktop",
+       "projectId": "project-9",
+       "continuationPrompt": "Continue with the GPU run.",
+       "handoffStatus": "cancelled"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "threadHandoff.start",
+   "error": {
+    "_tag": "ThreadHandoffError",
+    "reason": "refused",
+    "message": "This request to move the thread was already answered."
+   }
+  }
+ ]
+}

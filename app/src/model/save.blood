@@ -1,0 +1,150 @@
+/// What survives a restart, as JSON. The caller does the file I/O.
+///
+/// Version 2 names the machine of every thread. Version 1 had one server and did not, so what it saved comes back with an
+/// empty machine, and `name_machines` fills it in once the machines have said what they have.
+namespace threet.model
+
+@derive(std.Json)
+priv struct SavedKey { env: str, id: str }
+/// A thread, or with `group` a group.
+@derive(std.Json)
+priv struct SavedEntry { env: str = "", id: str = "", group: str = "" }
+@derive(std.Json)
+priv struct SavedDraft { thread: SavedKey, text: str, project: str = "", picture: str = "" }
+/// `what` is "" for a message, "queue", "launch", "answer", "brief", "stop" or "aside"; `of` the project, request or run. The group is
+/// the one a new thread joins.
+@derive(std.Json)
+priv struct SavedGoal { what: str = "", of: str = "", name: str = "", group: str = "", group_name: str = "", with: Vec<str> = [] }
+@derive(std.Json)
+priv struct SavedUtterance { id: str, target: Option<SavedKey>, text: str, left: bool, orphan: bool = false, goal: SavedGoal = SavedGoal {}, picture: str = "" }
+@derive(std.Json)
+priv struct Saved {
+    version: u64,
+    next_utterance: u64,
+    order: Vec<SavedKey>,
+    drafts: Vec<SavedDraft>,
+    utterances: Vec<SavedUtterance>,
+    head_pointing: bool,
+    /// What stands in the places. Absent in saves from before groups had cards: then `order` says it.
+    entries: Vec<SavedEntry> = [],
+    /// The group that is open.
+    group: str = "",
+}
+
+@derive(std.Json)
+priv struct Version { version: u64 }
+@derive(std.Json)
+priv struct DraftV1 { thread_id: str, text: str }
+@derive(std.Json)
+priv struct UtteranceV1 { id: str, target: Option<str>, text: str, left: bool }
+@derive(std.Json)
+priv struct SavedV1 {
+    next_utterance: u64,
+    order: Vec<str>,
+    drafts: Vec<DraftV1>,
+    utterances: Vec<UtteranceV1>,
+    head_pointing: bool,
+}
+
+priv fn SavedKey.of(k: Key) -> SavedKey { SavedKey { env: k.env.clone(), id: k.id.clone() } }
+priv fn SavedKey.key(k: SavedKey) -> Key { Key { env: k.env.clone(), id: k.id.clone() } }
+priv fn SavedGoal.of(g: Goal) -> SavedGoal {
+    match g {
+        .Message { queue } => SavedGoal { what: if queue { "queue" } else { "" } },
+        .Launch { project, name, group, group_name, with } => SavedGoal {
+            what: "launch", of: project.clone(), name: name.clone(), group: group.clone(), group_name: group_name.clone(),
+            with: if with is .Some(w) { [w.provider.clone(), w.model.clone(), w.effort_id.clone(), w.effort.clone(), w.name.clone()] } else { [] },
+        },
+        .Aside => SavedGoal { what: "aside" },
+        // Never saved.
+        .Set { .. } => SavedGoal {},
+        .Answer { ask, digest, brief, .. } => SavedGoal { what: if brief { "brief" } else { "answer" }, of: ask.clone(), name: digest.clone() },
+        .Stop { run } => SavedGoal { what: "stop", of: run.clone() },
+        // Never saved: it is over before there are words to keep.
+        .Find | .Field { .. } => SavedGoal {},
+    }
+}
+priv fn SavedGoal.goal(g: SavedGoal) -> Goal {
+    match g.what {
+        "launch" => .Launch { project: g.of.clone(), name: g.name.clone(), group: g.group.clone(), group_name: g.group_name.clone(), with: if g.with.len() == 5 { .Some(With { provider: g.with[0].clone(), model: g.with[1].clone(), effort_id: g.with[2].clone(), effort: g.with[3].clone(), name: g.with[4].clone() }) } else { .None } },
+        "aside" => .Aside,
+        "answer" | "brief" => .Answer { ask: g.of.clone(), digest: g.name.clone(), question: "", brief: g.what == "brief" },
+        "stop" => .Stop { run: g.of.clone() },
+        _ => .Message { queue: g.what == "queue" },
+    }
+}
+priv fn SavedEntry.of(e: Entry) -> SavedEntry {
+    match e { .Empty => SavedEntry {}, .Thread { key } => SavedEntry { env: key.env.clone(), id: key.id.clone() }, .Group { id } => SavedEntry { group: id.clone() } }
+}
+priv fn SavedEntry.entry(e: SavedEntry) -> Entry {
+    if !e.group.is_empty() { .Group { id: e.group.clone() } } else if e.id.is_empty() { .Empty } else { .Thread { key: Key { env: e.env.clone(), id: e.id.clone() } } }
+}
+priv fn unnamed(id: str) -> SavedKey { SavedKey { env: "", id: id.clone() } }
+
+/// Contains dictated text: keep the file private (mode 600), and write it by rename.
+pub fn State.save(s: State) -> str {
+    // Words said into an answer that has not been sent would come back without their question: they are saved as a draft.
+    let drafts = [SavedDraft { thread: SavedKey.of(d.thread), text: d.text.clone(), project: d.project.clone(), picture: d.picture.clone() } for d in s.drafts]
+    for sheet in [s.sheet.clone(), s.aside.clone()] {
+        if sheet is .Some(x) { if !x.said().is_empty() { drafts.push(SavedDraft { thread: SavedKey.of(x.thread), text: x.said() }) } }
+    }
+    std.json.encode(Saved {
+        version: 2,
+        next_utterance: s.next_utterance,
+        order: [SavedKey.of(p.key()) for p in s.places],
+        drafts,
+        utterances: [SavedUtterance {
+            id: u.id.clone(), target: if u.target is .Some(t) { .Some(SavedKey.of(t)) } else { .None }, text: u.text.clone(),
+            left: !(u.phase is .Review), orphan: u.orphan, goal: SavedGoal.of(u.goal), picture: u.picture.clone(),
+        } for u in s.utterances if (u.phase is .Review | .Sending | .Recorded | .Unknown) && !is_set(u.goal)],
+        head_pointing: s.pointer is .Head,
+        entries: [SavedEntry.of(e) for e in s.nav.entries],
+        group: if s.nav.group is .Some(g) { g.clone() } else { "" },
+    })
+}
+
+priv fn upgrade(move old: SavedV1) -> Saved {
+    Saved {
+        version: 2,
+        next_utterance: old.next_utterance,
+        order: [unnamed(id) for id in old.order],
+        drafts: [SavedDraft { thread: unnamed(d.thread_id), text: d.text.clone() } for d in old.drafts],
+        utterances: [SavedUtterance {
+            id: u.id.clone(), target: if u.target is .Some(t) { .Some(unnamed(t)) } else { .None }, text: u.text.clone(),
+            // The bridge that took it is gone, and the core never saw it: its "never seen" would prove nothing.
+            left: u.left, orphan: u.left,
+        } for u in old.utterances],
+        head_pointing: old.head_pointing,
+    }
+}
+
+/// The state after a restart, or None if `text` is not a save this version reads: then set the file aside,
+/// do not overwrite it. A send in progress comes back as Unknown.
+pub fn State.restore(text: str, session: str, allow: Vec<Key>, now_ms: i64) -> Option<State> {
+    let saved: Saved = try {
+        let v = std.json.decode<Version>(text)?.version
+        if v == 1 { upgrade(std.json.decode<SavedV1>(text)?) } else if v == 2 { std.json.decode<Saved>(text)? } else { return .None }
+    } catch { std.json.Bad { .. } => return .None }
+    let s = State.new(session, allow)
+    s.next_utterance = saved.next_utterance
+    s.places = [Place { env: k.env.clone(), row: awaited(k.id), gone: true } for k in saved.order]
+    s.has_order = !s.places.is_empty()
+    s.nav.entries = [e.entry() for e in saved.entries]
+    if !saved.group.is_empty() { s.nav.group = .Some(saved.group.clone()) }
+    for d in saved.drafts { add_draft(mut s, d.thread.key(), d.project, d.text, false); add_picture(mut s, d.thread.key(), d.project, d.picture) }
+    for u in saved.utterances {
+        let phase: Phase = if u.left { .Unknown } else { .Review }
+        // Every run has its own ids; one that left keeps the one it left with.
+        let id = u.id.clone()
+        if !u.left { id = "${s.session}.${s.next_utterance}"; s.next_utterance += 1 }
+        let target: Option<Key> = if u.target is .Some(t) { .Some(t.key()) } else { .None }
+        s.utterances.push(Utterance { id, target, text: u.text.clone(), phase, since_ms: now_ms, orphan: u.orphan, goal: u.goal.goal(), picture: u.picture.clone() })
+    }
+    if saved.head_pointing { s.pointer = .Head }
+    .Some(s)
+}
+
+/// Stands for a thread until its machine lists it. Never shown: its place is blank.
+priv fn awaited(id: str) -> ThreadRow {
+    ThreadRow { id: id.clone(), rev: 0, title: "", project: "", status: .Other, section: .Active, updated_ms: 0 }
+}

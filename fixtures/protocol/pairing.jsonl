@@ -1,0 +1,74 @@
+{"t":"hello","v":2,"run":"run-00000001","app":"fixture"}
+{"t":"welcome","v":2,"core":"core-0001","version":"0.0.0","t3_commit":"75f4e27f","writes":false,"features":["pairing","older","detail","assets","tailnet"]}
+{"t":"envs","items":[]}
+{"t":"pair","u":"p1","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p1","step":"checking"}
+{"t":"pairing","u":"p1","step":"reaching"}
+{"t":"pairing","u":"p1","step":"redeeming"}
+{"t":"pairing","u":"p1","step":"awaiting_approval","code":"4821"}
+{"t":"pairing","u":"p1","step":"saving"}
+{"t":"pairing","u":"p1","step":"done","env":"env-workstation","name":"Workstation"}
+{"t":"env","item":{"id":"env-workstation","name":"Workstation","icon":"desktop","phase":"connecting"}}
+{"t":"env","item":{"id":"env-workstation","name":"Workstation","icon":"desktop","phase":"syncing"}}
+{"t":"threads","env":"env-workstation","sync":"loading","first":true,"last":true,"items":[]}
+{"t":"env","item":{"id":"env-workstation","name":"Workstation","icon":"desktop","phase":"online","scopes":["orchestration:read"],"seen_ms":1798142400000,"server_version":"0.1.18"}}
+{"t":"threads","env":"env-workstation","sync":"live","first":true,"last":true,"items":[]}
+{"t":"pair","u":"p2","url":"http://192.0.2.10:3773/pair#EXAMPLE"}
+{"t":"pairing","u":"p2","step":"reaching","insecure":true}
+{"t":"pair_cancel","u":"p2"}
+{"t":"pairing","u":"p2","step":"failed","reason":"cancelled"}
+{"t":"pair","u":"p3","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p3","step":"checking"}
+{"t":"pairing","u":"p3","step":"failed","reason":"bad_link","text":"This is not a T3 pairing link"}
+{"t":"pair","u":"p4","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p4","step":"checking"}
+{"t":"pairing","u":"p4","step":"failed","reason":"used","text":"This link was already used"}
+{"t":"pair","u":"p5","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p5","step":"checking"}
+{"t":"pairing","u":"p5","step":"failed","reason":"expired","text":"This link has expired"}
+{"t":"pair","u":"p6","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p6","step":"checking"}
+{"t":"pairing","u":"p6","step":"failed","reason":"denied","text":"The owner refused this headset"}
+{"t":"pair","u":"p7","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p7","step":"checking"}
+{"t":"pairing","u":"p7","step":"failed","reason":"unreachable","text":"No answer from that address"}
+{"t":"pair","u":"p8","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p8","step":"checking"}
+{"t":"pairing","u":"p8","step":"failed","reason":"timeout","text":"That machine took too long"}
+{"t":"pair","u":"p9","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p9","step":"checking"}
+{"t":"pairing","u":"p9","step":"failed","reason":"server_too_old","text":"Update T3 on that machine"}
+{"t":"pair","u":"p10","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p10","step":"checking"}
+{"t":"pairing","u":"p10","step":"failed","reason":"server_too_new","text":"Update this app"}
+{"t":"pair","u":"p11","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p11","step":"checking"}
+{"t":"pairing","u":"p11","step":"failed","reason":"no_read_scope","text":"This link does not allow reading threads"}
+{"t":"pair","u":"p12","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p12","step":"checking"}
+{"t":"pairing","u":"p12","step":"failed","reason":"already_paired","text":"This machine is already paired"}
+{"t":"pair","u":"p13","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p13","step":"checking"}
+{"t":"pairing","u":"p13","step":"failed","reason":"cannot_store","text":"The login could not be saved"}
+{"t":"pair","u":"p14","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p14","step":"checking"}
+{"t":"pairing","u":"p14","step":"failed","reason":"busy","text":"Another pairing is under way"}
+{"t":"pair","u":"p15","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p15","step":"checking"}
+{"t":"pairing","u":"p15","step":"failed","reason":"other","text":"T3 answered: 500"}
+{"t":"pair","u":"p16","url":"https://t3.example/pair#EXAMPLE"}
+{"t":"pairing","u":"p16","step":"checking"}
+{"t":"pairing","u":"p16","step":"failed","reason":"needs_tailnet","text":"This address is only reachable through Tailscale, which is not connected here"}
+{"t":"forget","u":"f1","env":"env-workstation"}
+{"t":"env_gone","id":"env-workstation"}
+{"t":"ack","u":"f1","state":"recorded"}
+{"t":"tailnet","state":"off"}
+{"t":"tailnet_set","on":true}
+{"t":"tailnet","state":"starting"}
+{"t":"tailnet","state":"sign_in","url":"https://login.tailscale.com/a/EXAMPLE","qr":["101","010","101"]}
+{"t":"tailnet","state":"approve"}
+{"t":"tailnet","state":"on","name":"steam-frame.example.ts.net"}
+{"t":"tailnet","state":"failed","text":"Tailscale stopped"}
+{"t":"tailnet_set","on":false}
+{"t":"tailnet","state":"off"}
+{"t":"tailnet","state":"missing"}

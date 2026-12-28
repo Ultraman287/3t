@@ -1,0 +1,157 @@
+/// Steering threads. The helpers are those of model_tests.blood and sheet_tests.blood.
+namespace threet.model
+
+priv fn offered() -> Vec<ModelChoice> {
+    [
+        ModelChoice { provider: "a", model: "big", name: "Big", effort_id: "effort", effort: "medium", efforts: [choice("medium"), choice("high")] },
+        ModelChoice { provider: "a", model: "small", name: "Small" },
+    ]
+}
+
+/// Every Do, by what it does. Unlike `did` it takes more than one.
+priv fn ops(out: Vec<Effect>) -> str {
+    let all: Vec<str> = []
+    for e in out { if e is .Core { command: .Do { thread, op, .. } } {
+        all.push(match op {
+            .Settle { on: is } => "settle ${thread.id} $is",
+            .Snooze { until_ms } => "snooze ${thread.id} $until_ms",
+            .Visit => "visit ${thread.id}",
+            .Model { provider, model, options } => "model ${thread.id} $provider/$model ${std.text.join([o.value.clone() for o in options], ",")}",
+            .Aside { text } => "aside ${thread.id} $text",
+            .Answer { ask, option, .. } => "answer $ask $option",
+            .Launch { model, options, .. } => "launch [$model] ${std.text.join(["${o.id}=${o.value}" for o in options], ",")}",
+            _ => "other",
+        })
+    } }
+    std.text.join(all, "; ")
+}
+
+priv fn cues(out: Vec<Effect>) -> u64 {
+    let n: u64 = 0
+    for e in out { if e is .Haptic { pulse: .Cue } { n += 1 } }
+    n
+}
+
+/// Presses the choice of the open page that is called so.
+priv fn pick(mut s: State, label: str, at: i64) -> Vec<Effect> {
+    let .Some(i) = s.offers().find_index({ o => o.label == label }) else { return [.Haptic { pulse: .Refuse }] }
+    press(mut s, .Choice { index: i }, at)
+}
+
+priv fn does(mut s: State, move e: Event, at: i64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    s.step(e, at, mut out)
+    out
+}
+
+/// t0 open and idle on a machine that offers models.
+priv fn steered() -> State {
+    let s = reading([], "")
+    let _ = does(mut s, core_says(.Models { env: "e", items: offered() }), 1000)
+    let _ = does(mut s, one(ThreadRow { provider: "a", model: "big", effort: "medium", rev: 2, ..row("t0", 1000) }), 1000)
+    s
+}
+
+test "a new thread takes the project's model unless another one is chosen" {
+    for other in [false, true] {
+        let s = acting(1)
+        let out: Vec<Effect> = []
+        s.step(core_says(.Projects { env: "e", first: true, last: true, items: [Project { id: "p1", title: "One", provider: "a", model: "small" }] }), 1000, mut out)
+        s.step(core_says(.Models { env: "e", items: offered() }), 1000, mut out)
+        s.step(.NewThread, 2000, mut out)
+        let _ = press(mut s, .Choice { index: 0 }, 3000)
+        if other {
+            let _ = press(mut s, .Bar, 4000)
+            assert s.offers().len() == 2 && s.offers()[0].label == "Small" && s.offers()[0].picked
+            let _ = pick(mut s, "Big", 5000)
+            let _ = pick(mut s, "Label high", 6000)
+        }
+        assert s.sheet is .Some(Sheet { page: .Start { at: .Some(0), .. }, .. })
+        let _ = dictate(mut s, .Reader, "build it", 7000, mut out)
+        std.test.assert_eq("launch", ops(press(mut s, .Words, 12_000)), if other { "launch [big] effort=high" } else { "launch [] " })
+    }
+}
+
+test "the model of the open thread changes with two presses, and Back leads through the pages" {
+    let s = steered()
+    let _ = does(mut s, .More, 3000)
+    let _ = pick(mut s, "Model", 4000)
+    let _ = does(mut s, .Back, 5000)
+    assert s.sheet is .Some(Sheet { page: .More { .. }, .. })
+    let _ = pick(mut s, "Effort", 6000)
+    // What it has already is not sent again.
+    let same = s.clone()
+    assert ops(pick(mut same, "Label medium", 7000)) == "" && same.sheet.is_none()
+    assert ops(pick(mut s, "Label high", 7000)) == "model t0 a/big high" && s.sheet.is_none()
+}
+
+test "a settled thread leaves at once, and is taken up again only after T3 said that it went" {
+    let s = steered()
+    let _ = does(mut s, .More, 3000)
+    assert ops(pick(mut s, "Settle", 4000)) == "settle t0 true"
+    assert s.open.is_none() && !std.text.contains(page_ids(s), "t0") && s.can_undo()
+    let back = s.clone()
+    // Too early for T3, so only the card comes back.
+    assert ops(does(mut back, .Undo, 5000)) == "" && std.text.contains(page_ids(back), "t0") && !back.can_undo()
+    let went = ThreadRow { rev: 3, settled: true, section: .Settled, ..row("t0", 1000) }
+    let out = does(mut back, one(went), 5100)
+    for e in does(mut back, .Tick, 5200) { out.push(e.clone()) }
+    for e in does(mut back, .Tick, 5300) { out.push(e.clone()) }
+    std.test.assert_eq("taken up once", ops(out), "settle t0 false")
+    // T3 refuses: the card is there again.
+    let _ = does(mut s, ack(s.utterances[0].id, .Refused), 5000)
+    assert std.text.contains(page_ids(s), "t0") && !s.can_undo()
+}
+
+test "Later says when, by the time of day" {
+    let s = steered()
+    s.wall_ms = 1_000_000_000
+    let _ = does(mut s, .More, 3000)
+    let _ = pick(mut s, "Later", 4000)
+    assert ops(pick(mut s, "1 hour", 5000)) == "snooze t0 1003605000"
+    let _ = does(mut s, .Tick, 5000 + UNDO_MS)
+    assert !s.can_undo()
+}
+
+test "a queued message is taken out once, and its words stay as a draft" {
+    let waits = Ask { kind: .Queued, text: "and the tests", options: [choice("send"), choice("cancel")], confirm: .Press, ..approval("q", "d") }
+    let s = reading([waits], "r1")
+    assert ops(does(mut s, .Queue { ask: "q", option: "gone" }, 3000)) == ""
+    assert ops(does(mut s, .Queue { ask: "q", option: "cancel" }, 3000)) == "answer q cancel"
+    assert ops(does(mut s, .Queue { ask: "q", option: "cancel" }, 3500)) == "" && ops(does(mut s, .Queue { ask: "q", option: "send" }, 3600)) == ""
+    assert s.drafts.is_empty()
+    let _ = does(mut s, ack(s.utterances[0].id, .Recorded), 4000)
+    assert draft_of(s, "t0") == "and the tests" && s.utterances.is_empty()
+}
+
+test "T3's suggestion becomes words under review and sends nothing" {
+    let s = steered()
+    let _ = does(mut s, core_says(.View { thread: key("t0"), state: .Live, has_older: false, text: "", next: "Run the tests" }), 1100)
+    assert s.suggestion() == "Run the tests"
+    let out = does(mut s, .Suggest, 3000)
+    assert ops(out) == "" && s.suggestion() == "" && s.live() is .Some(u) && u.text == "Run the tests" && (u.phase is .Review)
+}
+
+test "a side chat is opened from its thread by words" {
+    let s = steered()
+    let out = does(mut s, .More, 3000)
+    let _ = pick(mut s, "Ask on the side", 4000)
+    let _ = dictate(mut s, .Reader, "why so", 5000, mut out)
+    assert ops(out) == "" && ops(press(mut s, .Words, 10_000)) == "aside t0 why so"
+}
+
+test "news are felt for other threads only, once, and seen threads are told to T3 once" {
+    let s = steered()
+    let working = ThreadRow { rev: 2, status: .Working, ..row("t1", 999) }
+    assert cues(does(mut s, one(working), 10_000)) == 0
+    let done = ThreadRow { rev: 3, unread: true, ..row("t1", 1001) }
+    assert cues(does(mut s, one(done.clone()), 11_000)) == 1 && s.news is .Some(n) && n.text == "title t1 is finished"
+    assert cues(does(mut s, one(ThreadRow { rev: 4, ..done }), 20_000)) == 0
+    let mine = ThreadRow { rev: 3, unread: true, ..row("t0", 1002) }
+    let out = does(mut s, one(mine), 21_000)
+    // It finished while it was read, so that is said when the reader closes.
+    for e in does(mut s, .Back, 22_000) { out.push(e.clone()) }
+    for e in does(mut s, .Tick, 22_100) { out.push(e.clone()) }
+    assert cues(out) == 0
+    std.test.assert_eq("seen", ops(out), "visit t0")
+}

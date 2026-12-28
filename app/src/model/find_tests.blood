@@ -1,0 +1,74 @@
+/// Looking for something never becomes a message, and the last sentence can be taken back.
+namespace threet.model
+
+priv fn looking() -> State {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    s.features.push("find")
+    s.step(.Search, 1000, mut out)
+    s
+}
+
+/// What is asked of the core after these words.
+priv fn speak(mut s: State, aim: Aim, words: str, now: i64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim }, now, mut out)
+    s.step(.TalkUp, now + 900, mut out)
+    if s.live() is .Some(u) { let id = u.id.clone(); s.step(.Heard { utterance_id: id, text: words.clone() }, now + 1200, mut out) }
+    out
+}
+
+test "what is looked for is never said to an agent" {
+    let s = looking()
+    assert s.is_finding()
+    // Also while a card is looked at.
+    let out = speak(mut s, .Slot { index: 0 }, "Find the thread about the retry loop.", 2000)
+    assert !out.any({ e => e is .Core { command: .Do { .. } } }) && s.live().is_none() && s.drafts.is_empty() && s.utterances.is_empty()
+    assert out.any({ e => e is .Core { command: .Find { text, .. } } && text == "retry loop" })
+    let u = (s.nav.find ?? Find {}).u
+    s.step(core_says(.Found { u: "older", items: [Hit { thread: key("a"), title: "A" }], waiting: 0, missed: [] }), 4000, mut out)
+    assert !(s.nav.find ?? Find {}).answered
+    s.step(core_says(.Found { u, items: [Hit { thread: key("b"), title: "B" }], waiting: 0, missed: [] }), 4000, mut out)
+    assert (s.nav.find ?? Find {}).hits.len() == 1
+    // Into the thread, back to what was found, back to the list.
+    s.step(.Go { thread: key("b"), mark: .None }, 5000, mut out)
+    assert s.open == .Some(key("b")) && !s.is_finding()
+    s.step(.Back, 6000, mut out)
+    assert s.is_finding() && (s.nav.find ?? Find {}).hits.len() == 1
+    s.step(.Back, 7000, mut out)
+    assert s.nav.find.is_none() && s.open.is_none() && stands_at(s) == "a b [g] f [h] n0"
+}
+
+test "letting go of a search leaves nothing behind" {
+    let s = looking()
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim: .Reader }, 2000, mut out)
+    s.step(.Cancel, 2500, mut out)
+    assert s.live().is_none() && s.is_finding()
+    s.step(.Cancel, 3000, mut out)
+    assert s.nav.find.is_none() && s.utterances.is_empty()
+}
+
+test "questions are looked up without their small talk" {
+    assert sought("Find the thread about Celery.") == "Celery"
+    assert sought("retry loop") == "retry loop"
+    assert sought("Search by voice") == "Search by voice"
+    assert sought("find") == "find"
+}
+
+test "the last sentence can be taken back" {
+    assert without_last("Look at session.ts first. Then run the tests.") == "Look at session.ts first."
+    assert without_last("Look at session.ts and v2.1 first") == ""
+    assert without_last("One.\nTwo") == "One."
+    // The lines that were looked at are no sentence of their own.
+    assert apart("Fix this. Then test it. (about src/a.ts, lines 1-2)") == ("Fix this. Then test it.", "(about src/a.ts, lines 1-2)")
+    assert apart("Fix it. (about src/a.ts) And test it.").1 == ""
+    assert without_last("Fix it. (about src/a.ts) And test it.") == "Fix it. (about src/a.ts)"
+    let s = grouped()
+    let _ = speak(mut s, .Slot { index: 0 }, "Fix the parser. Push it.", 2000)
+    let out: Vec<Effect> = []
+    s.step(.Prev, 4000, mut out)
+    assert s.live() is .Some(u) && u.text == "Fix the parser." && u.phase is .Review
+    s.step(.Prev, 5000, mut out)
+    assert s.live().is_none() && s.drafts.is_empty() && !out.any({ e => e is .Core { command: .Do { .. } } })
+}

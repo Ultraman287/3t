@@ -1,0 +1,7 @@
+# Other people's libraries, built without TSan, so it cannot see their locks.
+called_from_lib:libfontconfig.so
+called_from_lib:libglib-2.0.so
+called_from_lib:libpangoft2-1.0.so
+race:libfontconfig.so
+race:libglib-2.0.so
+race:libpangoft2-1.0.so

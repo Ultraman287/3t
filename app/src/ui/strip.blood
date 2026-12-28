@@ -1,0 +1,360 @@
+/// The strip: where your words go, what they are, and what became of them. Docked at the foot of the reader.
+/// `strip_for` decides what to say from the state alone; `draw_strip` says it.
+namespace threet.ui
+
+pub const STRIP_W: f32 = 34.0
+/// Tall enough for the longest dictation; only the box at its foot is drawn, the rest stays clear.
+pub const STRIP_H: f32 = 28.0
+pub const STRIP_PX_W: f32 = 1020.0
+pub const STRIP_PX_H: f32 = 840.0
+
+pub enum Strip {
+    None,
+    /// `what` says what is done with the words. `open`: the microphone gives sound; until then nobody should talk.
+    Listening { what: str, title: str, project: str, open: bool },
+    /// Recording, but the thread is not known yet.
+    ListeningOpen { open: bool },
+    WritingDown { title: str },
+    /// `how`: into the running turn or behind it. Empty when nothing runs.
+    Review { what: str, title: str, project: str, text: str, how: str, other: str, problem: str, picture: bool = false },
+    WhoFor { text: str },
+    Sending { text: str },
+    /// What a press on the reader does. It stays while there is something to do.
+    Offer { press: str },
+    Draft { text: str },
+    /// It came back. T3 certainly does not have it.
+    Refused { text: str },
+    /// The acknowledgement was lost and the server has not settled it.
+    Unsettled { text: str },
+    Say { good: bool, title: str, detail: str },
+}
+
+/// What the strip shows now. Pure. `mic_open`: sound is coming in.
+pub fn strip_for(s: threet.model.State, mic_open: bool) -> Strip {
+    if s.live() is .Some(u) {
+        if u.goal is .Find { return if u.phase is .Recording { .Listening { what: "Searching", title: "Say what you look for", project: "", open: mic_open } } else { .WritingDown { title: "What you look for" } } }
+        if u.goal is .Field { host, .. } {
+            return if u.phase is .Recording { .Listening { what: "Typing into the page, to no agent", title: host.clone(), project: "", open: mic_open } } else { .WritingDown { title: "The page:  $host" } }
+        }
+        let (title, project) = names(s, u)
+        return match u.phase {
+            .Recording => if u.target.is_none() { .ListeningOpen { open: mic_open } } else { .Listening { what: match u.goal { .Launch { .. } => "New thread in", .Aside => "Asking on the side of", .Answer { .. } => "Answering", _ => "Talking to" }, title: move title, project: if u.about.is_empty() { project } else { std.text.trim(u.about[1..u.about.len() - 1]) }, open: mic_open } }
+            .Transcribing => .WritingDown { title: move title }
+            _ => if u.target.is_none() { .WhoFor { text: u.text.clone() } } else {
+                let (how, other) = how_sent(s, u)
+                let what = match u.goal { .Launch { .. } => "Start a thread in", .Aside => "Ask on the side of", _ => if u.picture.is_empty() { "Send to" } else { "Send with a picture to" } }
+                .Review { what, title: move title, project: move project, text: if u.text.is_empty() { NO_WORDS } else { u.text.clone() }, how, other, problem: problem(s, u), picture: !u.picture.is_empty() }
+            }
+        }
+    }
+    // A sheet has a place of its own for what there is to say, and its bar must not be covered.
+    if s.sheet.is_some() { return .None }
+    if notice_strip(s.notice) is .Some(n) { return n }
+    for u in s.utterances {
+        if u.phase is .Sending && !(u.goal is .Set { .. }) {
+            let (title, _) = names(s, u)
+            return .Sending { text: match u.goal { .Answer { .. } => "Sending your answer", .Stop { .. } => "Asking T3 to stop the run", .Launch { .. } => "Starting a thread in $title", .Aside => "Opening a side chat", _ => "Sending to $title" } }
+        }
+    }
+    if s.open is .Some(open) {
+        for u in s.utterances {
+            if u.phase is .Unknown && u.target == .Some(open.clone()) { return .Unsettled { text: match u.goal { .Stop { .. } => "Stop the run", .Answer { .. } => if u.text.is_empty() { "Your answer to a request" } else { u.text.clone() }, _ => u.text.clone() } } }
+        }
+        let all = s.actions(open)
+        if s.draft_index(open) is .Some(i) { if all.len() == 1 {
+            return if s.refusals.any({ r => r.thread == open && r.project.is_empty() && s.drafts[i].text.starts_with(r.text) }) { .Refused { text: s.drafts[i].text.clone() } } else { .Draft { text: draft_words(s.drafts[i]) } }
+        } }
+        if !all.is_empty() { return .Offer { press: offer(all) } }
+    }
+    .None
+}
+
+priv fn draft_words(d: threet.model.Draft) -> str {
+    if d.picture.is_empty() { d.text.clone() } else if d.text.is_empty() { "A picture, and no words yet" } else { "With a picture: ${d.text}" }
+}
+
+/// In words, what SELECT on the reader leads to.
+priv fn offer(all: Vec<threet.model.Action>) -> str {
+    let answers = all.filter({ a => a is .Answer { .. } }).len()
+    let parts: Vec<str> = []
+    if answers > 0 { parts.push("Answer") }
+    if all.any({ a => a is .Draft }) { parts.push("Your draft") }
+    if all.any({ a => a is .Stop { .. } }) { parts.push(if parts.is_empty() { "Stop the run" } else { "Stop" }) }
+    if parts.is_empty() { "Take the question back" } else { std.text.join(parts, " / ") }
+}
+
+/// How a message meets a run that is under way, and what NEXT or PREV would make of it.
+priv fn how_sent(s: threet.model.State, u: threet.model.Utterance) -> (str, str) {
+    let .Message { queue } = u.goal else { return ("", "") }
+    let .Some(k) = u.target else { return ("", "") }
+    if s.run_of(k).is_empty() { return ("", "") }
+    if queue { ("It waits until the run is over.", "Join the run") } else { ("The agent is working. This joins its run.", "Wait for the end") }
+}
+
+/// The thread's title, and where it is: its project, and its machine if there are several.
+priv fn names(s: threet.model.State, u: threet.model.Utterance) -> (str, str) {
+    let .Some(k) = u.target else { return ("", "") }
+    if u.goal is .Launch { project, name, group, group_name, with } {
+        let chosen = if with.is_some() { with.clone() } else { s.usual(k.env, project) }
+        let into = if group.is_empty() { "" } else { "in the group ${one_line(s.group_name(group) ?? group_name.clone())}" }
+        return (name.clone(), facts([into, if s.envs.len() > 1 || group.is_empty() { s.env_name(k.env) } else { "" }, if chosen is .Some(w) { w.name.clone() } else { "" }]))
+    }
+    if s.place_of(k) is .Some(i) { return (s.places[i].row.title.clone(), place_name(s, s.places[i])) }
+    // An agent's thread, which no list has.
+    if s.row_of(k) is .Some(r) { return (r.title.clone(), r.project_name.clone()) }
+    ("a thread that is gone", "")
+}
+
+pub fn place_name(s: threet.model.State, p: threet.model.Place) -> str {
+    let machine = if s.envs.len() < 2 { "" } else { s.env_name(p.env) }
+    facts([p.row.project_name.clone(), machine])
+}
+
+/// Why a send did not happen, or cannot: shown under the text that is still waiting.
+priv fn problem(s: threet.model.State, u: threet.model.Utterance) -> str {
+    match s.notice {
+        .Offline => "Not sent: there is no connection. Your words are kept."
+        .Elsewhere => "Not sent: you were looking at something else. Look here to send."
+        .NotAllowed { why } => "Not sent. ${barred_words(why)}"
+        .Gone => "Not sent: this thread is gone."
+        _ => {
+            // Known before the press, so it is said before the press.
+            let .Some(k) = u.target.clone() else { return "" }
+            if s.barred(if u.goal is .Launch { .. } | .Aside { threet.model.Key { env: k.env.clone(), id: "" } } else { k }) is .Some(why) { barred_words(why) } else { "" }
+        }
+    }
+}
+
+/// Why nothing may be sent, and what would change that.
+pub fn barred_words(b: threet.model.Barred) -> str {
+    match b {
+        .ReadOnly => "The app was started for reading only."
+        .Scope => "This login may only read. Pair again with a link that allows sending."
+        .NotThis => "The app was started for other threads."
+        .Provider => "The provider made this agent, and takes no words for it."
+    }
+}
+
+pub fn notice_strip(n: threet.model.Notice) -> Option<Strip> {
+    let (good, title, detail) = match n {
+        .None => { return .None }
+        .WhoFor => (false, "Which thread?", "Look at a card first.")
+        .GroupFirst => (false, "Which thread?", "Open the group first, then look at one of its cards.")
+        .Say { title, text } => (false, title.clone(), text.clone())
+        .Offline => (false, "Not sent", "There is no connection. Your words are kept.")
+        .Elsewhere => (false, "Not sent", "You were looking at something else.")
+        .NotAllowed { why } => (false, "Not allowed here", barred_words(why))
+        .NoWords => (false, "This takes a choice, not words", "Look at one and pull the trigger.")
+        .Changed => (false, "The request has changed", "Read it again. Nothing was sent.")
+        .Over { text } => (false, "Nothing was sent", text.clone())
+        .Settled { good, title, detail } => (good, title.clone(), detail.clone())
+        .Gone => (false, "This thread is gone", "")
+        .Busy => (false, "One moment", "Still writing down your last words.")
+        .HeardNothing => (false, "Heard nothing", "Hold the grip while you talk.")
+        .VoiceFailed { reason } => (false, "Could not write that down", reason.clone())
+        .Dropped => (true, "Discarded", "")
+        .KeptAsDraft => (true, "Kept as a draft", "Open the thread to pick it up again.")
+        .Recorded => (true, "T3 has it", "The agent has not answered yet.")
+        .Delivered => (true, "The agent has it", "")
+        .Superseded { text } => (false, "Already settled", text.clone())
+        .Rejected { reason } => (false, "Not sent", "${sentence(reason)} Your words are kept as a draft.")
+        .MaybeSent => (false, "No answer yet", "It may have arrived. It will not be sent twice.")
+        .Told { level, machine, text, count } => {
+            let times = if count > 1 && !std.text.contains(text, "$count") { "  ($count)" } else { "" }
+            (level is .Info, if machine.is_empty() { "T3" } else { machine.clone() }, "$text$times")
+        }
+        .Strange { name } => (false, "This version does not know: $name", "")
+    }
+    .Some(.Say { good, title: title.clone(), detail: detail.clone() })
+}
+
+/// A number that changes exactly when the drawing would.
+pub fn Strip.key(s: Strip) -> u64 {
+    match s {
+        .None => 1
+        .ListeningOpen { open } => if open { 2 } else { 12 }
+        .Listening { what, title, project, open } => mixed(mixed(if open { 3 } else { 13 }, title, project), what, "")
+        .WritingDown { title } => mixed(4, title, "")
+        .Review { what, title, project, text, how, other, problem, .. } => mixed(mixed(mixed(5, title, project), text, problem), "$what$how", other)
+        .WhoFor { text } => mixed(6, text, "")
+        .Sending { text } => mixed(7, text, "")
+        .Offer { press } => mixed(14, press, "")
+        .Refused { text } => mixed(15, text, "")
+        .Draft { text } => mixed(8, text, "")
+        .Unsettled { text } => mixed(9, text, "")
+        .Say { good, title, detail } => mixed(if good { 10 } else { 11 }, title, detail)
+    }
+}
+
+pub fn mixed(seed: u64, a: str, b: str) -> u64 { std.hash.wyhash(b, std.hash.wyhash(a, seed)) }
+
+priv const EDGE: f32 = 24.0
+priv const BOX_W: f32 = 972.0
+priv const IN: f32 = 60.0
+priv const IN_W: f32 = 900.0
+/// Centre of the voice dot, from the box's left edge and top.
+pub const VOICE_X: f32 = 24.0 + 58.0
+pub const VOICE_Y: f32 = 62.0
+
+/// Draws the strip and returns the height of its box in pixels.
+pub fn draw_strip(p: threet.tx.Panel, s: Strip) -> f32 needs { threet.tx.Raw } {
+    match s {
+        .None => 0.0
+        .Listening { what, title, project, open } => {
+            let y = open_box(p, 158.0, if open { ACCENT } else { HAIRLINE })
+            let _ = p.text(IN + 76.0, y + 26.0, IN_W - 76.0, small(600), if open { ACCENT } else { SOFT }, if open { "Listening  \u{B7}  $what" } else { "Opening the microphone  \u{B7}  $what" })
+            let _ = p.text(IN + 76.0, y + 52.0, IN_W - 76.0, HEAD, INK, title)
+            hints(p, IN + 76.0, y + 104.0, "Release the grip to finish", "", "")
+            let _ = p.text(IN, y + 26.0, IN_W, threet.tx.Type { size: SMALL, weight: 500, align: .Right, lines: 1 }, FAINT, project)
+            158.0
+        }
+        .ListeningOpen { open } => {
+            let y = open_box(p, 158.0, if open { ACCENT } else { HAIRLINE })
+            let _ = p.text(IN + 76.0, y + 26.0, IN_W - 76.0, small(600), if open { ACCENT } else { SOFT }, if open { "Listening" } else { "Opening the microphone" })
+            let _ = p.text(IN + 76.0, y + 52.0, IN_W - 76.0, HEAD, INK, "Who is this for?")
+            hints(p, IN + 76.0, y + 104.0, "Keep talking. You choose the thread afterwards.", "", "")
+            158.0
+        }
+        .WritingDown { title } => {
+            let y = open_box(p, 122.0, HAIRLINE)
+            draw_working(p, IN, y + 38.0, INK)
+            let _ = p.text(IN + 44.0, y + 26.0, IN_W, small(600), SOFT, if title == "What you look for" { "Writing down" } else { "Writing down your words for" })
+            let _ = p.text(IN, y + 58.0, IN_W, HEAD, INK, title)
+            122.0
+        }
+        .Review { what, title, project, text, how, other, problem, picture } => {
+            let body = fit(text)
+            let th = threet.tx.measure(IN_W, body, text)
+            let cut = body.lines > 0
+            let extra = if problem.is_empty() && !cut { 0.0 } else { 42.0 }
+            let turn: f32 = if how.is_empty() { 0.0 } else { 52.0 }
+            let h = 26.0 + 26.0 + 42.0 + 14.0 + th + 26.0 + extra + turn + 94.0 + 26.0
+            let y = open_box(p, h, ACCENT)
+            let _ = p.text(IN, y + 26.0, IN_W, small(600), ACCENT, what)
+            let _ = p.text(IN, y + 26.0, IN_W, threet.tx.Type { size: SMALL, weight: 500, align: .Right, lines: 1 }, FAINT, project)
+            let _ = p.text(IN, y + 52.0, IN_W, HEAD, INK, title)
+            let _ = p.text(IN, y + 108.0, IN_W, body, INK, text)
+            if extra > 0.0 { let _ = p.text(IN, y + 108.0 + th + 20.0, IN_W, small(600), BAD, if problem.is_empty() { "Longer than fits here. All ${std.text.count(text, " ") + 1} words would be sent." } else { problem }) }
+            if turn > 0.0 {
+                let _ = p.text(IN, y + h - 165.0, 520.0, small(600), SOFT, how)
+                hints(p, IN + 540.0, y + h - 172.0, "D-pad right\u{1F}$other", "", "")
+            }
+            let spoken = text != NO_WORDS
+            hints(p, IN, y + h - 120.0, if spoken { "Grip\u{1F}Say more" } else { "Grip\u{1F}Say it" }, if spoken { "D-pad left\u{1F}Take back the last sentence" } else { "" }, "")
+            hints(p, IN, y + h - 68.0, if spoken { "Trigger\u{1F}Send" } else { "" }, "B / Y\u{1F}Keep as draft", if picture { "Stick click\u{1F}Without the picture" } else { "Stick click\u{1F}Discard" })
+            h
+        }
+        .WhoFor { text } => {
+            let body = fit(text)
+            let th = threet.tx.measure(IN_W, body, text)
+            let h = 26.0 + 42.0 + 10.0 + th + 26.0 + 42.0 + 26.0
+            let y = open_box(p, h, ACCENT)
+            let _ = p.text(IN, y + 26.0, IN_W, HEAD, ACCENT, "Who is this for?")
+            let _ = p.text(IN, y + 78.0, IN_W, body, INK, text)
+            hints(p, IN, y + h - 68.0, "Trigger\u{1F}The card you look at", "", "Stick click\u{1F}Discard")
+            h
+        }
+        .Sending { text } => {
+            let y = open_box(p, 80.0, HAIRLINE)
+            draw_working(p, IN, y + 40.0, INK)
+            let _ = p.text(IN + 44.0, y + 26.0, IN_W - 44.0, LINE, INK, text)
+            80.0
+        }
+        .Offer { press } => {
+            let y = open_box(p, 80.0, HAIRLINE)
+            hints(p, IN, y + 21.0, "Trigger\u{1F}$press", "Grip\u{1F}Talk to the agent", "")
+            80.0
+        }
+        .Refused { text } => {
+            let y = open_box(p, 164.0, HAIRLINE)
+            let _ = p.text(IN, y + 22.0, IN_W, small(600), BAD, "Not sent. T3 did not take it.")
+            let _ = p.text(IN, y + 50.0, IN_W, threet.tx.Type { size: 22.0, lines: 1 }, INK, std.text.replace_ascii_byte(text, 10, 32))
+            hints(p, IN, y + 100.0, "Trigger\u{1F}Look at it and send again", "", "")
+            164.0
+        }
+        .Draft { text } => {
+            let y = open_box(p, 164.0, HAIRLINE)
+            let _ = p.text(IN, y + 22.0, IN_W, small(600), SOFT, "Draft, not sent")
+            let _ = p.text(IN, y + 50.0, IN_W, threet.tx.Type { size: 22.0, lines: 1 }, INK, std.text.replace_ascii_byte(text, 10, 32))
+            hints(p, IN, y + 100.0, "Trigger\u{1F}Look here to review it", "", "")
+            164.0
+        }
+        .Unsettled { text } => {
+            let y = open_box(p, 164.0, HAIRLINE)
+            let _ = p.text(IN, y + 22.0, IN_W, small(600), BAD, "No answer about this. Check in the thread whether it arrived.")
+            let _ = p.text(IN, y + 50.0, IN_W, threet.tx.Type { size: 22.0, lines: 1 }, INK, std.text.replace_ascii_byte(text, 10, 32))
+            hints(p, IN, y + 100.0, "", "", "Stick click\u{1F}Put it away")
+            164.0
+        }
+        .Say { good, title, detail } => {
+            let h: f32 = if detail.is_empty() { 80.0 } else { 88.0 + threet.tx.measure(IN_W - 40.0, threet.tx.Type { size: 22.0, lines: 2 }, detail) }
+            let y = open_box(p, h, HAIRLINE)
+            if good {
+                draw_check(p, IN + 12.0, y + 40.0, GOOD)
+            } else {
+                p.rect(IN, y + 28.0, 24.0, 24.0, 6.0, BAD)
+                let _ = p.text(IN, y + 28.0, 24.0, threet.tx.Type { size: SMALL, weight: 800, align: .Center, lines: 1 }, SURFACE, "!")
+            }
+            let _ = p.text(IN + 40.0, y + 24.0, IN_W - 40.0, LINE, INK, title)
+            if !detail.is_empty() { let _ = p.text(IN + 40.0, y + 62.0, IN_W - 40.0, threet.tx.Type { size: 22.0, lines: 2 }, SOFT, detail) }
+            h
+        }
+    }
+}
+
+priv const HEAD: threet.tx.Type = threet.tx.Type { size: 30.0, weight: 650, font: .Sans, align: .Left, lines: 1 }
+priv const LINE: threet.tx.Type = threet.tx.Type { size: 24.0, weight: 600, font: .Sans, align: .Left, lines: 1 }
+
+/// In the place of the words, while there is only a picture.
+priv const NO_WORDS: str = "Hold the grip and say what the picture is about."
+priv const FIT_LINES: i32 = 20
+
+/// Everything that would be sent has to be on screen: long dictation gets smaller type before it could be cut.
+/// Laid out once where possible, because a two-minute transcript takes a millisecond or more.
+priv fn fit(text: str) -> threet.tx.Type needs { threet.tx.Raw } {
+    let normal = threet.tx.Type { size: 26.0 }
+    if text.len() < 1300 && threet.tx.measure(IN_W, normal, text) <= 560.0 { return normal }
+    let tight = threet.tx.Type { size: SMALL }
+    let line = threet.tx.measure(IN_W, tight, "x")
+    if threet.tx.measure(IN_W, tight, text) <= line * FIT_LINES.to_f32() + 1.0 { tight } else { threet.tx.Type { lines: FIT_LINES, ..tight } }
+}
+
+/// The box at the foot of the panel. Returns its top.
+priv fn open_box(p: threet.tx.Panel, h: f32, edge: u32) -> f32 needs { threet.tx.Raw } {
+    let y = STRIP_PX_H - EDGE - h
+    p.rect(EDGE, y, BOX_W, h, 20.0, RAISED)
+    p.stroke(EDGE, y, BOX_W, h, 20.0, if edge == ACCENT { 3.0 } else { 2.0 }, edge)
+    y
+}
+
+/// Up to three button hints in fixed columns: the button in a keycap, then what it does, split by U+001F.
+/// A hint without a button is plain text across the row.
+priv fn hints(p: threet.tx.Panel, x: f32, y: f32, first: str, second: str, third: str) needs { threet.tx.Raw } {
+    let at = x
+    if !first.is_empty() { at += hint(p, at, y, first) }
+    if !second.is_empty() { at += hint(p, at, y, second) }
+    if !third.is_empty() { let _ = hint(p, at, y, third) }
+}
+
+priv fn hint(p: threet.tx.Panel, x: f32, y: f32, s: str) -> f32 needs { threet.tx.Raw } {
+    let cut = std.text.find_byte_from(s, 0) { b => b == 31 } ?? s.len()
+    if cut == s.len() {
+        let _ = p.text(x, y + 5.0, 780.0, small(500), SOFT, s)
+        return 0.0
+    }
+    // The contract measures heights, not widths, so caps are sized for the few names they hold.
+    let cap = 30.0 + 10.5 * cut.to_i64().to_f32()
+    let does: str = s[cut + 1..]
+    p.stroke(x, y, cap, 38.0, 9.0, 2.0, FAINT)
+    let _ = p.text(x, y + 7.0, cap, threet.tx.Type { size: SMALL, weight: 600, align: .Center, lines: 1 }, INK, s[0..cut])
+    let _ = p.text(x + cap + 14.0, y + 7.0, 400.0, small(500), SOFT, does)
+    cap + 14.0 + 11.0 * does.len().to_i64().to_f32() + 40.0
+}
+
+/// Reasons come from T3, the core and web.c, some in lower case and without a full stop.
+priv fn sentence(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first = std.bytes.of_str(s)[0]
+    let head = if first >= 97 && first <= 122 { let k = (first - 97).to_u64(); "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k..k + 1]}${s[1..]}" } else { s.clone() }
+    if s.ends_with(".") || s.ends_with("!") || s.ends_with("?") { head } else { "$head." }
+}

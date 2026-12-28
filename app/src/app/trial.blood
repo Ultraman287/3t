@@ -1,0 +1,103 @@
+/// The cued gaze trial on screen. It records every frame, so that any later engine can be scored on the same look.
+namespace threet.app
+
+pub struct TrialRun {
+    priv t: threet.targeting.Trial
+    priv eye: threet.targeting.Engine
+    priv ui: threet.ui.Ui
+    priv trace: str
+    priv records: Vec<threet.targeting.Record>
+    priv rows: Vec<(str, str)>
+    pub done: bool
+}
+
+pub fn TrialRun.new(seed: u64, blocks: u32, bias: threet.targeting.Deg) -> TrialRun needs { threet.tx.Raw } fails { threet.tx.Error } {
+    let regions = threet.targeting.default_regions(false)
+    let trace = ""
+    threet.targeting.write_header(mut trace, regions, bias)
+    let t = threet.targeting.Trial.new(seed, regions, blocks)
+    let eye = threet.targeting.Engine.new(threet.targeting.Config {}, move regions)
+    eye.bias = bias
+    TrialRun { t: move t, eye: move eye, ui: threet.ui.Ui.new()?, trace, records: [], rows: [], done: false }
+}
+
+/// The dot goes dark this long before every cue, so that a cue at the centre can be told from the rest before it.
+priv const BLINK_NS: i64 = 150_000_000
+
+/// One frame. True once, in the frame the last cue is answered or the person ends it.
+pub fn TrialRun.frame(mut r: TrialRun, i: threet.tx.Input, state: threet.tx.State) -> bool needs { threet.tx.Raw } {
+    let press = i.was_pressed(threet.tx.SELECT)
+    let ended = false
+    // Unworn or behind a system menu: the cues wait.
+    if !r.done && state is .Focused {
+        // The engine sees exactly the frames the trace holds, so a replay gives the same answers.
+        let f = eye_frame(i, press)
+        let seen = r.eye.step(f.input())
+        r.trace_frame(f)
+        let was = r.t.phase
+        let lock: Option<threet.targeting.Lock> = if press { .Some(r.eye.lock(i.now_ns)) } else { .None }
+        if r.t.step(i.now_ns, seen, lock) is .Some(rec) { r.records.push(rec) }
+        if was == .Rest && r.t.phase == .Cued {
+            // The cue comes after this frame in the trace; the judge starts with the next one.
+            threet.targeting.write_event(mut r.trace, .Cue { now_ns: i.now_ns, index: r.t.next.to_u32(), cue: r.t.cue() })
+        }
+        if was == .Cued && r.t.phase == .Away { threet.targeting.write_event(mut r.trace, .Away { now_ns: i.now_ns }) }
+        ended = r.t.phase == .Finished || i.was_pressed(threet.tx.CANCEL)
+        if ended {
+            r.done = true
+            r.rows = r.summary()
+        }
+    }
+    if r.done {
+        r.ui.show_trial(.TrialResult { rows: r.rows.clone() }, threet.ui.TrialMarks { dot: .None, ring: .None }, -1)
+        return ended
+    }
+    let c = r.t.cue()
+    let marks = match r.t.phase {
+        .Rest => {
+            let left = r.t.until_ns - i.now_ns
+            threet.ui.TrialMarks { dot: if left > 0 && left < BLINK_NS { .None } else { .Some((0.0, 0.0)) }, ring: .None }
+        },
+        .Cued => threet.ui.TrialMarks { dot: .Some((c.dot.x, c.dot.y)), ring: .None },
+        .Away => threet.ui.TrialMarks { dot: .Some((c.dot.x, c.dot.y)), ring: .Some((c.away_dot.x, c.away_dot.y)) },
+        .Finished => threet.ui.TrialMarks { dot: .None, ring: .None },
+    }
+    // The highlight stays hidden: seeing it would change where people look.
+    r.ui.show_trial(.Trial { done: r.t.next.to_u32(), total: r.t.cues.len().to_u32() }, marks, -1)
+    false
+}
+
+priv fn TrialRun.trace_frame(mut r: TrialRun, f: threet.targeting.Frame) { threet.targeting.write_event(mut r.trace, .Frame { f }) }
+
+pub fn TrialRun.trace_text(r: TrialRun) -> str { r.trace.clone() }
+
+/// The pointing error to use from now on, or None after too few clean answers.
+pub fn TrialRun.new_bias(r: TrialRun) -> Option<threet.targeting.Deg> {
+    let .Some(more) = threet.targeting.measure_bias(r.records) else { return .None }
+    .Some(threet.targeting.Deg { x: std.num.clamp(r.eye.bias.x + more.x, -3.0f32, 3.0f32), y: std.num.clamp(r.eye.bias.y + more.y, -3.0f32, 3.0f32) })
+}
+
+pub fn TrialRun.summary(r: TrialRun) -> Vec<(str, str)> {
+    let wrong: u64 = 0
+    let asked: u64 = 0
+    let pressed: u64 = 0
+    let head: u64 = 0
+    let steady: Vec<f32> = []
+    for x in r.records {
+        if x.press_ns == 0 { continue }
+        pressed += 1
+        if x.wrong() { wrong += 1 }
+        if x.asked() && !(x.cue.kind is .Nothing) { asked += 1 }
+        if x.source is .Head { head += 1 }
+        if x.stable_ns != 0 && !(x.cue.kind is .Nothing) { steady.push(((x.stable_ns - x.cue_ns) / 1000).to_f32() / 1000.0) }
+    }
+    let rows: Vec<(str, str)> = [("Answered", "$pressed of ${r.t.cues.len()}"), ("Wrong card named", "$wrong"), ("Asked instead", "$asked")]
+    if head > 0 { rows.push(("Pointed with the head", "$head")) }
+    if steady.len() > 0 {
+        steady.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+        rows.push(("Cue to outline, median", "${steady[steady.len() / 2].to_i64()} ms"))
+        rows.push(("Cue to outline, p95", "${steady[steady.len() * 95 / 100].to_i64()} ms"))
+    }
+    if r.new_bias() is .Some(b) { rows.push(("Correction, right and up", "${std.text.fmt_f32_fixed(b.x, 1)}, ${std.text.fmt_f32_fixed(b.y, 1)} deg")) }
+    rows
+}

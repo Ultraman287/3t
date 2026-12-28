@@ -1,0 +1,70 @@
+{
+ "type": "attachment",
+ "about": "A picture sent with a message: reserve, POST the bytes to relativeUrl, then name the id.",
+ "shell": [],
+ "thread": [],
+ "answers": [
+  {
+   "name": "attachment.reserve",
+   "method": "attachments.createUploadUrl",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "image",
+    "name": "headset-view.png",
+    "mimeType": "image/png",
+    "sizeBytes": 48211
+   },
+   "success": {
+    "attachmentId": "attachment-shot-1",
+    "relativeUrl": "/api/attachments/upload/PAYLOAD.SIGNATURE",
+    "expiresAt": 1798142400000
+   }
+  },
+  {
+   "name": "attachment.send",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-attachment.send",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-attachment.send",
+    "attachments": [
+     {
+      "type": "image",
+      "id": "attachment-shot-1",
+      "name": "headset-view.png",
+      "mimeType": "image/png",
+      "sizeBytes": 48211
+     }
+    ],
+    "text": "This is what I see.",
+    "deliveryIntent": "auto",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "attachment.discard",
+   "method": "attachments.delete",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "attachmentId": "attachment-shot-1"
+   }
+  }
+ ],
+ "outcomes": {},
+ "refusals": []
+}

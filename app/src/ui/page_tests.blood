@@ -1,0 +1,6 @@
+namespace threet.ui
+
+test "links become cards: named, once each, public, and not out of code" {
+    let l = links_in("See [the guide](https://example.com/a_(b)), then https://iana.org/domains. Again https://iana.org/domains!\n```\nhttps://code.example.com/\n```\nand http://localhost:3000/ or http://192.168.1.4/")
+    std.test.assert_eq("links", std.text.join(["${x.label}|${x.url}" for x in l], " "), "the guide|https://example.com/a_(b) iana.org/domains|https://iana.org/domains")
+}

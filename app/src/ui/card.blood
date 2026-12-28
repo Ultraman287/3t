@@ -1,0 +1,151 @@
+/// One card: status, title, what last happened, where. In an open group its name stands over both columns.
+/// `tiles` decides what the page shows, from the state alone; `draw_card` draws one. The outline is a separate panel.
+namespace threet.ui
+
+pub const CARD_PX_W: f32 = 510.0
+pub const CARD_PX_H: f32 = 330.0
+/// The gap between two rows, which holds a group's tab. Part of the card's panel, not of what can be aimed at.
+pub const TAB_PX: f32 = 60.0
+pub const TAB_H: f32 = 2.0
+priv const PAD: f32 = 28.0
+
+/// All that one card shows. Two equal tiles look the same.
+pub struct Tile {
+    mood: Mood
+    word: str
+    live: bool
+    /// How long it has worked, or how long ago it changed.
+    age: str
+    title: str
+    line: str
+    /// The line says what went wrong.
+    trouble: bool
+    place: str
+    /// Named only when threads of several machines are on show, or this one is not live.
+    machine: str
+    open: bool
+    draft: bool
+    fate: Option<threet.model.Fate>
+    /// The name of the open group, over the first card of each column.
+    tab: Option<Tab>
+}
+
+/// A group's heading. It speaks for all members, also those on other pages.
+/// `live` is false when no member is: then it says what was last known.
+pub struct Tab { name: str, count: u64, mood: Mood, word: str, live: bool }
+
+/// The visible page, one entry per slot. None where nothing stands.
+pub fn tiles(s: threet.model.State, now_ms: i64) -> Vec<Option<Tile>> {
+    let out: Vec<Option<Tile>> = []
+    // A name helps only where threads of more than one machine stand side by side.
+    let several = s.places.any({ p => !p.gone && p.env != s.places[0].env })
+    for i in 0..SLOTS {
+        let .Some(p) = s.slot(i) else { out.push(.None); continue }
+        if p.gone { out.push(.None); continue }
+        out.push(.Some(tile(s, p, i, several, now_ms)))
+    }
+    out
+}
+
+priv fn tile(s: threet.model.State, p: threet.model.Place, slot: u64, several: bool, now_ms: i64) -> Tile {
+    let r: view threet.model.ThreadRow = p.row
+    let mood = mood_of(r.status, r.unread)
+    let live = s.is_live(p.env)
+    let (line, trouble) = if (mood is .NeedsYou) && !r.waiter_title.is_empty() { (waiter_line(r), false) } else { line_of(r, now_ms) }
+    // It joined a group, or left the open one, and stays where it was until the page turns.
+    let moved = if s.nav.group is .Some(g) { r.group != g } else { !r.group.is_empty() }
+    let place = if moved { if r.group.is_empty() { "In no group now" } else { "Now in ${group_title(s, r.group)}" } } else { r.project_name.clone() }
+    // While the core restarts nothing is live, yet the last word on a machine may still be "online": then only its name is true.
+    let machine = if !several && live || s.envs.len() < 2 { "" } else if live { s.env_name(p.env) } else if s.env(p.env) is .Some(e) && !(e.phase is .Online) { "${s.env_name(p.env)}, ${env_word(e)}" } else { s.env_name(p.env) }
+    Tile {
+        mood, word: if r.agents > 0 && !(mood is .NeedsYou) { facts([row_word(r), count_of(r.agents, "agent")]) } else { row_word(r) }, live,
+        age: if (mood is .Busy) && r.run_since_ms > 0 { age(now_ms, r.run_since_ms) } else { age(now_ms, r.updated_ms) },
+        title: one_line(r.title), line, trouble, place, machine,
+        open: s.open == .Some(p.key()), draft: s.draft_index(p.key()).is_some(), fate: s.fate(p.key()),
+        // Slots 0 and 3 are the tops of the two columns.
+        tab: if slot % 3 != 0 { .None } else if s.nav.group.clone() is .Some(g) { tab(s, g, slot > 0) } else { .None },
+    }
+}
+
+/// Why it stopped, if it did; else the last words.
+priv fn line_of(r: threet.model.ThreadRow, now_ms: i64) -> (str, bool) {
+    if (r.status is .Limited) && r.limit_reset_ms > now_ms { return ("Goes on in ${age(r.limit_reset_ms, now_ms)}", false) }
+    if (r.status is .Failed | .Limited) && !r.error.is_empty() { return (one_line(r.error), true) }
+    if !(r.status is .Other) && !r.reason.is_empty() { return (one_line(r.reason), false) }
+    (one_line(r.preview), false)
+}
+
+priv fn tab(s: threet.model.State, id: str, again: bool) -> Option<Tab> {
+    let .Some(g) = s.group(id) else { return .None }
+    let best: u32 = 99
+    let waiting: u64 = 0
+    let t = Tab { name: if g.name.is_empty() { "Group" } else { one_line(g.name) }, count: g.members.len(), mood: .Quiet, word: "", live: g.members.any({ m => s.is_live(m.env) }) }
+    for p in s.places {
+        // An absent member may have been answered long ago; one put aside by its owner may wait.
+        if p.gone || p.row.group != id || (t.live && !s.is_live(p.env)) || (p.row.section is .Snoozed | .Settled) { continue }
+        let u = urgency(p.row.status, p.row.unread)
+        if u == 0 { waiting += 1 }
+        if u < best { best = u; t.mood = mood_of(p.row.status, p.row.unread); t.word = row_word(p.row) }
+    }
+    if waiting > 1 { t.word = "$waiting need you" }
+    if again { t.mood = .Quiet; t.word = "" }
+    .Some(t)
+}
+
+pub fn Tile.key(t: Tile) -> u64 {
+    let flags: u64 = (if t.live { 1 } else { 0 }) + (if t.open { 2 } else { 0 }) + (if t.draft { 4 } else { 0 }) + (if t.trouble { 16 } else { 0 })
+    let k = mixed(mixed(mixed(mixed(1000 + flags, t.word, t.age), t.title, t.line), t.place, t.machine), if t.mood is .Done { "+" } else { "" }, "")
+    if t.fate is .Some(f) { k = mixed(k, fate_word(f), "") }
+    if t.tab is .Some(g) { mixed(k, g.name, "${g.count} ${g.word} ${g.live}") } else { k }
+}
+
+/// The card's own area begins `TAB_PX` below the top of its panel.
+pub fn draw_card(p: threet.tx.Panel, t: Tile) needs { threet.tx.Raw } {
+    let w = CARD_PX_W - 2.0 * PAD
+    let top = TAB_PX
+    if t.tab is .Some(g) { draw_tab(p, g) }
+    p.rect(0.0, top, CARD_PX_W, CARD_PX_H, 22.0, if t.open { RAISED } else { SURFACE })
+    draw_status(p, PAD, top + 42.0, t.mood, t.word, t.live)
+    let _ = p.text(PAD + 240.0, top + 29.0, w - 240.0, threet.tx.Type { size: SMALL, align: .Right, lines: 1 }, FAINT, t.age)
+    let title = p.text(PAD, top + 78.0, w, threet.tx.Type { size: 28.0, weight: 600, lines: 2 }, if t.live { INK } else { SOFT }, t.title)
+    // The last words take what the title leaves above the foot.
+    let y = top + 78.0 + title + 8.0
+    let foot = top + CARD_PX_H - PAD - 24.0
+    let lines = std.num.clamp(((foot - 8.0 - y) / 27.5).to_i32(), 1, 4)
+    let _ = p.text(PAD, y, w, threet.tx.Type { size: 22.0, lines }, if t.trouble && t.live { BAD } else if t.live { SOFT } else { FAINT }, t.line)
+    // What became of one's own words goes before the rest.
+    let right = if t.fate is .Some(f) { fate_word(f) } else if t.open { "In reader" } else if t.draft { "Draft kept" } else { t.machine.clone() }
+    let loud = t.open || t.draft || t.fate.is_some()
+    let ink = if t.fate is .Some(.Unsure) || t.fate is .Some(.Refused) { BAD } else if t.open || t.fate.is_some() { INK } else if t.draft { SOFT } else { FAINT }
+    let _ = p.text(PAD, foot, if right.is_empty() { w } else { w / 2.0 - 10.0 }, small(500), FAINT, t.place)
+    let _ = p.text(PAD + w / 2.0 - 40.0, foot, w / 2.0 + 40.0, threet.tx.Type { size: SMALL, weight: if loud { 600 } else { 500 }, align: .Right, lines: 1 }, ink, right)
+}
+
+priv fn fate_word(f: threet.model.Fate) -> str {
+    match f { .Sending => "Sending", .Stored => "T3 has your words", .Unsure => "Did it arrive?", .Refused => "Not sent", .Delivered => "Delivered" }
+}
+
+/// Name and size on the left; the most urgent member's state on the right, unless there is nothing to say.
+priv fn draw_tab(p: threet.tx.Panel, g: Tab) needs { threet.tx.Raw } {
+    let loud = !(g.mood is .Quiet | .Away)
+    let _ = p.text(PAD, 22.0, if loud { 240.0 } else { 440.0 }, threet.tx.Type { size: 21.0, weight: 650, lines: 1 }, INK, "${g.name}  \u{B7}  ${g.count}")
+    if loud {
+        let _ = p.text(PAD + 250.0, 23.0, CARD_PX_W - 2.0 * PAD - 250.0, threet.tx.Type { size: SMALL, weight: 600, align: .Right, lines: 1 },
+            if !g.live { FAINT } else { match g.mood { .NeedsYou => ACCENT, .Failed | .Limited => BAD, .Done => GOOD, _ => SOFT } }, g.word)
+    }
+}
+
+/// How a machine that is not live is spoken of. Being away is normal for some, and then no fault.
+pub fn env_word(e: threet.model.Env) -> str {
+    match e.phase {
+        .Online => "online"
+        .Connecting => "connecting"
+        .Syncing => "loading"
+        .Reconnecting => if e.reason is .ApprovalPending { "waits for approval" } else if e.away_is_normal { "away" } else { "reconnecting" }
+        .Offline => if e.reason is .HeadsetOffline { "no network" } else if e.away_is_normal { "away" } else { "not reachable" }
+        .Blocked => match e.reason { .ServerTooOld | .ServerTooNew => "needs an update", .Other => "stopped", _ => "signed out" }
+    }
+}
+
+/// Card and title text is one paragraph: line breaks become spaces.
+pub fn one_line(s: str) -> str { std.text.replace_ascii_byte(s, 10, 32) }

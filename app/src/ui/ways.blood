@@ -1,0 +1,292 @@
+/// The easier ways in, beside the keys: T3's QR code seen through the headset, and Tailscale. Pure, as entry.blood is;
+/// `Ui` runs the scanner (shim/qr.c) while the scan page is on show and nowhere else.
+namespace threet.ui
+
+// The link
+
+/// What a code names, taken apart. Nothing in it can hide: the link is built again from what was shown.
+pub struct Scanned { address: str, secure: bool, code: str }
+
+/// From T3's pairing link in any of its forms: `<address>/pair#token=`, the same behind T3's hosted app (`?host=`), or
+/// wrapped for T3's own apps (`t3code://pair?pairingUrl=`). Codes are everywhere, so all else is None.
+pub fn scanned_link(text: str) -> Option<Scanned> {
+    let t = std.text.trim(text)
+    if let_in(t, "pair") is .Some(query) { t = param(query, "pairingUrl")? }
+    if t.len() > 2048 || !is_plain(t) { return .None }
+    let hash = std.text.find_byte_from(t, 0) { b => b == 35 } ?? t.len()
+    let before = t[0..hash].clone()
+    let mark = std.text.find_byte_from(before, 0) { b => b == 63 } ?? before.len()
+    let query = if mark < before.len() { before[mark + 1..before.len()].clone() } else { "" }
+    let code = param(if hash < t.len() { t[hash + 1..t.len()].clone() } else { "" }, "token") ?? param(query, "token")?
+    if code.len() < 6 || code.len() > 64 || !is_made_of(code, "-_") { return .None }
+    let (secure, address, path) = origin(before[0..mark].clone())?
+    if path != "/pair" && path != "/pair/" { return .None }
+    if param(query, "host") is .Some(host) {
+        let (s, a, p) = origin(host)?
+        if !(p.is_empty() || p == "/") { return .None }
+        return .Some(Scanned { address: a, secure: s, code })
+    }
+    .Some(Scanned { address, secure, code })
+}
+
+/// The part behind `t3code://NAME?`, also for T3's other builds, such as `t3code-nightly:`.
+priv fn let_in(t: str, name: str) -> Option<str> {
+    if !std.text.starts_with(t, "t3code") { return .None }
+    let at = std.text.find_byte_from(t, 0) { b => b == 58 }?
+    let build = t[6..at].clone()
+    if !(build.is_empty() || (std.text.starts_with(build, "-") && is_made_of(build, "-"))) { return .None }
+    let rest = t[at + 1..t.len()].clone()
+    let head = "//$name?"
+    if std.text.starts_with(rest, head) { .Some(rest[head.len()..rest.len()].clone()) } else { .None }
+}
+
+/// Scheme, host with port, and path. A name and password before the host would make it look like another one.
+priv fn origin(url: str) -> Option<(bool, str, str)> {
+    let secure = std.text.starts_with(url, "https://")
+    if !secure && !std.text.starts_with(url, "http://") { return .None }
+    let rest = url[(if secure { 8u64 } else { 7 })..url.len()].clone()
+    let end = std.text.find_byte_from(rest, 0) { b => b == 47 } ?? rest.len()
+    let host = rest[0..end].clone()
+    if host.is_empty() || host.len() > ADDRESS_MAX || !is_made_of(host, ".:-[]") { return .None }
+    // Typed addresses without a port get T3's own. This one meant the web's.
+    let bare = if std.text.starts_with(host, "[") { std.text.ends_with(host, "]") } else { !std.text.contains(host, ":") }
+    if !secure && bare { host = "$host:80" }
+    .Some((secure, host, rest[end..rest.len()].clone()))
+}
+
+/// The value of `name` in `a=b&c=d`, with its %XX read.
+priv fn param(query: str, name: str) -> Option<str> {
+    for part in std.text.split(query, "&") {
+        let head = "$name="
+        if std.text.starts_with(part, head) { return unescaped(part[head.len()..part.len()].clone()) }
+    }
+    .None
+}
+
+/// ASCII from the exclamation mark to the tilde, in order.
+priv const PRINTED: str = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+/// None for anything escaped that is not printed ASCII: a link has no use for it.
+priv fn unescaped(s: str) -> Option<str> {
+    let bytes: [u8] = s
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_byte_from(s, from) { b => b == 37 } ?? s.len()
+        out.push(s[from..at])
+        if at == s.len() { return .Some(out) }
+        if at + 2 >= s.len() { return .None }
+        let v = hex_digit(bytes[at + 1])? * 16 + hex_digit(bytes[at + 2])?
+        if v < 33 || v > 126 { return .None }
+        out.push(PRINTED[v - 33..v - 32])
+        from = at + 3
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    let v = b.to_u64()
+    if v >= 48 && v <= 57 { .Some(v - 48) } else if v >= 65 && v <= 70 { .Some(v - 55) } else if v >= 97 && v <= 102 { .Some(v - 87) } else { .None }
+}
+
+/// Only printed ASCII, and no backslash, which some readers take for a slash.
+priv fn is_plain(s: str) -> bool { std.text.find_byte_from(s, 0) { b => b < 33 || b > 126 || b == 92 } is .None }
+
+/// Letters, digits and these.
+priv fn is_made_of(s: str, others: str) -> bool {
+    std.text.find_byte_from(s, 0) { b =>
+        !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (std.text.find_byte_from(others, 0) { o => o == b } is .Some(_)))
+    } is .None
+}
+
+/// The computer's own address for itself, from where we are the headset's. The same address has many spellings (2130706433, 0x7f.1,
+/// [::ffff:7f00:1]), so every number that is not written the plain way counts too: no machine gives itself out like that.
+priv fn is_loopback(address: str) -> bool {
+    if std.text.starts_with(address, "[") {
+        // Every address that can be reached begins with a group that is not zero. IPv4 inside IPv6 does not.
+        let first = address[1..(std.text.find_byte_from(address, 1) { b => b == 58 } ?? address.len())].clone()
+        return std.text.find_byte_from(first, 0) { b => b != 48 } is .None
+    }
+    let host = std.text.ascii_lower_str(address[0..(std.text.find_byte_from(address, 0) { b => b == 58 } ?? address.len())].clone())
+    if std.text.ends_with(host, ".") { host = host[0..host.len() - 1].clone() }
+    let parts = std.text.split(host, ".")
+    let last = parts[parts.len() - 1].clone()
+    if last == "localhost" || last.is_empty() { return true }
+    // A name ends in a word. What ends in a number is read as an address.
+    if !(is_digits(last) || std.text.starts_with(last, "0x")) { return false }
+    parts.len() != 4 || parts[0] == "0" || parts[0] == "127" || !parts.all({ p => is_digits(p) && p.len() <= 3 && (p.len() == 1 || !std.text.starts_with(p, "0")) })
+}
+
+priv fn is_digits(s: str) -> bool { !s.is_empty() && std.text.find_byte_from(s, 0) { b => b < 48 || b > 57 } is .None }
+
+/// Whether the page has room for the whole address. Its end says whose it is, so what is cut off could be anybody's.
+priv fn Entry.is_shown_whole(e: Entry) -> bool { e.base().len() <= 56 }
+
+/// The addresses that core/src/tailnet.ts sends through Tailscale.
+pub fn is_tailnet(address: str) -> bool {
+    if std.text.starts_with(address, "[fd7a:115c:a1e0:") { return true }
+    let host = address[0..(std.text.find_byte_from(address, 0) { b => b == 58 } ?? address.len())].clone()
+    if std.text.ends_with(host, ".ts.net") { return true }
+    let parts = std.text.split(host, ".")
+    if parts.len() != 4 || parts[0] != "100" { return false }
+    let second = parts[1].clone()
+    if second.len() > 3 || !is_made_of(second, "") { return false }
+    // Three digits or two; compared as text of one length.
+    let n = if second.len() == 2 { "0$second" } else { second }
+    n.len() == 3 && n >= "064" && n <= "127"
+}
+
+// The pages
+
+/// What Tailscale offers to press.
+priv fn tail_runs(t: threet.model.Tailnet) -> bool { !(t.state is .Off | .Missing) }
+
+/// Why the address found cannot be reached now, and whether Tailscale is what is missing.
+pub fn Entry.is_blocked(e: Entry) -> bool { is_loopback(e.address) || !e.is_shown_whole() || e.needs_tail() }
+pub fn Entry.needs_tail(e: Entry) -> bool { is_tailnet(e.address) && !(e.tail.state is .On | .Missing) }
+
+priv fn key_cap(move act: Act, label: str, col: u32, row: u32, cols: u32) -> KeyCap { KeyCap { act, label: label.clone(), col, row, cols } }
+
+pub fn Entry.way_keys(e: Entry) -> Vec<KeyCap> {
+    let out: Vec<KeyCap> = []
+    match e.page {
+        .Ways => {
+            out.push(key_cap(.Turn { to: .Scan }, "Scan the code", 0, 0, 8))
+            out.push(key_cap(.Turn { to: .Digits }, "Type the address", 0, 1, 8))
+            if !(e.tail.state is .Missing) { out.push(key_cap(.Turn { to: .Tail }, "Tailscale: ${tail_word(e.tail)}", 0, 2, 8)) }
+            out.push(key_cap(.Close, "Close", 4, 4, 2))
+        }
+        .Scan => {
+            out.push(key_cap(.Turn { to: .Digits }, "Type instead", 0, 4, 2))
+            out.push(key_cap(.Close, "Close", 4, 4, 2))
+        }
+        .Found => {
+            out.push(key_cap(.Turn { to: .Scan }, "Scan again", 0, 4, 2))
+            out.push(key_cap(.Close, "Close", 4, 4, 2))
+            if !e.is_blocked() { out.push(key_cap(.Pair, "Pair", 6, 4, 2)) }
+            else if e.needs_tail() { out.push(key_cap(.Turn { to: .Tail }, "Tailscale", 6, 4, 2)) }
+        }
+        .Tail => {
+            out.push(key_cap(.Turn { to: if e.is_found() { .Found } else { .Ways } }, "Back", 0, 4, 2))
+            out.push(key_cap(.Close, "Close", 4, 4, 2))
+            let on = tail_runs(e.tail)
+            out.push(key_cap(.Tail { on: !on }, if on { "Switch off" } else { "Switch on" }, 6, 4, 2))
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A scanned link that waits for its press.
+pub fn Entry.is_found(e: Entry) -> bool { e.scanned && !e.code.is_empty() }
+
+priv fn tail_word(t: threet.model.Tailnet) -> str {
+    match t.state { .Missing => "not installed", .Off => "off", .Starting => "starting", .SignIn => "sign in", .Approve => "waiting", .On => "on", .Failed => "trouble" }
+}
+
+/// Text that the scanner read. Shown, and only a press makes anything of it.
+pub fn Entry.saw(mut e: Entry, text: str) {
+    let .Some(l) = scanned_link(text) else {
+        e.problem = "That is another code. T3 shows its own under Settings, Clients, Create link."
+        return
+    }
+    e.address = l.address
+    e.secure = .Some(l.secure)
+    e.code = l.code
+    e.scanned = true
+    e.problem = ""
+    e.page = .Found
+}
+
+pub fn Entry.saw_nothing(mut e: Entry) {
+    e.page = .Ways
+    e.problem = "No code was found. Bring it closer, make it larger on its screen, or type the address."
+}
+
+priv const LARGE: threet.tx.Type = threet.tx.Type { size: 36.0, weight: 650, align: .Center, lines: 1 }
+priv const LINES: threet.tx.Type = threet.tx.Type { size: 25.0, align: .Center, lines: 2 }
+
+/// Title, what to do, and the middle of the panel. The keys are drawn by `draw_entry_page`.
+priv fn draw_way(p: threet.tx.Panel, e: Entry) needs { threet.tx.Raw } {
+    let (title, words): (str, str) = match e.page {
+        .Ways => ("Pair a machine", "In T3 on that computer: Settings, Clients, Create link. It shows a code to scan.")
+        .Scan => scan_words(e)
+        .Found => ("Pair with this machine?", if is_loopback(e.address) { "This address only works on that computer itself. Choose its network address in T3 and scan again." }
+            else if !e.is_shown_whole() { "This address is too long to be shown whole, so nobody could check whose it is. Give the machine a shorter one." }
+            else if e.needs_tail() { "It is only reachable through Tailscale, which is not connected here." }
+            else if e.is_secure() { if e.acts { "The connection is encrypted. This headset asks to read, and to send what you confirm." } else { "The connection is encrypted. This headset may only read there." } }
+            else { "The connection is not encrypted. Use it only on a network you trust." })
+        _ => ("Tailscale", tail_words(e.tail))
+    }
+    // The room is behind the scan page, and any colour may be behind the words.
+    if e.page is .Scan { p.rect(33.0, 4.0, 954.0, 140.0, 18.0, SURFACE) }
+    let _ = p.text(60.0, 20.0, 900.0, LARGE, INK, title)
+    let _ = p.text(60.0, 72.0, 900.0, LINES, if e.problem.is_empty() { SOFT } else { BAD }, if e.problem.is_empty() { words } else { e.problem.clone() })
+    match e.page {
+        .Scan => if !(e.scan is .NoCamera | .NoReader) { p.stroke(63.0, 160.0, 894.0, 730.0, 24.0, 4.0, INK) }
+        .Found => {
+            p.rect(33.0, 330.0, 954.0, 170.0, 18.0, INSET)
+            let base = e.base()
+            let size: f32 = if base.len() <= 36 { 40.0 } else { 27.0 }
+            let _ = p.text(50.0, 415.0 - (if base.len() <= 56 { 0.65 } else { 1.3 }) * size, 920.0, threet.tx.Type { size, weight: 600, font: .Mono, align: .Center, lines: 2 }, INK, base)
+        }
+        .Tail => if e.tail.state is .SignIn { draw_sign_in(p, e.tail) }
+        _ => {}
+    }
+}
+
+priv fn scan_words(e: Entry) -> (str, str) {
+    match e.scan {
+        .NoCamera => ("No picture", "The headset does not show this app what you see. Type the address instead.")
+        .NoReader => ("Codes cannot be read here", "A part of the system is missing. Type the address instead.")
+        .Dark => ("The room is not visible", "Switch on the headset's view of the room, then look at the code.")
+        _ => ("Look at the code", if e.room { "Go close, until it is as wide as your hand. Keep it inside the frame." } else { "If the room is dark, switch on the headset's view of it. Keep the code inside the frame." })
+    }
+}
+
+priv fn tail_words(t: threet.model.Tailnet) -> str {
+    match t.state {
+        .Missing => "It is not installed on this headset."
+        .Off => "It reaches your machines from any network. Nothing can reach this headset through it."
+        .Starting => "Starting."
+        .SignIn => "Open this address on your phone or computer, and sign in there."
+        .Approve => "Signed in. An administrator of your tailnet must still allow this headset."
+        .On => if t.name.is_empty() { "Connected." } else { "Connected. This headset is ${t.name}." }
+        .Failed => "${if t.text.is_empty() { "It does not run" } else { t.text }}. It is tried again by itself."
+    }
+}
+
+/// The address as words that can be copied by hand, and as a code for a device that sees this picture.
+priv fn draw_sign_in(p: threet.tx.Panel, t: threet.model.Tailnet) needs { threet.tx.Raw } {
+    let n = t.qr.len()
+    if n >= 21 && t.qr.all({ r => r.len() == n }) {
+        let side: f32 = 480.0
+        let cell = side / (n + 8).to_i64().to_f32()
+        let (x, y) = (510.0 - side / 2.0, 400.0f32)
+        p.rect(x, y, side, side, 0.0, 0xFFFFFFFF)
+        for r in 0..n {
+            let row: [u8] = t.qr[r]
+            let c: u64 = 0
+            // One rectangle for each run of dark cells: no seams, and far fewer shapes.
+            while c < n {
+                let from = c
+                while c < n && row[c] == 49 { c += 1 }
+                if c > from { p.rect(x + (from + 4).to_i64().to_f32() * cell, y + (r + 4).to_i64().to_f32() * cell, (c - from).to_i64().to_f32() * cell, cell + 0.3, 0.0, 0x000000FF) }
+                c += 1
+            }
+        }
+    }
+    p.rect(33.0, 160.0, 954.0, 200.0, 18.0, INSET)
+    // Without its beginning, which every browser adds. The rest in two lines, so that it is large.
+    let short = std.text.replace(t.url, "https://", "")
+    let cut = last_slash(short)
+    let line = threet.tx.Type { size: 44.0, weight: 600, font: .Mono, align: .Center, lines: 1 }
+    let _ = p.text(50.0, 188.0, 920.0, line, INK, short[0..cut].clone())
+    let _ = p.text(50.0, 262.0, 920.0, line, INK, short[cut..short.len()].clone())
+}
+
+/// Behind the last slash.
+priv fn last_slash(s: str) -> u64 {
+    let cut: u64 = 0
+    while std.text.find_byte_from(s, cut, { b => b == 47 }) is .Some(i) { cut = i + 1 }
+    cut
+}

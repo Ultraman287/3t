@@ -1,0 +1,225 @@
+/// The names on show, as a vocabulary: what the words of the person are likely to be about. Pure, and off the frame loop.
+///
+/// Hex leans towards the words it is given (at most 128) and swaps known misspellings. It gets names that are said as words.
+/// File names, paths and long identifiers do not help it, and "session.ts" even turns "in one session." into a file: those are
+/// put right afterwards, see `spoken.blood` and `alike.blood`.
+namespace threet.speech
+
+/// What the person looks at while they speak.
+@derive(Eq)
+pub struct About {
+    /// Names of threads, projects and groups, the one spoken to first.
+    names: Vec<str> = [],
+    /// What was said and done in the open thread lately, the newest first.
+    texts: Vec<str> = [],
+}
+
+/// How a name is written, which says how it is said.
+@derive(Copy, Eq)
+pub enum Shape {
+    /// One or more words, some with a capital: Celery, Docker Compose.
+    Name,
+    /// useThreadSearch, talk_down, Neo4j.
+    Identifier,
+    File, Path,
+    /// --force-with-lease
+    Flag,
+}
+
+pub struct Term {
+    term: str,
+    shape: Shape,
+    /// Misspellings that Hex may swap for it without looking.
+    sounds: Vec<str> = [],
+    /// It is on show now, and not only a word of the trade.
+    seen: bool = false,
+}
+
+/// Hex takes no more. One is kept free for the one that makes it read the others.
+pub const MOST: u64 = 127
+/// Of those on show, so that a long thread leaves room for the rest.
+priv const MOST_SEEN: u64 = 60
+/// Files, paths and flags to put right afterwards.
+priv const MOST_FILES: u64 = 120
+
+/// `own` is the person's own list, in the format of `BASE`.
+pub fn terms_of(about: About, own: str) -> Vec<Term> {
+    let found: Map<str, Found> = Map.new()
+    let at: u64 = 0
+    for n in about.names { gather(n, 12, at, true, mut found); at += 1 }
+    at = 0
+    for t in about.texts { gather(t, 1, at, false, mut found); at += 1 }
+    let ranked: Vec<Found> = []
+    for k in found.keys_view() { if found.lookup(k) is .Some(f) { if f.score >= 3 { ranked.push(f) } } }
+    // The order among equals is that of first sight: the newest.
+    ranked.sort_by({ a, b => match b.score.cmp(a.score) { .Equal => a.at.cmp(b.at), x => x } })
+    let listed = parse_list(own)
+    listed.append_move(parse_list(BASE))
+    let out: Vec<Term> = []
+    let files: u64 = 0
+    let names: u64 = 0
+    for f in ranked {
+        let file = f.shape is .File | .Path | .Flag
+        if file { if files == MOST_FILES { continue }; files += 1 } else { if names == MOST_SEEN { continue }; names += 1 }
+        out.push(Term { term: f.term.clone(), shape: f.shape, seen: true })
+    }
+    for l in listed {
+        if out.find_index({ t => same(t.term, l.term) }) is .Some(i) {
+            // As the list writes it.
+            if out[i].seen && out[i].sounds.is_empty() { out[i].term = l.term.clone() }
+            for x in l.sounds { if !out[i].sounds.contains(x) { out[i].sounds.push(x.clone()) } }
+            continue
+        }
+        // Words of the trade that the thread has are on show too, however they are written there.
+        let seen = about.texts.any({ t => has_word(t, l.term) }) || about.names.any({ t => has_word(t, l.term) })
+        out.push(Term { term: l.term.clone(), shape: l.shape, sounds: l.sounds.clone(), seen })
+    }
+    out
+}
+
+/// What Hex is told: names that are said as words, those on show first.
+pub fn for_hex(terms: Vec<Term>) -> Vec<Term> {
+    let out: Vec<Term> = []
+    for seen in [true, false] {
+        for t in terms {
+            if t.seen != seen || !(t.shape is .Name | .Identifier) || out.len() == MOST || t.term.len() > 40 || t.term.contains("_") { continue }
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Lines of "word<TAB>misspelling|misspelling". "-" and "#" lines are left out.
+pub fn parse_list(text: str) -> Vec<Term> {
+    let out: Vec<Term> = []
+    for line in std.text.split(text, "\n") {
+        let l = line.trim()
+        if l.is_empty() || l.starts_with("#") { continue }
+        let parts = std.text.split(l, "\t")
+        let sounds: Vec<str> = []
+        if parts.len() > 1 { for s in std.text.split(parts[1], "|") { if !s.is_empty() && s != "-" { sounds.push(s.clone()) } } }
+        out.push(Term { term: parts[0].clone(), shape: shape_of(parts[0]) ?? .Name, sounds })
+    }
+    out
+}
+
+priv struct Found { term: str, shape: Shape, score: u64, at: u64 }
+
+/// Adds the names in a text. `weight`: 1 for what was said, more for titles.
+priv fn gather(text: str, weight: u64, at: u64, title: bool, mut found: Map<str, Found>) {
+    // Where a sentence begins, a capital says nothing.
+    let begins = true
+    for line in std.text.split(text, "\n") {
+        begins = true
+        for word in std.text.split_whitespace(line) {
+            let quoted = word.starts_with("`")
+            let w = std.text.trim(peeled(word))
+            let starts = begins
+            begins = word.ends_with(".") || word.ends_with(":") || word.ends_with("!") || word.ends_with("?") || !quoted && word.starts_with("-") || word.starts_with("*") || word.starts_with("#")
+            if w.len() < 3 || w.len() > 64 || w.contains("://") || !is_plain(w) { continue }
+            let points: u64 = 0
+            let shape: Shape = .Name
+            if shape_of(w) is .Some(s) { shape = s; points = 3 } else {
+                let capital = is_upper(w.byte(0))
+                if w.len() < 4 || !is_letters(w) || is_common(w) { continue }
+                // One mention of a capitalised word is no name yet, unless it is in a title.
+                if quoted { points = 3 } else if capital && !starts { points = if title { 3 } else { 1 } } else { continue }
+            }
+            if shape is .Path { let parts = std.text.split(w, "/"); let last = parts[parts.len() - 1].clone(); if shape_of(last) == .Some(.File) { note(last, .File, points * weight, at, mut found) } }
+            note(w, shape, points * weight, at, mut found)
+        }
+    }
+}
+
+priv fn note(w: str, shape: Shape, points: u64, at: u64, mut found: Map<str, Found>) {
+    let k = w.clone()
+    if found.lookup(k) is .Some(f) { found.insert(k, Found { score: std.num.min(f.score + points, 1000), ..f }) } else { found.insert(k, Found { term: w.clone(), shape, score: points, at }) }
+}
+
+/// Without quotes, brackets, and the line number of "file.ts:12".
+priv fn peeled(word: str) -> str {
+    let from: u64 = 0
+    let to = word.len()
+    while from < to && is_wrap(word.byte(from)) { from += 1 }
+    while to > from && (is_wrap(word.byte(to - 1)) || is_stop(word.byte(to - 1))) { to -= 1 }
+    let w = word[from..to].clone()
+    let colon = std.text.find_byte_from(w, 0) { b => b == ':' } ?? w.len()
+    if colon < w.len() && colon + 1 < w.len() && is_digit(w.byte(colon + 1)) { w[0..colon].clone() } else { w }
+}
+
+/// None: an ordinary word, or nothing that is ever said.
+fn shape_of(w: str) -> Option<Shape> {
+    if w.starts_with("--") { return if w.len() > 4 && is_letters(std.text.replace(w, "-", "")) { .Some(.Flag) } else { .None } }
+    if w.contains("/") {
+        let parts = std.text.split(w, "/")
+        if parts.len() > 6 || parts.any({ p => p.is_empty() || !has_letter(p) }) || w.starts_with("@") { return .None }
+        // "and/or" and "24/7" are no paths.
+        return if shape_of(parts[parts.len() - 1]) == .Some(.File) || parts.len() == 2 && parts[0].len() > 2 && parts[1].len() > 2 && !(is_common(parts[0]) || is_common(parts[1])) { .Some(.Path) } else { .None }
+    }
+    if extension(w) is .Some(_) { return .Some(.File) }
+    if w.contains(" ") { return .Some(.Name) }
+    let turns: u64 = 0
+    let digits: u64 = 0
+    let letters: u64 = 0
+    let marks: u64 = 0
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if is_digit(b) { digits += 1 } else if is_letter(b) { letters += 1; if i > 0 && is_upper(b) && !is_upper(w.byte(i - 1)) { turns += 1 } } else if b == '_' || b == '.' { marks += 1 } else { return .None }
+    }
+    if letters < 2 || digits > 2 || w.starts_with(".") || w.starts_with("_") { return .None }
+    if turns > 0 || digits > 0 || (marks > 0 && !w.contains(".")) { .Some(.Identifier) } else { .None }
+}
+
+/// "ts" of "session.ts".
+fn extension(w: str) -> Option<str> {
+    let dot = w.len()
+    while dot > 0 && w.byte(dot - 1) != '.' { dot -= 1 }
+    if dot < 2 { return .None }
+    let ext = std.text.ascii_lower_str(w[dot..w.len()].clone())
+    if is_extension(ext) { .Some(ext) } else { .None }
+}
+
+fn is_extension(e: str) -> bool {
+    among(" ts tsx js jsx mjs cjs py rs go c h cpp hpp cs java kt swift rb php lua sh ps1 blood zig sql md txt json jsonl yaml yml toml lock env html css scss svg png csv tsv xml vue svelte ipynb proto conf ini log ", e)
+}
+
+// Letters
+
+fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+fn is_letter(b: u8) -> bool { is_upper(b) || (b >= 'a' && b <= 'z') }
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_stop(b: u8) -> bool { b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' }
+priv fn is_wrap(b: u8) -> bool { b == '`' || b == '"' || b == '\'' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '<' || b == '>' || b == '*' || b == '|' }
+fn is_letters(w: str) -> bool { for i in 0..w.len() { if !is_letter(w.byte(i)) { return false } }; !w.is_empty() }
+priv fn has_letter(w: str) -> bool { for i in 0..w.len() { if is_letter(w.byte(i)) { return true } }; false }
+priv fn is_plain(w: str) -> bool { for i in 0..w.len() { let b = w.byte(i); if b < 33 || b > 126 { return false } }; true }
+
+/// Letters and digits alone, in lower case: what is left of a name when it is said.
+fn squash(w: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(w.len())
+    for i in 0..w.len() { let b = w.byte(i); if is_upper(b) { out.push_byte(b + 32) } else if is_letter(b) || is_digit(b) || b > 127 { out.push_byte(b) } }
+    out.to_str() ?? ""
+}
+
+fn same(a: str, b: str) -> bool { std.text.ascii_lower_str(a.clone()) == std.text.ascii_lower_str(b.clone()) }
+
+/// Whole and in any case.
+priv fn has_word(text: str, word: str) -> bool {
+    if word.is_empty() || text.len() < word.len() { return false }
+    for i in 0..text.len() - word.len() + 1 {
+        if i > 0 && (is_letter(text.byte(i - 1)) || is_digit(text.byte(i - 1))) { continue }
+        let end = i + word.len()
+        if end < text.len() && (is_letter(text.byte(end)) || is_digit(text.byte(end))) { continue }
+        let k: u64 = 0
+        while k < word.len() && lower(text.byte(i + k)) == lower(word.byte(k)) { k += 1 }
+        if k == word.len() { return true }
+    }
+    false
+}
+priv fn lower(b: u8) -> u8 { if is_upper(b) { b + 32 } else { b } }
+
+/// Words that are capitalised in titles and lists without being names, and those that are never a slip for one.
+fn is_common(w: str) -> bool { among(COMMON, std.text.ascii_lower_str(w.clone())) }
+/// `list` has a space on both sides of every word.
+fn among(list: str, w: str) -> bool { list.contains(" $w ") }
+priv const COMMON: str = " the this that these those then there their they them when where which while with what will would were was who why how has have had here into from for and are any all also after again about above below before because been being both but can could does done down each else every few first found good great its just keep last left less like line list look made make many may might more most much must need never new next none not nothing now off old once one only open other our out over own part please press put read right run said same say see send set should show side small some still stop such sure take talk tell test tests than thing think time today too true false try turn two under until use used uses using very want way well work works yes yet you your write written wrong word words change changes check checks code commit commits create data default edit error errors file files fix fixed fixes folder full function hold home issue issues item key keys know lines link long main master merge message messages method mode move name names note notes number open page pages path plan point project projects pull push question result results review rows save search section server session sessions size start state status step steps text thread threads title tool tools type types update user users value version view window worker agent agents answer branch build button card client config core cover current design desktop detail docs draw drop field final fine first follow head help idea image input interface kind language layout level local machine map mark memory model models monday tuesday wednesday thursday friday saturday sunday january february march april june july august september october november december english number output package phone picture place press problem product production real reason release remove rename repo report request rest return screen script second service shape shared simple single source space speed split stage stream string support system table target task tasks team then todo track unit voice wait "

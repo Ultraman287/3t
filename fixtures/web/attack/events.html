@@ -1,0 +1,5 @@
+<!doctype html><h1>events</h1><script>
+// Browser messages that the console-flood limit does not count: frames coming and going, addresses changing, refused navigations.
+setInterval(()=>{for(let i=0;i<60;i++){const f=document.createElement("iframe");document.body.append(f);f.remove()}},0);
+setInterval(()=>{const u="https://e.example/"+"a".repeat(100000);for(let i=0;i<20;i++){const a=document.createElement("a");a.href=u+i;a.click()}},0);
+</script>

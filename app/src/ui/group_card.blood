@@ -1,0 +1,131 @@
+/// A group as one card: its name, what is most urgent in it, and who. It looks like a small stack, because it opens.
+/// `group_tiles` decides what the page shows; `draw_group` draws one, on the same panel as any card.
+namespace threet.ui
+
+pub struct GroupTile {
+    name: str
+    icon: str
+    count: u64
+    mood: Mood
+    word: str
+    live: bool
+    members: Vec<Member>
+    more: u64
+    left: str
+    right: str
+}
+
+pub struct Member { mood: Mood, title: str, live: bool }
+
+/// The groups of the visible page, one entry per slot.
+pub fn group_tiles(s: threet.model.State) -> Vec<Option<GroupTile>> {
+    let out: Vec<Option<GroupTile>> = []
+    for i in 0..SLOTS { out.push(if s.entry(i) is .Some(.Group { id }) { group_tile(s, id) } else { .None }) }
+    out
+}
+
+/// How a member counts for its group: what its owner put aside does not.
+pub struct Standing { mood: Mood, word: str, waiting: u64, working: u64, agents: u64, live: bool, shown: u64, aside: u64 }
+
+/// Of the members in `section`, or of all.
+pub fn standing(s: threet.model.State, id: str, section: Option<threet.model.Section>) -> Standing {
+    let t = Standing { mood: .Quiet, word: "", waiting: 0, working: 0, agents: 0, live: false, shown: 0, aside: 0 }
+    let best: u32 = 99
+    for p in s.places {
+        if p.gone || p.row.group != id { continue }
+        if section is .Some(x) { if x != p.row.section { continue } } else if !p.row.in_play() { t.aside += 1; continue }
+        t.shown += 1
+        // An absent member may have been answered long ago.
+        if !s.is_live(p.env) { continue }
+        t.live = true
+        t.agents += p.row.agents
+        let u = urgency(p.row.status, p.row.unread)
+        if threet.model.attention(p.row) == .NeedsYou { t.waiting += 1 }
+        if p.row.status is .Working | .Preparing | .Waiting { t.working += 1 }
+        if u < best { best = u; t.mood = mood_of(p.row.status, p.row.unread); t.word = if p.row.waiter_title.is_empty() || !(t.mood is .NeedsYou) { row_word(p.row) } else { waiter_line(p.row) } }
+    }
+    if !t.live { t.mood = .Away; t.word = "Away" }
+    if t.waiting > 1 { t.word = "${t.waiting} need you" }
+    if (t.mood is .Busy | .Waiting) && t.working > 1 { t.word = "${t.working} working" }
+    t
+}
+
+/// "Reviewer 2 needs approval": who under a thread waits, and for what.
+pub fn waiter_line(r: threet.model.ThreadRow) -> str {
+    let does = match r.waiter_status { .Approval => "needs approval", .Input => "asks", .Action => "needs you elsewhere", .Request => "has a request", _ => "waits" }
+    "${one_line(r.waiter_title)} $does"
+}
+
+priv fn group_tile(s: threet.model.State, id: str) -> Option<GroupTile> {
+    let .Some(g) = s.group(id) else { return .None }
+    let t = standing(s, id, .None)
+    let who: Vec<(u32, Member)> = []
+    let own: Vec<u64> = [i for i in 0..s.places.len() if !s.places[i].gone && s.places[i].row.group == id]
+    own.sort_by({ a, b => threet.model.by_t3(s.places[a].row, s.places[b].row) })
+    for i in own {
+        let p: view threet.model.Place = s.places[i]
+        if (t.shown > 0 && !p.row.in_play()) { continue }
+        let live = s.is_live(p.env)
+        who.push((if live { urgency(p.row.status, p.row.unread) } else { 50 }, Member { mood: mood_of(p.row.status, p.row.unread), title: one_line(p.row.title), live }))
+    }
+    let total = who.len()
+    let shown: Vec<Member> = []
+    // Equal ones stay in T3's order.
+    for rank in 0..51u32 { for w in who { if w.0 == rank && shown.len() < 4 { shown.push(w.1.clone()) } } }
+    let machines: Vec<str> = []
+    if g.spans { for k in g.members { let n = s.env_name(k.env); if !machines.contains(n) { machines.push(n) } } }
+    .Some(GroupTile {
+        name: if g.name.is_empty() { "Group" } else { one_line(g.name) }, icon: g.icon.clone(), count: if t.shown > 0 { t.shown } else { t.aside },
+        mood: if t.shown > 0 { t.mood } else if s.group_is_live(g) { .Quiet } else { .Away }, word: if t.shown == 0 { if !s.group_is_live(g) { "Away" } else if own.any({ i => s.places[i].row.section == .Snoozed }) { "Snoozed" } else { "Settled" } } else { t.word.clone() },
+        live: t.live || (t.shown == 0 && s.group_is_live(g)),
+        members: shown, more: total - std.num.min(total, 4),
+        left: facts([if t.agents > 0 { "${count_of(t.agents, "agent")} at work" } else { "" }, if t.shown > 0 && t.aside > 0 { "${t.aside} set aside" } else { "" }]),
+        right: std.text.join(machines, ", "),
+    })
+}
+
+priv fn threet.model.State.group_is_live(s: threet.model.State, g: threet.model.Group) -> bool { g.members.any({ m => s.is_live(m.env) }) }
+
+pub fn GroupTile.key(t: GroupTile) -> u64 {
+    let k = mixed(mixed(mixed(2000 + t.count, t.name, t.icon), t.word, t.left), t.right, "${t.live} ${t.more}")
+    for m in t.members { k = mixed(k, m.title, "${m.live} ${urgency_of(m.mood)}") }
+    k
+}
+
+priv fn urgency_of(m: Mood) -> u64 { match m { .NeedsYou => 0, .Limited => 1, .Failed => 2, .Unknown => 3, .Busy => 4, .Waiting => 5, .Done => 6, .Away => 7, .Quiet => 8 } }
+
+/// T3 has names for its icons and lets people choose any emoji. Only those can be written.
+priv fn is_emoji(icon: str) -> bool { let b: [u8] = icon; b.len > 0 && b[0] >= 0x80 }
+
+pub fn draw_group(p: threet.tx.Panel, t: GroupTile) needs { threet.tx.Raw } {
+    let w = CARD_PX_W - 2.0 * PAD
+    let top = TAB_PX
+    // Two more edges behind the card.
+    p.rect(40.0, top - 24.0, CARD_PX_W - 80.0, 60.0, 18.0, INSET)
+    p.stroke(40.0, top - 24.0, CARD_PX_W - 80.0, 60.0, 18.0, 2.0, HAIRLINE)
+    p.rect(20.0, top - 12.0, CARD_PX_W - 40.0, 60.0, 20.0, SURFACE)
+    p.stroke(20.0, top - 12.0, CARD_PX_W - 40.0, 60.0, 20.0, 2.0, HAIRLINE)
+    p.rect(0.0, top, CARD_PX_W, CARD_PX_H, 22.0, SURFACE)
+    p.stroke(0.0, top, CARD_PX_W, CARD_PX_H, 22.0, 2.0, HAIRLINE)
+    let ink = if t.live { INK } else { SOFT }
+    let x = PAD
+    if is_emoji(t.icon) { let _ = p.text(x, top + 24.0, 40.0, threet.tx.Type { size: 28.0, lines: 1 }, ink, t.icon); x += 44.0 }
+    let name = p.text(x, top + 24.0, w - (x - PAD) - 60.0, threet.tx.Type { size: 28.0, weight: 650, lines: 2 }, ink, t.name)
+    let _ = p.text(PAD + w - 60.0, top + 29.0, 60.0, threet.tx.Type { size: 24.0, weight: 600, align: .Right, lines: 1 }, SOFT, "${t.count}")
+    let y = top + 24.0 + name + 32.0
+    draw_status(p, PAD, y, t.mood, t.word, t.live)
+    y += 34.0
+    let foot = top + CARD_PX_H - PAD - 20.0
+    let has_foot = !t.left.is_empty() || !t.right.is_empty() || t.more > 0
+    let room = (if has_foot { foot - 8.0 } else { foot + 24.0 }) - y
+    let lines = std.num.min(std.num.max((room / 34.0).to_u64(), 1), t.members.len())
+    for i in 0..lines {
+        let m: view Member = t.members[i]
+        draw_mark(p, PAD + 14.0, y + 14.0, m.mood, m.live)
+        let _ = p.text(PAD + 42.0, y, w - 42.0, threet.tx.Type { size: 22.0, lines: 1 }, if m.live { SOFT } else { FAINT }, m.title)
+        y += 34.0
+    }
+    let more = t.more + t.members.len() - lines
+    let _ = p.text(PAD, foot, w * 0.6, small(500), FAINT, facts([if more > 0 { "+$more" } else { "" }, t.left.clone()]))
+    let _ = p.text(PAD + w * 0.6, foot, w * 0.4, threet.tx.Type { size: SMALL, weight: 500, align: .Right, lines: 1 }, FAINT, t.right)
+}

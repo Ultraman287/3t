@@ -1,0 +1,14 @@
+// The whole app. tools/build.sh builds the C library first, and swaps tx_xr for tx_sim to make the simulator.
+Package {
+    name: "threet"
+    src: "app/src"
+    entry: "threet.main"
+    ffi: Ffi {
+        symbols: ["tx_*", "core_*"]
+        common: Link {
+            c_sources: ["shim/core.c"]
+            lib_dirs: ["shim/build"]
+            libs: ["tx_xr", "pangocairo-1.0", "cairo", "pango-1.0", "harfbuzz", "gobject-2.0", "glib-2.0", "pipewire-0.3", "vulkan", "dl", "m", "pthread"]
+        }
+    }
+}

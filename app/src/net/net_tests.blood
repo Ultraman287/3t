@@ -1,0 +1,292 @@
+namespace threet.net
+
+priv fn parse(line: str) -> threet.model.FromCore fails { BadLine } { let b: [u8] = line; parse_line(b)? }
+priv fn is_bad(line: str) -> bool { try { let _ = parse(line)?; false } catch { BadLine { .. } => true } }
+
+/// The sessions that core/test/protocol.test.ts checks too, so both sides are held to the same lines. They are read from
+/// the working directory, where tools/test.sh puts them.
+priv fn fixture(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("fixtures/protocol/$name.jsonl")?
+    [l.clone() for l in text.split("\n") if !l.is_empty()]
+}
+
+priv const FROM_UI: [str; 20] = ["watch", "diff", "pull", "find", "agents", "hello", "pair", "pair_cancel", "forget", "retry", "open", "close", "older", "detail", "fetch", "do", "query", "wake", "tailnet_set", "ping"]
+
+priv fn name_of(line: str) -> str { let b: [u8] = line; std.json.Cursor.new(b).str_or("t", "") ?? "" }
+
+test "every line of the recorded sessions is understood" {
+    provide { std.sys.Host } {
+        let lines: u64 = 0
+        for name in ["two-machines", "streaming", "items", "requests", "pairing", "recovery", "limits", "lineage", "overview", "changes"] {
+            for l in fixture(name)? {
+                let t = name_of(l)
+                if FROM_UI.any({ u => u == t }) { continue }
+                lines += 1
+                let m = parse(l)?
+                assert !(m is .Strange { .. })
+                if m is .Items { items, .. } { for i in items { assert !(i.body is .Other { type }) || type == "hologram" } }
+                if m is .Asks { items, .. } { for a in items { assert !(a.kind is .Other) && !(a.why is .Nothing) && !a.can_answer } }
+            }
+        }
+        assert lines > 200
+    }
+}
+
+test "a newer core is shown, not refused" {
+    provide { std.sys.Host } {
+        let seen: Vec<threet.model.FromCore> = []
+        for l in fixture("unknown")? { if !FROM_UI.any({ u => u == name_of(l) }) { seen.push(parse(l)?) } }
+        assert seen[1] is .Envs { items: envs } && envs[0].phase is .Offline
+        assert seen[2] is .Rows { items: rows, .. } && (rows[0].status is .Other) && rows[0].reason == "Levitating"
+        assert seen[4] is .Items { items, .. } && (items[0].body is .Other { type }) && type == "hologram" && items[0].title == "Hologram"
+        assert seen[4] is .Items { items: two, .. } && two[1].state is .Nothing
+        assert seen[5] is .Asks { items: asks, .. } && (asks[0].kind is .Other) && asks[0].what == "riddle"
+        assert seen[6] is .Strange { t } && t == "hologram"
+        assert seen.any({ m => m is .Strange { t: g } && g == "gesture" })
+    }
+}
+
+test "broken lines name themselves and nothing else" {
+    assert is_bad("{\"t\":") && is_bad("[]") && is_bad("{\"T\":\"pong\"}")
+    assert is_bad("{\"t\":\"append\",\"env\":\"e\",\"thread\":\"t\",\"id\":\"m\",\"at\":-1,\"text\":\"\",\"streaming\":true}")
+    assert is_bad("{\"t\":\"item\",\"env\":\"e\",\"thread\":\"t\",\"after\":\"\",\"item\":{\"kind\":\"agent\",\"id\":\"a\",\"at_ms\":0,\"text\":null}}")
+    assert is_bad("{\"t\":\"view\",\"env\":\"e\",\"thread\":\"\",\"state\":\"live\"}")
+    assert is_bad("{\"t\":\"env\",\"item\":{\"id\":\"\",\"name\":\"n\",\"phase\":\"online\"}}")
+    let t = try { let _ = parse("{\"t\":\"env\",\"item\":7}")?; "" } catch { BadLine { t } => t }
+    assert t == "env"
+}
+
+test "an incomplete or settled request is never answerable" {
+    for c in [("pending", true, true), ("pending", false, false), ("answered", true, false)] {
+        let m = parse("{\"t\":\"ask\",\"env\":\"e\",\"thread\":\"t\",\"item\":{\"id\":\"q\",\"kind\":\"approval\",\"state\":\"${c.0}\",\"created_ms\":1,\"title\":\"T\",\"complete\":${c.1},\"can\":[\"answer\"],\"digest\":\"d\"}}")?
+        assert m is .AskIs { item, .. } && item.can_answer == c.2 && (item.confirm is .Hold)
+    }
+}
+
+test "commands are written as the recorded sessions have them" {
+    let k = threet.model.Key { env: "env-workstation", id: "thread-approval-command" }
+    let mine: Vec<str> = [
+        line_of(.Open { thread: k.clone() }), line_of(.Close { thread: k.clone() }),
+        line_of(.Do { u: "run-00000001.1", thread: k.clone(), op: .Answer { ask: "request-approval-command", digest: "25b464ca29e3c097", option: "accept", answers: [], feedback: "" } }),
+        line_of(.Pair { u: "p1", url: "https://t3.example/pair#EXAMPLE" }), line_of(.PairCancel { u: "p2" }),
+        line_of(.Retry { env: "" }), line_of(.Retry { env: "env-server" }), line_of(.Wake { why: .Worn }), line_of(.TailSet { on: true }),
+        line_of(.Query { u: "run-00000000.4" }), line_of(.Fetch { env: "env-workstation", ref: "attachment/1" }), ping_line(1),
+        line_of(.Detail { thread: threet.model.Key { env: "env-workstation", id: "thread-1" }, item: "t6" }),
+        line_of(.Older { thread: threet.model.Key { env: "env-workstation", id: "thread-1" } }),
+        line_of(.Watch { env: "env-workstation", ref: "tab/tab-1", on: true }),
+        line_of(.Do { u: "run-00000001.7", thread: threet.model.Key { env: "env-workstation", id: "thread-attachment" }, op: .Send { text: "Look at this picture.", mode: "auto", run: "", plan: "", guest: "", picture: "/home/user/.local/share/3t/state/pictures/run-1-1.png" } }),
+        line_of(.Agents { thread: threet.model.Key { env: "env-workstation", id: "thread-fix" }, on: true }),
+        line_of(.Diff { thread: threet.model.Key { env: "env-workstation", id: "thread-1" }, item: "c1" }),
+        line_of(.Diff { thread: threet.model.Key { env: "env-workstation", id: "thread-1" }, item: "" }),
+        line_of(.Pull { thread: threet.model.Key { env: "env-workstation", id: "thread-1" }, repo: "example/search", number: 128 }),
+    ]
+    provide { std.sys.Host } {
+        let theirs: Vec<str> = []
+        for name in ["requests", "pairing", "recovery", "items", "streaming", "lineage", "changes"] { for l in fixture(name)? { theirs.push(l.clone()) } }
+        for l in mine { std.test.assert_eq(l, "${theirs.contains(l)}", "true") }
+    }
+    assert std.text.contains(line_of(.Do { u: "u", thread: k, op: .Send { text: "a\n\"b\"\0", mode: "auto", run: "", plan: "", guest: "" } }), "\"args\":{\"text\":\"a\\n\\\"b\\\" \",\"mode\":\"auto\"}")
+}
+
+test "models arrive with their efforts, and what is chosen leaves as the core reads it" {
+    let m = parse("{\"t\":\"models\",\"env\":\"e\",\"items\":[{\"provider\":\"a\",\"provider_name\":\"A\",\"model\":\"big\",\"name\":\"Big\",\"effort_id\":\"effort\",\"effort\":\"high\",\"efforts\":[{\"id\":\"low\",\"label\":\"Low\"},{\"id\":\"high\",\"label\":\"High\"}]}]}")?
+    assert m is .Models { env: "e", items } && items.len() == 1 && items[0].effort == "high" && items[0].efforts[1].label == "High"
+    let k = threet.model.Key { env: "e", id: "t" }
+    let model = line_of(.Do { u: "u", thread: k.clone(), op: .Model { provider: "a", model: "big", options: [threet.model.Setting { id: "effort", value: "high" }] } })
+    assert std.text.contains(model, "\"model\":\"big\"") && std.text.contains(model, "\"options\":[{\"id\":\"effort\",\"value\":\"high\"}]")
+    assert std.text.contains(line_of(.Do { u: "u", thread: k, op: .Aside { text: "why" } }), "\"op\":\"aside\"")
+}
+
+test "lists in parts arrive whole or not at all" {
+    let j = Joiner {}
+    assert j.add(parse(rows_line("e", false, true, "lost"))?).is_none()
+    assert j.add(parse(rows_line("e", true, false, "a"))?).is_none()
+    assert j.add(.Pong { n: 1 }) is .Some(_)
+    assert j.add(parse(rows_line("f", true, true, "x"))?) is .Some(.Rows { items: other, .. }) && other.len() == 1
+    // A new beginning discards the unfinished list.
+    assert j.add(parse(rows_line("e", true, false, "b"))?).is_none()
+    assert j.add(parse(rows_line("e", false, false, "c"))?).is_none()
+    let whole = j.add(parse(rows_line("e", false, true, "d"))?)
+    assert whole is .Some(.Rows { items, .. }) && std.text.join([r.id.clone() for r in items], "") == "bcd"
+}
+
+test "agents arrive with all that is said of them" {
+    let j = Joiner {}
+    let nodes: Vec<threet.model.Node> = []
+    provide { std.sys.Host } {
+        for l in fixture("lineage")? {
+            if FROM_UI.any({ u => u == name_of(l) }) { continue }
+            let m = parse(l)?
+            if m is .Rows { items, .. } { if items[0].id == "thread-fix" { assert items[0].waiter_title == "Reviewer 2" && items[0].waiter_status is .Approval && items[0].agents == 5 } }
+            if m is .LineageIs { thread, lineage } { if thread.id == "thread-reviewer-2" { assert lineage.up.len() == 1 && (lineage.rel is .Subagent) && lineage.talks && lineage.row.is_some() } }
+            if j.add(move m) is .Some(.Tree { items, .. }) { if nodes.is_empty() { nodes = items.clone() } }
+        }
+    }
+    // Two parts, and a child that came before its parent.
+    assert nodes.len() == 9 && nodes[0].under == "sub-2"
+    assert (nodes[1].waits is .Approval) && nodes[1].needs_you == 1 && nodes[1].thread.is_some() && nodes[1].opens
+    assert nodes[0].thread.is_none() && !nodes[0].opens && (nodes[0].why is .NoThread)
+    assert nodes[4].machine == "Render box" && (nodes[4].why is .NotPaired) && (nodes[7].kind is .SideChat) && (nodes[8].kind is .Fork)
+}
+
+priv fn rows_line(env: str, first: bool, last: bool, id: str) -> str {
+    "{\"t\":\"threads\",\"env\":\"$env\",\"sync\":\"live\",\"first\":$first,\"last\":$last,\"items\":[{\"id\":\"$id\",\"rev\":1,\"title\":\"\",\"project\":\"p\",\"status\":\"ready\",\"section\":\"active\",\"updated_ms\":1}]}"
+}
+
+// A real child process: a shell script stands in for the core. Only where the app can run.
+
+priv struct Rig { dir: str, cfg: Config }
+
+priv fn rig(name: str, script: str) -> Rig needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let dir = "/tmp/threet-core-test-$name-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/core"), .CreateNew, 448)?
+    let written = try { std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/bash\necho $$$$ >>$dir/pids\n$script\n"))?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move fd)?
+    assert written
+    Rig { cfg: Config { run: "test-run", program: "$dir/core", retry_ms: 20, max_retry_ms: 40, leave_ms: 300 }, dir }
+}
+
+/// The next event as a word, or "" after three seconds.
+priv fn next(events: std.sync.Channel<threet.model.FromNet>) -> str {
+    match move events.recv_timeout(3_000_000_000) {
+        .Ok(e) => match e {
+            .Link { link, detail } => if link == .Broken { "broken: $detail" } else { "restarting: $detail" },
+            .Damaged { t } => "damaged $t",
+            .Said { message } => match message {
+                .Welcome { core, .. } => "welcome $core", .Ack { u, state: .Refused, .. } => "refused $u",
+                .EnvGone { id } => "gone $id", .Strange { t } => "strange $t", _ => "?",
+            },
+        },
+        .Err(_) => "",
+    }
+}
+
+priv const GREET: str = "read hello <&3; w() { printf '%s\\n' \"$$1\" >&3; }; w '{\"t\":\"welcome\",\"v\":2,\"core\":\"c\",\"writes\":false,\"features\":[]}'"
+
+/// Runs `script` as the core, with `first` already waiting, and returns the first `n` events and how many of the processes
+/// that it started still live after the end.
+priv fn play(name: str, script: str, move first: Vec<threet.model.ToCore>, n: u64) -> (Vec<str>, u64) needs { std.sys.Host, std.tasks.Tasks, Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let r = rig(name, script)?
+    let commands = command_channel()
+    let events = event_channel()
+    let seen: Vec<str> = []
+    scope {
+        let t = fork { run(r.cfg, commands, events) }
+        for c in move first { let _ = commands.try_send(move c) }
+        for _ in 0..n { seen.push(next(events)) }
+        std.sync.Channel.close(commands)
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    let alive: u64 = 0
+    for pid in std.sys.Fs.read_text("${r.dir}/pids")?.split("\n") {
+        if pid.is_empty() { continue }
+        // What the core started is killed with it, but stays listed until the system has collected it.
+        let tries: u64 = 0
+        while std.sys.Fs.exists("/proc/$pid")? && tries < 100 { std.sys.Clock.sleep(std.time.millis(10)); tries += 1 }
+        if tries == 100 { alive += 1 }
+    }
+    std.sys.Fs.remove_tree(r.dir)?
+    (seen, alive)
+}
+
+test "a core is started, greeted, heard, and gone with the app" {
+    if std.os.target() is .Linux {
+        // It ignores the hang-up and starts a process of its own.
+        let script = "$GREET; w '{\"t\":\"env_gone\",\"id\":\"é\"}'; w 'not json'; w '{\"t\":\"later\"}'; w '{\"t\":\"env\",\"item\":1}'; trap '' TERM HUP; sleep 60 & echo $$! >>$$(dirname $$0)/pids; ls /proc/$$$$/fd >&2; sleep 60"
+        provide { std.sys.Host, std.tasks.PoolTasks } { provide { Native } {
+            let (seen, alive) = play("whole", script, [], 5)?
+            std.test.assert_eq("events", std.text.join(seen, ", "), "welcome c, gone é, damaged , strange later, damaged env")
+            assert alive == 0
+        } }
+    }
+}
+
+test "a core that falls over is started again, and what it never got is refused" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.tasks.PoolTasks } { provide { Native } {
+            let send: threet.model.ToCore = .Do { u: "r.1", thread: threet.model.Key { env: "e", id: "t" }, op: .Visit }
+            let (seen, alive) = play("again", "sleep 0.1; $GREET; exit 3", [send], 4)?
+            std.test.assert_eq("events", std.text.join(seen, ", "), "refused r.1, welcome c, restarting: It ended, welcome c")
+            assert alive == 0
+        } }
+    }
+}
+
+test "what cannot work is not tried again and again" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.tasks.PoolTasks } { provide { Native } {
+            let (gone, _) = play("missing", "exec /nowhere/node", [], 1)?
+            assert gone[0] == "broken: The core is not installed"
+            let (old, _) = play("old", "read hello <&3; echo '{\"t\":\"bye\",\"reason\":\"version\",\"v\":3}' >&3; sleep 1", [], 1)?
+            assert old[0] == "broken: The app and its core are of different versions"
+            // The person asks for another try.
+            let (twice, _) = play("asked", "exec /nowhere/node", [.Retry { env: "" }], 1)?
+            assert std.text.starts_with(twice[0], "broken")
+        } }
+    }
+}
+
+test "an app that stops reading holds the core back and loses nothing" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.tasks.PoolTasks } { provide { Native } {
+            let r = rig("slow", "$GREET; for i in $$(seq 20000); do w \"{\\\"t\\\":\\\"env_gone\\\",\\\"id\\\":\\\"$$i\\\"}\"; done; sleep 60")?
+            r.cfg.silent_ms = 300
+            let commands = command_channel()
+            let events = event_channel()
+            scope {
+                let t = fork { run(r.cfg, commands, events) }
+                assert next(events) == "welcome c"
+                // Longer than the silence that ends a connection.
+                std.sys.Clock.sleep(std.time.millis(700))
+                assert events.len() <= 64
+                let last = ""
+                for _ in 0..20000 { last = next(events) }
+                assert last == "gone 20000"
+                std.sync.Channel.close(commands)
+                std.tasks.Task.join_ok(move t)
+            }
+            std.sync.Channel.release(move commands)
+            std.sync.Channel.release(move events)
+            std.sys.Fs.remove_tree(r.dir)?
+        } }
+    }
+}
+
+test "the scripted feed shows every state, and an app that stops reading gets the rest later" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let commands = command_channel()
+        let events = event_channel()
+        let s = threet.model.State.new("run", [])
+        let out: Vec<threet.model.Effect> = []
+        let now: i64 = 0
+        let away: Vec<threet.model.EnvReason> = []
+        let unpaired = false
+        let restarted = false
+        let all_away = false
+        scope {
+            let t = fork { run_fake(60, commands, events) }
+            std.sys.Clock.sleep(std.time.millis(300))
+            assert events.len() <= 33
+            loop {
+                let got = events.recv_timeout(500_000_000)
+                let .Ok(event) = move got else { break }
+                now += 20
+                s.step(.Net { event }, now, mut out)
+                s.step(.Tick, now, mut out)
+                if s.env(SERVER) is .Some(e) { if !away.contains(e.reason) { away.push(e.reason) } }
+                match s.recovery() { .Unpaired => { unpaired = true }, .CoreRestarting { .. } => { restarted = true }, .AllAway { .. } => { all_away = true }, _ => {} }
+                if unpaired && s.group("group-a") is .Some(g) && g.spans { break }
+            }
+            std.sync.Channel.close(commands)
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move events)
+        std.test.assert_eq("unpaired, restarted, all away", "$unpaired $restarted $all_away", "true true true")
+        std.test.assert_eq("reasons to be away", "${away.len()}", "14")
+        assert s.is_present(on(DESK, "fake-1")) && s.is_present(on(SERVER, "fake-1"))
+    }
+}

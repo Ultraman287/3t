@@ -1,0 +1,13 @@
+t01	Open the T three thread and tell it to run the tests again.	Open the T3 thread and tell it to run the tests again.	T3
+t02	The Blood compiler refuses the open X R swapchain binding, so fix the foreign struct.	The Blood compiler refuses the OpenXR swapchain binding, so fix the foreign struct.	Blood,OpenXR
+t03	Move the login endpoint behind the new middleware and return a four oh one.	Move the login endpoint behind the new middleware and return a 401.	
+t05	Use the Vulkan quad layer on the Steam Frame and keep the eye gaze highlight stable.	Use the Vulkan quad layer on the Steam Frame and keep the eye gaze highlight stable.	Vulkan,Steam Frame
+t06	Ask the agent to rebase the branch and open a pull request on git hub.	Ask the agent to rebase the branch and open a pull request on GitHub.	GitHub
+t07	The build worker cannot reach the cache, check the docker compose file.	The build worker cannot reach the cache, check the Docker Compose file.	Docker
+t09	Port the renderer from type script to rust and close the web socket.	Port the renderer from TypeScript to Rust and close the WebSocket.	TypeScript,Rust,WebSocket
+g01	Please stop what you are doing and explain why the last change broke the build.	Please stop what you are doing and explain why the last change broke the build.	
+g02	That looks good, but rename the function and add a comment about the edge case.	That looks good, but rename the function and add a comment about the edge case.	
+g03	Can you summarise the last three messages and list what is still missing?	Can you summarise the last three messages and list what is still missing?	
+g04	No, go back to the previous version and try a smaller change first.	No, go back to the previous version and try a smaller change first.	
+g05	I need a fast answer, open the door and check the blood pressure result.	I need a fast answer, open the door and check the blood pressure result.	
+g06	Wait until the tests pass, then commit the work and write a short note for tomorrow.	Wait until the tests pass, then commit the work and write a short note for tomorrow.	

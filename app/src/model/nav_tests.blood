@@ -1,0 +1,245 @@
+/// Groups in the places, and the way into agents and back. docs/NAVIGATION.md, sections 2, 4 and 7.
+namespace threet.model
+
+priv fn in_group(id: str, order: str, group: str) -> ThreadRow { ThreadRow { order: order.clone(), group: group.clone(), group_name: if group.is_empty() { "" } else { "Name of $group" }, ..row(id, 5) } }
+
+priv fn stands_at(s: State) -> str {
+    let out: Vec<str> = []
+    for i in 0..SLOTS { out.push(if s.entry(i) is .Some(e) { match e { .Empty => "-", .Thread { key } => key.id.clone(), .Group { id } => "[$id]" } } else { "-" }) }
+    std.text.join(out, " ")
+}
+
+/// a b [g: c d e] f [h: i], and seven more by themselves.
+priv fn grouped() -> State {
+    let s = State.new("run", [key("a"), key("c")])
+    let out: Vec<Effect> = []
+    s.step(core_says(.Welcome { v: 2, core: "c", writes: true, features: ["older", "lineage"] }), 0, mut out)
+    s.step(core_says(.Envs { items: [machine("e", .Online)] }), 0, mut out)
+    let all: Vec<ThreadRow> = [in_group("a", "01", ""), in_group("b", "02", ""), in_group("c", "03", "g"), in_group("d", "04", "g"), in_group("e", "05", "g"), in_group("f", "06", ""), in_group("i", "07", "h")]
+    for n in 0..7 { all.push(in_group("n$n", "1$n", "")) }
+    s.step(live(all), 0, mut out)
+    s
+}
+
+priv fn press_card(mut s: State, slot: u64, now: i64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Slot { index: slot } }, now, mut out)
+    out
+}
+
+test "a group is one place, opens around the person, and gives everything back" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    assert stands_at(s) == "a b [g] f [h] n0" && s.pages() == 2
+    let _ = press_card(mut s, 2, 1000)
+    assert s.nav.group == .Some("g") && stands_at(s) == "c d e - - -" && s.open.is_none() && s.pages() == 1
+    // A new member goes to the end, although T3 has it first.
+    s.step(one(in_group("c0", "00", "g")), 2000, mut out)
+    assert stands_at(s) == "c d e c0 - -"
+    // One that leaves stays until the page turns; the other group counts it at once.
+    s.step(one(in_group("d", "04", "h")), 3000, mut out)
+    assert stands_at(s) == "c d e c0 - -" && (s.group("h") is .Some(h)) && h.members.len() == 2
+    let _ = press_card(mut s, 0, 4000)
+    assert s.open == .Some(key("c"))
+    s.step(.Back, 5000, mut out)
+    assert s.open.is_none() && s.nav.group == .Some("g")
+    s.step(.Back, 6000, mut out)
+    assert s.nav.group.is_none() && stands_at(s) == "a b [g] f [h] n0"
+    s.step(.Back, 7000, mut out)
+    assert s.notice is .Say { title, .. } && title == "Nothing to go back to"
+}
+
+test "a group of one opens, an empty one stays open, and the page comes back" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    s.step(.Next, 1000, mut out)
+    s.step(one(in_group("n1", "11", "k")), 1500, mut out)
+    // Joined just now, on show by itself: it stays, and its group has a place too.
+    assert stands_at(s) == "n1 n2 n3 n4 n5 n6"
+    s.step(.Prev, 2000, mut out)
+    s.step(.Next, 3000, mut out)
+    assert stands_at(s) == "- n2 n3 n4 n5 n6" && s.pages() == 3
+    s.step(.Next, 4000, mut out)
+    let _ = press_card(mut s, 0, 5000)
+    assert stands_at(s) == "n1 - - - - -"
+    s.step(gone("n1"), 6000, mut out)
+    assert s.nav.group == .Some("k") && s.slot(0) is .Some(p) && p.gone
+    s.step(.Back, 7000, mut out)
+    assert s.page == 2
+}
+
+test "words never go to a group, and one that waits for a thread finds it inside" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim: .Slot { index: 2 } }, 1000, mut out)
+    assert s.live().is_none() && s.notice is .GroupFirst
+    let _ = dictate(mut s, .Nothing, "hello", 2000, mut out)
+    let _ = press_card(mut s, 2, 6000)
+    assert s.nav.group == .Some("g") && s.live() is .Some(u) && u.target.is_none()
+    let _ = press_card(mut s, 0, 7000)
+    assert s.live() is .Some(v) && v.target == .Some(key("c")) && sends(out) == 0
+}
+
+priv fn relative(id: str, up: Vec<str>, talks: bool) -> Event {
+    core_says(.LineageIs { thread: key(id), lineage: Lineage { up: [Ancestor { thread: key(u), title: "title $u", opens: true } for u in up], talks, row: .Some(row(id, 9)), live: 1 } })
+}
+priv fn text_of(id: str, items: Vec<str>) -> Event {
+    core_says(.Items { thread: key(id), first: true, last: true, items: [Item { at_ms: 100, ..item(i, i) } for i in items] })
+}
+priv fn seen_live(mut s: State, id: str, items: Vec<str>, now: i64) { seen(mut s, id, items, false, now) }
+priv fn seen(mut s: State, id: str, items: Vec<str>, has_older: bool, now: i64) {
+    let out: Vec<Effect> = []
+    s.step(text_of(id, items), now, mut out)
+    s.step(core_says(.View { thread: key(id), state: .Live, has_older, text: "" }), now, mut out)
+}
+
+test "back through group, thread, child and grandchild ends where it began" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 2, 1000)
+    let _ = press_card(mut s, 0, 2000)
+    seen_live(mut s, "c", ["1", "2", "3"], 2000)
+    s.step(relative("c", [], true), 2000, mut out)
+    s.step(.Turn { face: .Agents }, 2500, mut out)
+    assert s.nav.face == .Agents
+    let place = Mark { item: "2", at_ms: 100, above: 12.0 }
+    s.step(.Go { thread: key("kid"), mark: .Some(place.clone()) }, 3000, mut out)
+    seen_live(mut s, "kid", ["k"], 3000)
+    s.step(relative("kid", ["c"], true), 3000, mut out)
+    assert s.is_present(key("kid")) && s.nav.face == .Text
+    s.step(.Go { thread: key("grandkid"), mark: .None }, 4000, mut out)
+    seen_live(mut s, "grandkid", ["g"], 4000)
+    s.step(relative("grandkid", ["c", "kid"], false), 4000, mut out)
+    // It only reads: nothing is recorded, and the one above is named.
+    s.step(.TalkDown { aim: .Reader }, 4500, mut out)
+    assert s.live().is_none() && s.notice is .Say { text, .. } && text == "Write to title kid."
+    s.step(.Back, 5000, mut out)
+    // What was seen before is there at once, marked as old.
+    assert s.open == .Some(key("kid")) && s.items.len() == 1 && s.view is .Cached
+    s.step(.Back, 6000, mut out)
+    assert s.open == .Some(key("c")) && s.nav.face == .Agents && s.items.len() == 3 && s.nav.want is .Some(m) && m.item == "2"
+    // The interface finds it once the text is current.
+    s.step(.ReaderExtent { max: 900.0 }, 6000, mut out)
+    s.step(.Landed { scroll: 300.0, found: true }, 6000, mut out)
+    assert s.nav.want.is_some() && s.scroll == 300.0
+    seen_live(mut s, "c", ["1", "2", "3", "4"], 6500)
+    s.step(.Landed { scroll: 340.0, found: true }, 6500, mut out)
+    assert s.nav.want.is_none() && s.scroll == 340.0
+    s.step(.Back, 7000, mut out)
+    assert s.nav.face == .Text && s.open == .Some(key("c"))
+    s.step(.Back, 8000, mut out)
+    assert s.open.is_none() && s.nav.group == .Some("g") && s.nav.trail.is_empty()
+    s.step(.Back, 9000, mut out)
+    assert stands_at(s) == "a b [g] f [h] n0"
+}
+
+/// Agent "kid" of thread c, open and live, with a run and a request of its own.
+priv fn at_agent(talks: bool) -> State {
+    let s = grouped()
+    s.reach = .All
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 2, 1000)
+    let _ = press_card(mut s, 0, 2000)
+    seen_live(mut s, "c", ["1"], 2000)
+    s.step(.Go { thread: key("kid"), mark: .None }, 3000, mut out)
+    seen_live(mut s, "kid", ["k"], 3000)
+    s.step(core_says(.LineageIs { thread: key("kid"), lineage: Lineage { up: [Ancestor { thread: key("c"), title: "title c", opens: true }], talks, row: .Some(ThreadRow { run: "kid-run", ..row("kid", 9) }), live: 1 } }), 3000, mut out)
+    s
+}
+
+test "words, a stop and an answer at an agent go to that agent and its own run" {
+    let s = at_agent(true)
+    let out: Vec<Effect> = []
+    assert s.barred(key("kid")).is_none() && s.run_of(key("kid")) == "kid-run"
+    let _ = dictate(mut s, .Reader, "go on", 4000, mut out)
+    assert did(press(mut s, .Words, 7000)) == "e/kid send steer kid-run go on"
+    let t = at_agent(true)
+    let _ = press(mut t, .Reader, 4000)
+    assert t.sheet is .Some(sheet) && sheet.thread == key("kid") && (sheet.page is .Stop { run }) && run == "kid-run"
+    assert did(hold(mut t, 5000)) == "e/kid stop kid-run"
+    let q = at_agent(true)
+    q.step(core_says(.LineageIs { thread: key("kid"), lineage: Lineage { talks: true, row: .Some(row("kid", 9)), live: 0 } }), 3500, mut out)
+    q.step(core_says(.Asks { thread: key("kid"), first: true, last: true, items: [approval("a", "d1")] }), 3500, mut out)
+    let _ = press(mut q, .Reader, 4000)
+    let _ = press(mut q, .Choice { index: 0 }, 5000)
+    assert did(hold(mut q, 6000)) == "e/kid answer a d1 [decline]  ()"
+    // Left for the thread above, what is said goes there.
+    q.step(.Back, 8000, mut out)
+    let _ = dictate(mut q, .Reader, "and you", 9000, mut out)
+    assert did(press(mut q, .Words, 12_000)) == "e/c send auto  and you"
+}
+
+test "an agent of the provider's takes no words, no stop and no answer" {
+    let s = at_agent(false)
+    let out: Vec<Effect> = []
+    s.step(core_says(.Asks { thread: key("kid"), first: true, last: true, items: [approval("a", "d1")] }), 3500, mut out)
+    assert s.barred(key("kid")) == .Some(.Provider) && s.actions(key("kid")).is_empty()
+    assert did(press(mut s, .Reader, 4000)) == "" && s.sheet.is_none()
+    assert s.notice is .Say { text, .. } && text == "Write to title c."
+    s.step(.TalkDown { aim: .Reader }, 5000, mut out)
+    assert s.live().is_none() && sends(out) == 0
+}
+
+test "a step whose thread was deleted is skipped, and a card starts a new way" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 0, 1000)
+    s.step(.Go { thread: key("b"), mark: .None }, 2000, mut out)
+    s.step(.Go { thread: key("f"), mark: .None }, 3000, mut out)
+    s.step(gone("b"), 3500, mut out)
+    s.step(.Back, 4000, mut out)
+    assert s.open == .Some(key("a"))
+    s.step(.Go { thread: key("f"), mark: .None }, 5000, mut out)
+    let _ = press_card(mut s, 5, 6000)
+    s.step(.Back, 7000, mut out)
+    assert s.open.is_none()
+}
+
+test "older text is asked for three times at most to find the place again" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 0, 1000)
+    s.step(.Go { thread: key("b"), mark: .Some(Mark { item: "old", at_ms: 1, above: 0.0 }) }, 2000, mut out)
+    s.step(.Back, 3000, mut out)
+    out = []
+    for n in 0..6 {
+        seen(mut s, "a", ["x$n"], true, 4000)
+        s.step(.Landed { scroll: 50.0, found: false }, 4000, mut out)
+    }
+    assert count(out, "older") == 3 && s.nav.want.is_none()
+}
+
+test "what needs the person: T3's urgency, then the longest wait, and the one below that asks" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    assert s.next_need().is_none()
+    s.step(one(ThreadRow { status: .Approval, updated_ms: 50, ..in_group("a", "01", "") }), 1000, mut out)
+    s.step(one(ThreadRow { status: .Input, updated_ms: 90, ..in_group("b", "02", "") }), 1000, mut out)
+    s.step(one(ThreadRow { status: .Input, updated_ms: 70, waiter_env: "e", waiter_thread: "kid", waiter_title: "Reviewer 2", waiter_status: .Input, ..in_group("c", "03", "g") }), 1000, mut out)
+    let n = s.next_need()
+    assert n is .Some(x) && x.thread == key("kid") && x.more == 2 && x.place == "Name of g / title c / Reviewer 2"
+    s.step(.Go { thread: key("kid"), mark: .None }, 2000, mut out)
+    assert s.next_need() is .Some(y) && y.thread == key("b") && y.more == 1
+    // Nothing of a machine that is away is offered: it may be answered long since.
+    s.step(core_says(.EnvIs { item: machine("e", .Offline) }), 3000, mut out)
+    assert s.next_need().is_none()
+}
+
+test "places, groups and the open one outlive a restart" {
+    let s = grouped()
+    let out: Vec<Effect> = []
+    let _ = press_card(mut s, 2, 1000)
+    let .Some(r) = State.restore(s.save(), "run2", [], 2000) else { assert false; return }
+    r.step(core_says(.Welcome { v: 2, core: "c2", writes: true, features: [] }), 3000, mut out)
+    r.step(core_says(.Envs { items: [machine("e", .Online)] }), 3000, mut out)
+    let all: Vec<ThreadRow> = [in_group("z", "00", ""), in_group("a", "01", ""), in_group("b", "02", ""), in_group("e", "03", "g"), in_group("d", "04", "g"), in_group("f", "06", ""), in_group("i", "07", "h")]
+    r.step(live(all), 3000, mut out)
+    assert r.nav.group == .Some("g")
+    r.step(.Back, 9000, mut out)
+    assert std.text.starts_with(stands_at(r), "a b [g] f [h]")
+}
+
+test "the list and the places show the same threads" {
+    let s = grouped()
+    assert s.in_t3_order().len() == 14 && [s.places[i].row.id.clone() for i in s.in_t3_order()][0] == "a"
+}

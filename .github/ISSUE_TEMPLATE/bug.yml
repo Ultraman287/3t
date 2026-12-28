@@ -1,0 +1,24 @@
+name: Something is wrong
+description: It does not work, or not as you expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave out logins, pairing links, gaze recordings and the text of real threads.
+        Could it send something to the wrong place, or let somebody in? Then report it privately, on the Security tab.
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+      placeholder: I looked at ..., pressed ..., and ...
+    validations: { required: true }
+  - type: input
+    attributes:
+      label: Versions
+      description: "The app: `~/3t/install.sh status`. T3 Code: Settings. SteamOS: Settings, System."
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: The end of the log
+      description: "`~/3t/run.sh log`, on the headset. Read it before you paste it."
+      render: text

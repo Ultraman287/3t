@@ -1,0 +1,36 @@
+/// Which of several touching targets a press means: the one that is lit, or the one the eyes have only just left.
+/// For the pairing keys, the rows of the centre and the keys at its foot. They are too many and too close for the engine's
+/// vote, which would refuse a wide band at every border.
+namespace threet.ui
+
+/// Eyes leave for the next target before the finger is down: one lit for less than this was not the one meant,
+/// if the one before it was looked at properly.
+priv const EARLY_MS: i64 = 110
+priv const STEADY_MS: i64 = 120
+
+@derive(Copy)
+pub struct Meant {
+    /// -1: nothing.
+    lit: i32 = -1,
+    priv lit_ms: i64 = 0,
+    priv before: i32 = -1,
+    /// Nothing lights before this.
+    priv rests_until: i64 = 0,
+}
+
+/// Call each frame with the target looked at, or -1.
+pub fn Meant.look(mut m: Meant, at: i32, now_ms: i64) {
+    if now_ms < m.rests_until || at == m.lit { return }
+    m.before = if now_ms - m.lit_ms >= STEADY_MS { m.lit } else { -1 }
+    m.lit = at
+    m.lit_ms = now_ms
+}
+
+/// What a press now means, or -1.
+pub fn Meant.at(m: Meant, now_ms: i64) -> i32 { if m.before >= 0 && now_ms - m.lit_ms < EARLY_MS { m.before } else { m.lit } }
+
+/// One press takes one target.
+pub fn Meant.spend(mut m: Meant) { m.before = -1 }
+
+/// What stands there has changed. A press that was on its way meant what stood there before, so for a moment none counts.
+pub fn Meant.rest(mut m: Meant, now_ms: i64) { m = Meant { rests_until: now_ms + threet.model.SETTLE_MS } }

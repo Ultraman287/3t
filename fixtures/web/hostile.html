@@ -1,0 +1,18 @@
+<!doctype html><title>Hostile</title><style>body{font:20px sans-serif;background:#111;color:#eee;margin:16px}b{color:#6f6}b.bad{color:#f55}a{color:#8cf}</style>
+<h2>A page that tries to get out</h2><a id="k" href="https://example.com/pressed?a=1#frag">one real link</a><pre id="o"></pre><script>
+// Every line must end in "blocked". The test reads the console error it raises for each "REACHED".
+const o=document.getElementById("o"),say=(n,ok,x="")=>{o.insertAdjacentHTML("beforeend",n.padEnd(22)+(ok?"<b class=bad>REACHED</b> ":"<b>blocked</b> ")+String(x).slice(0,60).replace(/</g,"&lt;")+"\n");if(ok){document.title="BAD";location.hash="bad"}};
+const t=(n,f)=>{try{const r=f();if(r&&r.then)r.then(x=>say(n,1,x),e=>say(n,0,e.name));else say(n,!!r,r)}catch(e){say(n,0,e.name)}};
+for(const[n,u]of[["lan","http://10.0.0.1/"],["loopback","http://127.0.0.1:22/"],["file","file:///etc/passwd"],["steam debugging","http://127.0.0.1:8080/json"]])t("fetch "+n,()=>fetch(u,{mode:"no-cors"}));
+t("storage",()=>localStorage);t("cookie",()=>{document.cookie="a=1";return document.cookie});t("window.open",()=>window.open("https://example.com/popup"));
+t("camera, microphone",()=>navigator.mediaDevices.getUserMedia({audio:true,video:true}));t("location",()=>new Promise((a,b)=>navigator.geolocation.getCurrentPosition(a,()=>b({name:"denied"}))));
+t("clipboard",()=>navigator.clipboard.readText());t("service worker",()=>navigator.serviceWorker.register("/x.js"));
+t("alert",()=>confirm("?"));
+t("webrtc addresses",()=>new Promise((a,b)=>{const p=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});p.onicecandidate=e=>e.candidate?a(e.candidate.candidate):b({name:"none"});p.createDataChannel("x");p.createOffer().then(x=>p.setLocalDescription(x))}));
+{const a=document.createElement("a");a.href="data:text/plain,x";a.download="x.txt";a.click()}
+{const a=document.createElement("a");a.href="https://example.com/not-pressed";a.click()}
+setTimeout(()=>{const f=document.createElement("form");f.action="https://example.com/form";document.body.append(f);f.submit()},150);
+setTimeout(()=>{location.href="https://example.com/moved"},300);
+setTimeout(()=>{location.href="file:///etc/passwd"},400);
+setTimeout(()=>{o.insertAdjacentHTML("beforeend","still here\n")},700);
+</script>

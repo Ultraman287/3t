@@ -1,0 +1,120 @@
+/// Where everything sits. Pure: the interface places panels with it and targeting hit-tests against it,
+/// so the outline and the hit area can never disagree.
+/// Angles are degrees seen from the workspace origin: azimuth to the right, elevation up.
+namespace threet.ui
+
+pub const DISTANCE_M: f32 = 1.5
+/// Texture pixels per degree. Every pixel size in this package assumes it.
+pub const PPD: f32 = 30.0
+
+pub const SLOTS: u64 = 6
+pub const CARD_W: f32 = 17.0
+pub const CARD_H: f32 = 11.0
+pub const COLUMN_AZ: f32 = 28.0
+pub const ROW_EL: f32 = 13.0
+pub const READER_W: f32 = 34.0
+pub const READER_H: f32 = 36.0
+
+/// A rectangle of the view: its centre and its angular size.
+@derive(Copy)
+pub struct Area { az: f32, el: f32, w: f32, h: f32 }
+
+/// A pose and size ready for `Panel.place`.
+@derive(Copy)
+pub struct Placement { pose: threet.tx.Pose, w_m: f32, h_m: f32 }
+
+/// Slots 0, 1, 2 are the left column from the top; 3, 4, 5 the right column from the top.
+pub fn slot_area(slot: u64) -> Area requires slot < SLOTS {
+    let row = (slot % 3).to_i64().to_f32()
+    Area { az: if slot < 3 { -COLUMN_AZ } else { COLUMN_AZ }, el: ROW_EL * (1.0 - row), w: CARD_W, h: CARD_H }
+}
+
+pub fn reader_area() -> Area { Area { az: 0.0, el: 0.0, w: READER_W, h: READER_H } }
+
+/// Three keys under the reader, as wide as it.
+pub fn foot_area() -> Area { Area { az: 0.0, el: -21.4, w: READER_W, h: 5.0 } }
+
+/// Reader and foot as one: aiming tells the centre from the cards, and what is inside it by `on_centre`.
+pub fn centre_area() -> Area {
+    let top = READER_H / 2.0
+    let bottom = foot_area().el - foot_area().h / 2.0
+    Area { az: 0.0, el: (top + bottom) / 2.0, w: READER_W, h: top - bottom }
+}
+
+/// Where a look meets the plane of the centre panel, in its pixels. Exact, because rows touch: at a corner of the panel the
+/// angles alone are off by almost a degree.
+pub fn on_centre(az: f32, el: f32) -> (f32, f32) {
+    let (a, e) = (radians(az), radians(el))
+    let x = std.f64.tan(a) / std.f64.tan(radians(READER_W) / 2.0)
+    let y = std.f64.tan(e) / std.f64.cos(a) / std.f64.tan(radians(READER_H) / 2.0)
+    (READER_PX_W / 2.0 * (1.0 + x.to_f32()), READER_PX_H / 2.0 * (1.0 - y.to_f32()))
+}
+
+/// The same area with `by` degrees added on every side.
+pub fn Area.grown(a: Area, by: f32) -> Area { Area { w: a.w + 2.0 * by, h: a.h + 2.0 * by, ..a } }
+
+/// The area of a pixel box on the centre panel when that panel fills `a`.
+pub fn Area.part(a: Area, x: f32, y: f32, w: f32, h: f32) -> Area {
+    let (kx, ky) = (a.w / READER_PX_W, a.h / READER_PX_H)
+    Area { az: a.az + (x + w / 2.0 - READER_PX_W / 2.0) * kx, el: a.el - (y + h / 2.0 - READER_PX_H / 2.0) * ky, w: w * kx, h: h * ky }
+}
+
+/// The same rectangle for targeting, which knows nothing of panels.
+pub fn Area.target(a: Area, slot: i32) -> threet.targeting.Region {
+    threet.targeting.Region { slot, rect: threet.targeting.Rect.centred(a.az, a.el, a.w, a.h) }
+}
+
+/// How far a direction lies outside the area, in degrees. 0 inside.
+pub fn Area.distance(a: Area, az: f32, el: f32) -> f32 {
+    let dx = std.num.max(abs32(az - a.az) - a.w / 2.0, 0.0f32)
+    let dy = std.num.max(abs32(el - a.el) - a.h / 2.0, 0.0f32)
+    std.f64.hypot(dx.to_f64(), dy.to_f64()).to_f32()
+}
+
+/// The pose that puts an area `DISTANCE_M` away, facing the head, without roll.
+pub fn Area.place(a: Area) -> Placement {
+    let yaw = -radians(a.az)
+    let pitch = radians(a.el)
+    let (sy, cy) = (std.f64.sin(yaw / 2.0), std.f64.cos(yaw / 2.0))
+    let (sp, cp) = (std.f64.sin(pitch / 2.0), std.f64.cos(pitch / 2.0))
+    let d = DISTANCE_M.to_f64()
+    let flat = std.f64.cos(pitch) * d
+    Placement {
+        pose: threet.tx.Pose {
+            px: (-std.f64.sin(yaw) * flat).to_f32()
+            py: (std.f64.sin(pitch) * d).to_f32()
+            pz: (-std.f64.cos(yaw) * flat).to_f32()
+            qx: (cy * sp).to_f32()
+            qy: (sy * cp).to_f32()
+            qz: (-sy * sp).to_f32()
+            qw: (cy * cp).to_f32()
+        }
+        w_m: (2.0 * d * std.f64.tan(radians(a.w) / 2.0)).to_f32()
+        h_m: (2.0 * d * std.f64.tan(radians(a.h) / 2.0)).to_f32()
+    }
+}
+
+/// Azimuth and elevation of the ray along -Z of a pose, in degrees.
+pub fn ray_angles(p: threet.tx.Pose) -> (f32, f32) {
+    let (x, y, z, w) = (p.qx.to_f64(), p.qy.to_f64(), p.qz.to_f64(), p.qw.to_f64())
+    let dx = -2.0 * (x * z + w * y)
+    let dy = -2.0 * (y * z - w * x)
+    let dz = -(1.0 - 2.0 * (x * x + y * y))
+    let az = std.f64.atan2(dx, -dz)
+    let el = std.f64.atan2(dy, std.f64.hypot(dx, dz))
+    ((az * 180.0 / std.f64.PI).to_f32(), (el * 180.0 / std.f64.PI).to_f32())
+}
+
+/// The same orientation, moved right and up by metres in the panel's own plane.
+pub fn threet.tx.Pose.moved(p: threet.tx.Pose, right: f32, up: f32) -> threet.tx.Pose {
+    let (x, y, z, w) = (p.qx, p.qy, p.qz, p.qw)
+    threet.tx.Pose {
+        px: p.px + right * (1.0 - 2.0 * (y * y + z * z)) + up * 2.0 * (x * y - w * z)
+        py: p.py + right * 2.0 * (x * y + w * z) + up * (1.0 - 2.0 * (x * x + z * z))
+        pz: p.pz + right * 2.0 * (x * z - w * y) + up * 2.0 * (y * z + w * x)
+        ..p
+    }
+}
+
+priv fn radians(deg: f32) -> f64 { deg.to_f64() * std.f64.PI / 180.0 }
+priv fn abs32(x: f32) -> f32 { if x < 0.0 { -x } else { x } }

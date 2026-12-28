@@ -1,0 +1,355 @@
+{
+ "type": "question-multi",
+ "about": "Several choices with a minimum.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 108,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "waiting",
+    "pendingRuntimeRequest": {
+     "id": "request-question-multi",
+     "kind": "user_input",
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "blocking": true
+    },
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 109,
+   "event": {
+    "id": "event-109",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "runtime-request.updated",
+    "payload": {
+     "id": "request-question-multi",
+     "nodeId": "node-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeRequestRef": null,
+     "kind": "user_input",
+     "status": "pending",
+     "responseCapability": {
+      "type": "live",
+      "providerSessionId": "provider-session-1"
+     },
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "resolvedAt": null
+    }
+   }
+  },
+  {
+   "kind": "event",
+   "sequence": 110,
+   "event": {
+    "id": "event-110",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-question-multi",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "user_input_request",
+     "requestId": "request-question-multi",
+     "questions": [
+      {
+       "id": "checks",
+       "header": "Checks",
+       "question": "Which checks should block a merge?",
+       "options": [
+        {
+         "label": "Types",
+         "description": "Type check.",
+         "value": "types"
+        },
+        {
+         "label": "Unit tests",
+         "description": "The fast suite.",
+         "value": "unit"
+        },
+        {
+         "label": "Browser tests",
+         "description": "About ten minutes.",
+         "value": "browser"
+        }
+       ],
+       "multiSelect": true,
+       "minSelections": 1
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "question-multi.choose",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-question-multi.choose",
+    "threadId": "thread-1",
+    "requestId": "request-question-multi",
+    "answers": {
+     "checks": [
+      "types",
+      "unit"
+     ]
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "answered": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 103,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "status": "running",
+      "pendingRuntimeRequest": null,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ],
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 104,
+     "event": {
+      "id": "event-104",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-question-multi",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "user_input",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "answers": {
+        "checks": [
+         "types",
+         "unit"
+        ]
+       }
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 105,
+     "event": {
+      "id": "event-105",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-question-multi",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "user_input_request",
+       "requestId": "request-question-multi",
+       "questions": [
+        {
+         "id": "checks",
+         "header": "Checks",
+         "question": "Which checks should block a merge?",
+         "options": [
+          {
+           "label": "Types",
+           "description": "Type check.",
+           "value": "types"
+          },
+          {
+           "label": "Unit tests",
+           "description": "The fast suite.",
+           "value": "unit"
+          },
+          {
+           "label": "Browser tests",
+           "description": "About ten minutes.",
+           "value": "browser"
+          }
+         ],
+         "multiSelect": true,
+         "minSelections": 1
+        }
+       ],
+       "questionAnswer": {
+        "requestId": "request-question-multi",
+        "answers": {
+         "checks": [
+          "types",
+          "unit"
+         ]
+        },
+        "attachmentsByQuestionId": {},
+        "questionTextById": {
+         "checks": "Which checks should block a merge?"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "cancelled": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 106,
+     "event": {
+      "id": "event-106",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-question-multi",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "user_input",
+       "status": "cancelled",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z"
+      }
+     }
+    }
+   ]
+  },
+  "answeredByAgent": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 107,
+     "event": {
+      "id": "event-107",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-question-multi",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "user_input_request",
+       "requestId": "request-question-multi",
+       "questions": [
+        {
+         "id": "checks",
+         "header": "Checks",
+         "question": "Which checks should block a merge?",
+         "options": [
+          {
+           "label": "Types",
+           "description": "Type check.",
+           "value": "types"
+          },
+          {
+           "label": "Unit tests",
+           "description": "The fast suite.",
+           "value": "unit"
+          },
+          {
+           "label": "Browser tests",
+           "description": "About ten minutes.",
+           "value": "browser"
+          }
+         ],
+         "multiSelect": true,
+         "minSelections": 1
+        }
+       ],
+       "answeredBy": {
+        "threadId": "thread-parent",
+        "title": "Coordinator"
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-question-multi.choose",
+    "commandType": "runtime-request.respond",
+    "message": "Runtime request request-question-multi is resolved."
+   }
+  }
+ ]
+}

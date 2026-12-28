@@ -1,0 +1,72 @@
+namespace threet.model
+
+priv fn words_now(s: State) -> str { if s.live() is .Some(u) { u.text.clone() } else { "" } }
+priv fn file(path: str) -> DiffFile { DiffFile { path: path.clone(), added: 1, lines: "@1 1\n+a" } }
+
+/// Thread t0 open in the reader, with a turn's changes and two pull requests.
+priv fn reviewed(files: Vec<DiffFile>) -> State {
+    let s = ready(2, ["t0"])
+    let out: Vec<Effect> = []
+    s.features.push("diff")
+    s.features.push("pull")
+    s.step(one(ThreadRow { pulls: [Pull { repo: "r", number: 7, state: "open" }, Pull { repo: "r", number: 9 }], ..row("t0", 2000) }), 1000, mut out)
+    s.step(.Go { thread: key("t0"), mark: .None }, 1000, mut out)
+    s.step(.OpenDiff { item: "c1" }, 1100, mut out)
+    s.step(core_says(.DiffIs { thread: key("t0"), item: "c1", ok: true, first: true, last: true, files: files.clone(), more: 0, cut: false, text: "" }), 1200, mut out)
+    s
+}
+
+test "from the text to the files to one of them, and back the same way" {
+    let s = reviewed([file("src/a.ts"), file("src/b.ts")])
+    let out: Vec<Effect> = []
+    assert s.nav.face == .Files && (s.review.state is .Live)
+    s.step(.ShowFile { index: 0 }, 1300, mut out)
+    s.step(.ReviewSeen { max: 300.0, from: 3, to: 9 }, 1300, mut out)
+    s.step(.Scroll { by: -500.0 }, 1300, mut out)
+    assert s.nav.face == .Diff && s.review.scroll == 300.0
+    s.step(.Next, 1400, mut out)
+    assert s.review.at == 1 && s.review.scroll == 0.0 && s.open.is_some()
+    s.step(.Next, 1500, mut out)
+    assert s.review.at == 1
+    s.step(.Back, 1600, mut out)
+    assert s.nav.face == .Files
+    s.step(.Back, 1700, mut out)
+    assert s.nav.face == .Text && s.open.is_some()
+    s.step(.Back, 1800, mut out)
+    assert s.open.is_none()
+}
+
+test "one file is opened at once, and an answer for another turn is not taken" {
+    let s = reviewed([file("a.ts")])
+    let out: Vec<Effect> = []
+    assert s.nav.face == .Diff
+    s.step(.Back, 1300, mut out)
+    assert s.nav.face == .Text
+    s.step(.OpenDiff { item: "" }, 1400, mut out)
+    s.step(core_says(.DiffIs { thread: key("t0"), item: "c1", ok: true, first: true, last: true, files: [file("a.ts")], more: 0, cut: false, text: "" }), 1500, mut out)
+    assert s.review.state is .Loading
+}
+
+test "words said over a diff name the file and the lines, once, and can be seen before they go" {
+    let s = reviewed([file("src/a.ts")])
+    let out: Vec<Effect> = []
+    s.step(.ReviewSeen { max: 0.0, from: 40, to: 62 }, 1300, mut out)
+    let _ = dictate(mut s, .Reader, "Why is this here?", 2000, mut out)
+    assert sends(out) == 0
+    std.test.assert_eq("the draft", words_now(s), "Why is this here? (about src/a.ts, lines 40-62)")
+    let _ = dictate(mut s, .Reader, "Take it out.", 6000, mut out)
+    std.test.assert_eq("said once", "${std.text.count(words_now(s), "(about")}", "1")
+}
+
+test "a pull request's page is asked for by its number" {
+    let s = reviewed([file("a.ts")])
+    let out: Vec<Effect> = []
+    s.step(.OpenPull, 1300, mut out)
+    s.step(.Next, 1400, mut out)
+    let asked: Vec<str> = []
+    for e in out { if e is .Core { command: .Pull { number, .. } } { asked.push("$number") } }
+    std.test.assert_eq("asked for", std.text.join(asked, " "), "7 9")
+    assert s.about() == "(about pull request #9)"
+    s.step(.Back, 1500, mut out)
+    assert s.nav.face == .Text
+}

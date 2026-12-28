@@ -1,0 +1,34 @@
+# Groups and agents, the whole app with the scripted feed: open the group, a member, its agents, one of them, and back.
+0      gaze=0,0
+2500   shot=1-all
+2600   gaze=-28,13
+3100   down=select
+3160   down=
+3900   shot=2-group
+4000   gaze=-28,13
+4500   down=select
+4560   down=
+5300   gaze=0,-21.4
+5700   shot=3-reader
+5800   down=select
+5860   down=
+6400   gaze=0,12.5
+6900   shot=4-agents
+7000   down=select
+7060   down=
+7800   gaze=-11.5,-21.4
+8300   shot=5-child
+8400   down=select
+8460   down=
+9100   shot=6-back
+9200   down=back
+9260   down=
+9500   down=back
+9560   down=
+9800   down=back
+9860   down=
+10500  shot=7-all-again
+10600  gaze=0,0 scroll=-0.7
+11200  scroll=0
+11800  shot=8-scrolled
+12000  gaze=0,0

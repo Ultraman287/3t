@@ -1,0 +1,36 @@
+/// The pure parts of the web panel. The library itself is tested by tests/web/run.sh.
+namespace threet.web
+
+test "numbers from C become states, and unknown ones are safe" {
+    assert state_of(0) == State.Closed && state_of(1) == State.Waiting && state_of(2) == State.Starting
+    assert state_of(3) == State.Loading && state_of(4) == State.Shown && state_of(5) == State.Failed
+    assert state_of(-1) == State.Closed && state_of(99) == State.Closed
+}
+
+test "a link without an address is no event" {
+    assert event_of(2, "") == .None
+    assert event_of(2, "https://example.com/") == .Some(Event.Link("https://example.com/"))
+    assert event_of(1, "") == .Some(Event.Loaded) && event_of(77, "x") == .None
+}
+
+test "the browser's state carries its progress" {
+    assert browser_of(BrowserInfo { state: 0, percent: 0, done_mb: 0, total_mb: 130 }) == Browser.Missing { total_mb: 130 }
+    assert browser_of(BrowserInfo { state: 1, percent: 40, done_mb: 52, total_mb: 130 }) == Browser.Installing { percent: 40, done_mb: 52, total_mb: 130 }
+    assert browser_of(BrowserInfo { state: 2, percent: 100, done_mb: 130, total_mb: 130 }) == Browser.Ready
+}
+
+test "a hit in metres becomes panel pixels, and none outside" {
+    let (x, y) = panel_point(0.0, 0.0, 0.9, 0.675, 1200.0, 900.0) ?? (0.0, 0.0)
+    assert x == 600.0 && y == 450.0
+    let (l, t) = panel_point(-0.45, 0.3375, 0.9, 0.675, 1200.0, 900.0) ?? (9.0, 9.0)
+    assert l == 0.0 && t == 0.0
+    assert panel_point(0.46, 0.0, 0.9, 0.675, 1200.0, 900.0) == .None
+    assert panel_point(0.0, 0.0, 0.0, 0.675, 1200.0, 900.0) == .None
+}
+
+test "the host of a link stands apart from what the page chose" {
+    assert host_of("https://a.example/b?c") == "a.example" && host_of("http://a.example:8080") == "a.example:8080"
+    assert host_of("https://a.example?https://b.example/") == "a.example" && host_of("https://a.example#b") == "a.example"
+    assert host_of("https://good.example@evil.example/a@b") == "evil.example"
+    assert host_of("file:///x") == "" && host_of("") == ""
+}

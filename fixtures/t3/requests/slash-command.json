@@ -1,0 +1,60 @@
+{
+ "type": "slash-command",
+ "about": "A slash command is an ordinary message whose text starts with it; while a turn runs it queues.",
+ "shell": [],
+ "thread": [],
+ "answers": [
+  {
+   "name": "slash-command.compact",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-slash-command.compact",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-slash-command.compact",
+    "attachments": [],
+    "text": "/compact",
+    "deliveryIntent": "auto",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "slash-command.logout",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate",
+    "providers:manage"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-slash-command.logout",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-slash-command.logout",
+    "attachments": [],
+    "text": "/logout",
+    "deliveryIntent": "auto",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   },
+   "elsewhere": true
+  }
+ ],
+ "outcomes": {},
+ "refusals": []
+}

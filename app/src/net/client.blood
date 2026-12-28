@@ -1,0 +1,231 @@
+/// The link to the core: starts it, keeps it, restarts it. `run` belongs on its own thread and talks to the app only through
+/// the two channels. It holds no state of T3's: when the app stops reading, this stops reading, and the core keeps only the
+/// newest state until there is room again (docs/PROTOCOL.md, 8).
+namespace threet.net
+
+priv const MS: u64 = 1_000_000
+/// How long one wait for the socket lasts; also the longest a command waits to be picked up.
+priv const SLICE_MS: u64 = 15
+/// The protocol's longest line from the core.
+priv const MAX_LINE: u64 = 262_144
+/// Commands the core has not taken. It stops reading while the app does, but never for this much.
+priv const MAX_TX: u64 = 1_048_576
+/// Damaged lines in a row before the core is given up.
+priv const MAX_BAD: u64 = 5
+/// A core that lived this long had no trouble starting: the pause before the next start is short again.
+priv const SOUND_MS: u64 = 30_000
+
+pub struct Config {
+    /// Action ids are `<run>.<n>`. New for every run of the app.
+    pub run: str,
+    /// Absolute path of the program that is the core.
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub ping_ms: u64 = 5_000,
+    pub silent_ms: u64 = 15_000,
+    pub retry_ms: u64 = 500,
+    pub max_retry_ms: u64 = 15_000,
+    /// How long the core may take to leave when asked to.
+    pub leave_ms: i32 = 2_000,
+    /// Events waiting in the channel at which nothing more is read.
+    pub queue: u64 = 48,
+}
+
+/// The core is installed beside the app, as `core/run`. THREET_CORE names another one, for tests.
+pub fn default_config(run: str) -> Config needs { std.sys.Env, std.sys.Fs } {
+    Config { run: run.clone(), program: std.sys.Env.var("THREET_CORE") ?? "${own_dir()}/core/run" }
+}
+
+/// Where this program lies.
+pub fn own_dir() -> str needs { std.sys.Fs } {
+    let own = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => "" }
+    own[0..std.text.rfind(own, "/") ?? 0].clone()
+}
+
+/// Large enough that `run` never finds it full.
+pub fn event_channel() -> std.sync.Channel<threet.model.FromNet> { std.sync.Channel.new(64) }
+pub fn command_channel() -> std.sync.Channel<threet.model.ToCore> { std.sync.Channel.new(64) }
+
+/// Why a connection ended.
+priv enum End {
+    /// The app is leaving.
+    Asked,
+    /// Try again.
+    Lost { why: str },
+    /// Trying again would end the same way.
+    Hopeless { why: str },
+}
+
+priv struct Over { end: End }
+
+/// One connection: from starting the core to its end.
+priv struct Talk {
+    greeted: bool = false,
+    bad: u64 = 0,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536),
+    /// Bytes of `rx` already known to hold no newline.
+    scanned: u64 = 0,
+    lists: Joiner = Joiner {},
+}
+
+priv fn lost(why: str) -> Over { Over { end: .Lost { why: why.clone() } } }
+
+priv fn Talk.write(mut k: Talk, line: str) {
+    k.tx.push_str(line)
+    k.tx.push_byte('\n')
+}
+
+/// Without a greeted core a Do certainly does nothing, and saying so lets the words go back to their draft. All else is asked
+/// for again after the next greeting.
+priv fn turn_down(c: threet.model.ToCore, events: std.sync.Channel<threet.model.FromNet>) {
+    if c is .Do { u, .. } {
+        let _ = events.send(.Said { message: .Ack { u: u.clone(), state: .Refused, reason: "offline", text: "Not connected" } })
+    }
+}
+
+/// Moves the app's commands into the buffer. False when the app has left.
+priv fn Talk.take_commands(mut k: Talk, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>) -> bool {
+    loop {
+        match move commands.try_recv() {
+            .Ok(c) => if k.greeted { k.write(line_of(c)) } else { turn_down(c, events) },
+            .Err(why) => return !(why is .Closed),
+        }
+    }
+}
+
+priv fn Talk.flush(mut k: Talk, fd: std.os.Fd) needs { std.sys.Net } fails { Over } {
+    if k.tx.len() == 0 { return }
+    let n: u64 = try { std.sys.Net.send_from(fd, k.tx, 0)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail lost("It hung up") },
+    }
+    k.tx.consume(n)
+    if k.tx.len() > MAX_TX { fail lost("It stopped listening") }
+}
+
+priv fn Talk.heard(mut k: Talk, line: [u8], events: std.sync.Channel<threet.model.FromNet>) fails { Over } {
+    let m: threet.model.FromCore = try { parse_line(line)? } catch {
+        BadLine { t } => {
+            k.bad += 1
+            if !k.greeted || k.bad >= MAX_BAD { fail lost("It could not be understood") }
+            let _ = events.try_send(.Damaged { t: t.clone() })
+            return
+        },
+    }
+    k.bad = 0
+    if m is .Welcome { v, .. } {
+        if v != VERSION { fail Over { end: .Hopeless { why: "The app and its core are of different versions" } } }
+        k.greeted = true
+    }
+    if m is .Bye { reason, text, .. } {
+        if reason == "version" { fail Over { end: .Hopeless { why: "The app and its core are of different versions" } } }
+        fail lost(if text.is_empty() { "It left: $reason" } else { text.clone() })
+    }
+    if !k.greeted { fail lost("It did not greet") }
+    if m is .Pong { .. } { return }
+    if move k.lists.add(move m) is .Some(message) { let _ = events.try_send(.Said { message }) }
+}
+
+/// Hands over complete lines while the app has room. True when nothing complete is left.
+priv fn Talk.deliver(mut k: Talk, queue: u64, events: std.sync.Channel<threet.model.FromNet>) -> bool fails { Over } {
+    let start: u64 = 0
+    let dry = false
+    while events.len() < queue {
+        let end = std.bytes.find_byte(k.rx, std.num.max(start, k.scanned), k.rx.len(), '\n')
+        if end == k.rx.len() { dry = true; break }
+        let line = k.rx.view_range(start, end).to_vec()
+        k.heard(line, events)?
+        start = end + 1
+    }
+    k.rx.consume(start)
+    k.scanned = if dry { k.rx.len() } else { 0 }
+    if dry && k.rx.len() >= MAX_LINE { fail lost("It sent a line that is too long") }
+    dry
+}
+
+/// Talks until something ends it. Returns when the app is leaving.
+priv fn Talk.serve(mut k: Talk, cfg: Config, fd: std.os.Fd, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Over, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let heard = std.sys.Clock.now()
+    let pinged = heard
+    let turn = heard
+    let pings: u64 = 0
+    k.write(hello_line(cfg.run, "threet"))
+    loop {
+        if !k.take_commands(commands, events) { return }
+        k.flush(fd)?
+        let dry = k.deliver(cfg.queue, events)?
+        let now = std.sys.Clock.now()
+        // Silence counts only while we listen: not while the app is too busy, nor while the whole headset stood still.
+        if !dry || now - turn > 1_000 * MS { heard = now }
+        turn = now
+        if !dry { std.sys.Clock.sleep(std.time.millis(4)); continue }
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(SLICE_MS * MS))? > 0 {
+            let n: u64 = try { std.sys.Net.recv(fd, mut k.rx)? } catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { continue } else { fail lost("It hung up") },
+            }
+            if n == 0 { fail lost("It ended") }
+            heard = std.sys.Clock.now()
+        }
+        if now > heard && now - heard > cfg.silent_ms * MS { fail lost("It stopped answering") }
+        if now > heard && now - heard > cfg.ping_ms * MS && now - pinged > cfg.ping_ms * MS {
+            pinged = now
+            pings += 1
+            k.write(ping_line(pings))
+        }
+    }
+}
+
+/// Runs one core from start to end, and says how it ended.
+priv fn one_core(cfg: Config, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>) -> End
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let child = try { start_child(cfg.program, cfg.args)? } catch {
+        // No such file, or not a program. Anything else may pass.
+        NotStarted { errno } => return if errno == 2 || errno == 13 || errno == 8 || errno == 20 { .Hopeless { why: "The core is not installed" } } else { .Lost { why: "It could not be started (error $errno)" } },
+    }
+    let k = Talk {}
+    let end: End = try { k.serve(cfg, child.fd, commands, events)?; End.Asked } catch {
+        Over { end } => end,
+        std.sys.IoError { .. } => .Lost { why: "The connection failed" },
+    }
+    let code = end_child(move child, cfg.leave_ms)
+    // What a shell says when it cannot find or run the program behind the script.
+    if (end is .Lost { .. }) && !k.greeted && (code == 126 || code == 127) { return .Hopeless { why: "The core is not installed" } }
+    end
+}
+
+/// Waits before the next start, or after `Hopeless` until the person asks for another try. False when the app has left.
+priv fn pause(until: Option<u64>, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>) -> bool needs { std.sys.Clock } {
+    loop {
+        match move commands.try_recv() {
+            .Ok(c) => { if c is .Retry { .. } { return true }; turn_down(c, events); continue },
+            .Err(why) => if why is .Closed { return false },
+        }
+        if until is .Some(t) { if std.sys.Clock.now() >= t { return true } }
+        std.sys.Clock.sleep(std.time.millis(SLICE_MS.to_i64()))
+    }
+}
+
+/// Serves the app until `commands` is closed. The core is gone when this returns.
+pub fn run(cfg: Config, commands: std.sync.Channel<threet.model.ToCore>, events: std.sync.Channel<threet.model.FromNet>)
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let retry = cfg.retry_ms
+    loop {
+        let began = std.sys.Clock.now()
+        let (link, why) = match one_core(cfg, commands, events) {
+            .Asked => { return },
+            .Lost { why } => (threet.model.CoreLink.Restarting, why.clone()),
+            .Hopeless { why } => (threet.model.CoreLink.Broken, why.clone()),
+        }
+        std.sys.Stdio.eprintln("core: $why")
+        let _ = events.send(.Link { link, detail: why })
+        if std.sys.Clock.now() - began > SOUND_MS * MS { retry = cfg.retry_ms }
+        if !pause(if link == .Broken { .None } else { .Some(std.sys.Clock.now() + retry * MS) }, commands, events) { return }
+        retry = std.num.min(retry * 2, cfg.max_retry_ms)
+    }
+}

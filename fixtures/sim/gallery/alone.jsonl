@@ -1,0 +1,2 @@
+{"t":"welcome","v":2,"core":"c","version":"0","t3_commit":"0","writes":false,"features":["pairing"]}
+{"t":"envs","items":[{"id":"desk","name":"Desk","phase":"blocked","reason":"revoked","fix":"pair"}]}

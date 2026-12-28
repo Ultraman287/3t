@@ -1,0 +1,409 @@
+/// The part of `Ui` that finds things: the list of everything, the agents page and the foot. It keeps what is only of this
+/// place: which row stands first, what is unfolded, what the eyes are on. What is open is the model's.
+namespace threet.ui
+
+/// What the centre is now.
+@derive(Copy, Eq)
+pub enum Middle {
+    /// Words on the void: something is missing before there can be a list.
+    Big,
+    List, Reader, Agents,
+    /// What was changed: the files, or one of them. And a pull request.
+    Files, Diff, Pull,
+    /// What was looked for by voice, in the place of the list.
+    Found,
+    /// A choice stands in front of all of these.
+    Sheet,
+    /// Nothing but the strip: words are being said or wait for a thread.
+    Words,
+}
+
+pub fn middle_of(s: threet.model.State) -> Middle {
+    if s.sheet.is_some() { return .Sheet }
+    if s.open.is_some() { return match s.nav.face { .Text => .Reader, .Agents => .Agents, .Files => .Files, .Diff => .Diff, .Pull => .Pull } }
+    if s.is_finding() && s.is_searching() { return .Found }
+    if s.live().is_some() { return .Words }
+    if s.is_pairing() || !s.laid_out { return .Big }
+    match s.recovery() {
+        .CoreBroken { .. } | .Unpaired => .Big
+        .AllAway { .. } | .CoreStarting | .Waiting => if s.places.is_empty() { .Big } else { .List }
+        _ => .List
+    }
+}
+
+/// The centre as a whole is what one looks at: rows, or something to read.
+pub fn Middle.is_plain(m: Middle) -> bool { !(m is .Big | .Sheet | .Words) }
+priv fn Middle.has_rows(m: Middle) -> bool { m is .List | .Agents | .Files | .Found }
+
+/// Words come first: while they are said, or wait to be sent, a press is about them. A page has keys of its own.
+pub fn Ui.has_foot(u: Ui, s: threet.model.State) -> bool { s.live().is_none() && !s.is_pairing() && middle_of(s).is_plain() }
+
+/// Slots of the centre. Never regions of the engine, which sees the centre as one.
+pub const ROW_SLOT: i32 = 100
+pub const FOOT_SLOT: i32 = 110
+
+/// The rows of one agents page, kept for when it is seen again.
+priv struct Kept { thread: threet.model.Key, first: Option<LineOf>, unfolded: Vec<LineOf> }
+priv const KEPT_PAGES: u64 = 16
+
+pub struct Overview {
+    priv list: Rows
+    /// How the list stood when a group was opened, to be found again after it.
+    priv before: Option<(Option<LineOf>, Vec<LineOf>)>
+    priv group: Option<str>
+    /// What was found, and the question it answers. Apart, so that the list stays as it was.
+    priv found: Rows
+    priv found_of: str
+    priv agents: Rows
+    priv agents_of: Option<threet.model.Key>
+    priv kept: Vec<Kept>
+    priv files: Rows
+    /// Which review they are of.
+    priv files_of: u64
+    /// What the rows on show were made from: which centre, and the state's numbers.
+    priv middle: Middle
+    priv made_of: u64
+    priv made_ms: i64
+    /// The rows are from before the agents were loaded.
+    priv loading: bool
+    /// When a row or key was last looked at.
+    priv seen_ms: i64
+    priv foot: Foot
+    priv foot_of: u64
+    aim: Meant
+    /// Found, and not yet told to the model.
+    priv landed: Option<(f32, bool)>
+    priv landed_of: u64
+}
+
+pub fn Overview.new() -> Overview {
+    Overview {
+        list: Rows {}, before: .None, group: .None, found: Rows {}, found_of: "", agents: Rows {}, agents_of: .None, kept: [], files: Rows {}, files_of: 0, middle: .Big, made_of: 0, made_ms: 0, loading: false, seen_ms: 0,
+        foot: Foot {}, foot_of: 0, aim: Meant {}, landed: .None, landed_of: 0,
+    }
+}
+
+/// Order may change once the eyes have been away this long.
+priv const AWAY_MS: i64 = 1000
+
+/// Follows what the model did: another centre, another group, another thread's agents.
+fn Overview.follow(mut o: Overview, s: threet.model.State, now_ms: i64) {
+    let middle = middle_of(s)
+    if s.nav.group != o.group {
+        if s.nav.group.clone() is .Some(g) {
+            if o.group.is_none() { o.before = .Some((o.list.top(), o.list.unfolded.clone())) }
+            // What was opened around the person is open in the list too.
+            for section in [threet.model.Section.Pinned, .Active, .Working] { o.list.fold(.Group { section, id: g.clone() }, true) }
+            // One whose threads are all put aside lies in a folded section.
+            if standing(s, g, .None).shown == 0 {
+                for section in [threet.model.Section.Snoozed, .Settled] {
+                    if !s.places.any({ p => !p.gone && p.row.group == g && p.row.section == section }) { continue }
+                    o.list.fold(.Section { section }, true)
+                    o.list.fold(.Group { section, id: g.clone() }, true)
+                }
+            }
+            o.list.put(list_lines(s, o.list.unfolded, now_ms), .None)
+            o.list.show(o.list.find_group(g) ?? o.list.first)
+        } else if o.before.clone() is .Some(b) {
+            o.list.unfolded = b.1.clone()
+            o.list.put(list_lines(s, o.list.unfolded, now_ms), .None)
+            if b.0 is .Some(of) { if o.list.find(of) is .Some(i) { o.list.show(i) } }
+            o.before = .None
+        }
+        o.group = s.nav.group.clone()
+        o.made_ms = now_ms
+        o.aim.rest(now_ms)
+    }
+    if (middle is .Agents) && s.open != o.agents_of { o.turn_to(s) }
+    if (middle is .Files) && s.review.serial != o.files_of { o.files = Rows {}; o.files_of = s.review.serial; o.made_of = 0 }
+    let asked = if s.nav.find is .Some(f) { "${f.u} ${f.query}" } else { "" }
+    if asked != o.found_of { o.found_of = asked; o.found = Rows {}; o.made_of = 0; o.aim.rest(now_ms) }
+    if middle != o.middle {
+        o.middle = middle
+        o.made_of = 0
+        o.seen_ms = 0
+        o.aim.rest(now_ms)
+    }
+}
+
+/// Another thread's agents: as they were left, if they were seen before.
+fn Overview.turn_to(mut o: Overview, s: threet.model.State) {
+    if o.agents_of.clone() is .Some(k) {
+        o.kept.retain({ x => x.thread != k })
+        o.kept.push(Kept { thread: k, first: o.agents.top(), unfolded: o.agents.unfolded.clone() })
+        if o.kept.len() > KEPT_PAGES { o.kept = [o.kept[i].clone() for i in 1..o.kept.len()] }
+    }
+    o.agents_of = s.open.clone()
+    o.agents = Rows {}
+    if s.open is .Some(k) { if o.kept.find_index({ x => x.thread == k }) is .Some(i) {
+        o.agents.unfolded = o.kept[i].unfolded.clone()
+        o.agents.put(agent_lines(s, o.agents.unfolded), .None)
+        if o.kept[i].first is .Some(of) { if o.agents.find(of) is .Some(at) { o.agents.show(at) } }
+    } }
+}
+
+pub fn Rows.find(r: Rows, of: LineOf) -> Option<u64> { r.held.find_index({ h => h.line.of == of }) }
+fn Rows.find_group(r: Rows, g: str) -> Option<u64> { r.held.find_index({ h => if h.line.of is .Group { id, .. } { id == g } else { false } }) }
+pub fn Rows.top(r: Rows) -> Option<LineOf> { if r.first < r.held.len() { .Some(r.held[r.first].line.of.clone()) } else { .None } }
+
+fn Overview.rows(o: Overview) -> view Rows { match o.middle { .Agents => o.agents, .Files => o.files, .Found => o.found, _ => o.list } }
+
+fn Overview.lines(o: Overview, s: threet.model.State, now_ms: i64) -> Vec<Line> { match o.middle { .Agents => agent_lines(s, o.agents.unfolded), .Files => file_lines(s), .Found => found_lines(s), _ => list_lines(s, o.list.unfolded, now_ms) } }
+
+fn Overview.put(mut o: Overview, lines: Vec<Line>, anchor: Option<LineOf>) { match o.middle { .Agents => o.agents.put(lines, anchor), .Files => o.files.put(lines, anchor), .Found => o.found.put(lines, anchor), _ => o.list.put(lines, anchor) } }
+
+/// Makes the rows again when the state moved on. In their order only while nobody looks. True when it did so for rows that
+/// were already on show: drawing them can wait a frame, for with 200 threads the two together are over the budget of one.
+fn Overview.refresh(mut o: Overview, s: threet.model.State, now_ms: i64) -> bool {
+    let of = s.rev.wrapping_mul(1_000_003).wrapping_add(s.reader_rev.wrapping_mul(31)) | 1
+    let away = now_ms - o.seen_ms >= AWAY_MS
+    if of == o.made_of { if away && o.rows().stale { let lines = o.lines(s, now_ms); o.put(lines, .None); return true }; return false }
+    if o.made_of != 0 && now_ms - o.made_ms < STREAM_MS { return false }
+    let lines = o.lines(s, now_ms)
+    // The first whole answer about the agents may order them; what was above is still above.
+    let loaded = o.loading && !(s.nav.tree.state is .Loading)
+    o.loading = (o.middle is .Agents) && (s.nav.tree.state is .Loading | .Closed)
+    let came = if away || loaded { o.put(lines, .None); loaded } else { match o.middle { .Agents => o.agents.refresh(lines), .Files => o.files.refresh(lines), .Found => o.found.refresh(lines), _ => o.list.refresh(lines) } }
+    if came { o.aim.rest(now_ms) }
+    let again = o.made_of != 0
+    o.made_of = of
+    o.made_ms = now_ms
+    again
+}
+
+/// What the look is on: a row, a key of the foot, or -1. `covered` is how many pixels of the panel the strip covers.
+fn Overview.target(o: Overview, s: threet.model.State, middle: Middle, look: Look, covered: f32) -> i32 {
+    if look.highlight != threet.targeting.READER_SLOT { return -1 }
+    // On its way somewhere: what was lit stays until it arrives.
+    let .Some(p) = look.point else { return o.aim.lit }
+    let (x, y) = on_centre(p.0, p.1)
+    // Half way between the panel and the keys.
+    if y > READER_PX_H + 14.0 {
+        let k = foot_key_at(x)
+        return if o.foot.key_at(k).act is .Nothing { -1 } else { FOOT_SLOT + k.to_i32() }
+    }
+    if !middle.has_rows() { return -1 }
+    let .Some(row) = row_at(y) else { return -1 }
+    if row_top(row) + ROW_PX > READER_PX_H - covered { return -1 }
+    if o.rows().at(row) is .Some(l) { if l.lights() { return ROW_SLOT + row.to_i32() } }
+    -1
+}
+
+/// The reader found the place it was asked for. Told once for every state of the timeline.
+fn Overview.land(mut o: Overview, s: threet.model.State, found: (f32, bool)) {
+    if o.landed_of == s.reader_rev { return }
+    o.landed_of = s.reader_rev
+    o.landed = .Some(found)
+}
+
+/// Where the reader stands now, for the way back.
+pub fn Ui.take_landing(mut u: Ui) -> Option<(f32, bool)> { std.mem.replace(mut u.nav.landed, .None) }
+
+/// The stick, while the centre holds rows. True when it was for them.
+pub fn Ui.push(mut u: Ui, s: threet.model.State, stick: f32, dt: f32, now_ms: i64) -> bool {
+    let middle = middle_of(s)
+    if !middle.has_rows() || u.is_typing(s) { return false }
+    if s.live().is_some() { return true }
+    // The stick moves everything anyway: a moment to put things in order.
+    if stick != 0.0 && u.nav.rows().stale { let lines = u.nav.lines(s, now_ms); u.nav.put(lines, .None); u.nav.aim.rest(now_ms) }
+    let moved = match middle { .Agents => u.nav.agents.push(stick, dt), .Files => u.nav.files.push(stick, dt), .Found => u.nav.found.push(stick, dt), _ => u.nav.list.push(stick, dt) }
+    if moved { u.nav.aim.rest(now_ms) }
+    true
+}
+
+fn Ui.show_rows(mut u: Ui, s: threet.model.State, middle: Middle, look: Look, now_ms: i64) needs { threet.tx.Raw } {
+    if u.nav.refresh(s, now_ms) && u.center.placed != 0 { return }
+    let (title, rest) = match middle { .Agents => agents_title(s), .Files => files_title(s), .Found => found_title(s), _ => (list_title(s), list_note(s)) }
+    // One key for what changes without the rows.
+    let key = mixed(mixed(u.nav.rows().key(now_ms), title, rest), match middle { .Agents => "a", .Files => "f ${s.review.serial}", .Found => "q", _ => "l" }, "${u.nav.rows().first}")
+    if now_ms - u.reader_drawn_ms >= STREAM_MS || !(u.nav.aim.lit < 0) || u.center.placed == 0 {
+        if u.center.start(key, CLEAR) {
+            u.drawings += 1
+            draw_rows(u.center.panel, title, rest, u.nav.rows(), now_ms)
+            u.center.finish()
+            u.reader_drawn_ms = now_ms
+        }
+    }
+    u.center.at(1, reader_area())
+}
+
+priv fn agents_title(s: threet.model.State) -> (str, str) {
+    let title = if s.open is .Some(k) { if s.row_of(k) is .Some(r) { one_line(r.title) } else if s.view is .Gone { "This thread is gone" } else { "" } } else { "" }
+    let .Some(l) = s.nav.tree.lineage else { return (title, "") }
+    if l.live + l.over == 0 { return (title, "") }
+    // Before all are counted, none is no news.
+    if l.over == 0 { return (title, "${l.live} at work") }
+    (title, "${l.live} at work, ${l.over}${if l.complete { "" } else { " or more" }} finished")
+}
+
+fn Ui.hide_foot(mut u: Ui) needs { threet.tx.Raw } {
+    u.foot.hide()
+    u.lights[0].hide()
+    u.lights[1].hide()
+    u.nav.aim = Meant {}
+}
+
+/// The foot, and the light on what is looked at in the centre.
+fn Ui.show_foot(mut u: Ui, s: threet.model.State, look: Look, now_ms: i64) needs { threet.tx.Raw } {
+    let middle = middle_of(s)
+    if !u.has_foot(s) { u.hide_foot(); return }
+    if look.highlight == threet.targeting.READER_SLOT { u.nav.seen_ms = now_ms }
+    let page = if u.viewer.is_some() { u.page_foot(s).hash() } else { 0 }
+    let of = mixed(s.rev.wrapping_mul(31).wrapping_add(s.reader_rev) | 1, "${s.nav.trail.len()} ${s.nav.face == .Agents} ${s.is_review()} ${s.review.at}", "${s.places_key()} ${s.open.is_some()} ${if s.nav.find is .Some(f) { "f${f.query}" } else { "" }} $page")
+    if of != u.nav.foot_of {
+        let lit = u.nav.aim.lit
+        let next = if u.viewer.is_some() { u.page_foot(s) } else { foot_for(s) }
+        // The key for what needs the person never changes what it opens under a look, until that thread is open.
+        let done = if u.nav.foot.right.act is .Need { thread } { s.open == .Some(thread.clone()) } else { false }
+        if lit == FOOT_SLOT + 2 && !done && u.viewer.is_none() && (u.nav.foot.right.act is .Need { .. }) { next.right = u.nav.foot.right.clone() } else { u.nav.foot_of = of }
+        let other = !same_act(next.left, u.nav.foot.left) || !same_act(next.middle, u.nav.foot.middle) || !same_act(next.right, u.nav.foot.right)
+        u.nav.foot = next
+        if other { u.nav.aim.rest(now_ms) }
+    }
+    if u.nav.foot.is_empty() { u.foot.hide() } else {
+        if u.foot.start(u.nav.foot.hash(), CLEAR) {
+            u.drawings += 1
+            draw_foot(u.foot.panel, u.nav.foot)
+            u.foot.finish()
+        }
+        u.foot.at(1, foot_area())
+    }
+    u.nav.aim.look(u.nav.target(s, middle, look, u.strip_h), now_ms)
+    let lit = u.nav.aim.lit
+    if lit >= FOOT_SLOT {
+        let k = (lit - FOOT_SLOT).to_u64()
+        u.lights[0].hide()
+        u.lights[1].on_panel(k + 1, foot_area().place(), READER_PX_W, FOOT_PX_H, foot_key_left(k), 0.0, 330.0, FOOT_PX_H)
+    } else if lit >= ROW_SLOT {
+        let row = (lit - ROW_SLOT).to_u64()
+        u.lights[1].hide()
+        u.lights[0].on_panel(row + 1, reader_area().place(), READER_PX_W, READER_PX_H, 0.0, row_top(row), READER_PX_W, ROW_PX)
+    } else { u.lights[0].hide(); u.lights[1].hide() }
+}
+
+priv fn same_act(a: FootKey, b: FootKey) -> bool {
+    match a.act {
+        .Nothing => b.act is .Nothing
+        .Back => b.act is .Back
+        .New => b.act is .New
+        .Search => b.act is .Search
+        .Agents => b.act is .Agents
+        .Changes => b.act is .Changes
+        .Next => b.act is .Next
+        .More => b.act is .More
+        .Undo => b.act is .Undo
+        .Zoom => b.act is .Zoom
+        .Attach => b.act is .Attach
+        .Enter => b.act is .Enter
+        .DeleteWord => b.act is .DeleteWord
+        .Need { thread } => if b.act is .Need { thread: other } { thread == other } else { false }
+    }
+}
+
+/// Lies over a box of another panel, in its plane.
+fn Slate.on_panel(mut s: Slate, key: u64, home: Placement, pw: f32, ph: f32, x: f32, y: f32, w: f32, h: f32) needs { threet.tx.Raw } {
+    if s.placed == key { return }
+    s.placed = key
+    let px = home.w_m / pw
+    s.panel.place(home.pose.moved((x + w / 2.0 - pw / 2.0) * px, (ph / 2.0 - y - h / 2.0) * px), w * px, h * px, s.order)
+}
+
+/// A frame and a breath of light, over what is there.
+priv fn draw_light(p: threet.tx.Panel, w: f32, h: f32, radius: f32) needs { threet.tx.Raw } {
+    p.rect(2.0, 2.0, w - 4.0, h - 4.0, radius, faded(INK, 16))
+    p.stroke(2.0, 2.0, w - 4.0, h - 4.0, radius, 4.0, faded(INK, 215))
+}
+
+/// SELECT in the centre. False when it is about words, and the model's.
+fn Ui.press_centre(mut u: Ui, s: threet.model.State, now_ms: i64, mut out: Vec<threet.model.Event>) -> bool {
+    if !u.has_foot(s) { return false }
+    let at = u.nav.aim.at(now_ms)
+    u.nav.aim.spend()
+    if at >= FOOT_SLOT { u.press_key((at - FOOT_SLOT).to_u64(), s, now_ms, mut out); return true }
+    // A page takes its presses before this: here is only the edge between it and the keys.
+    if u.viewer.is_some() { out.push(.Refused { title: "", text: "" }); return true }
+    // The text itself: a draft in the strip is picked up there.
+    if middle_of(s) is .Reader | .Diff | .Pull { return false }
+    if at < ROW_SLOT { out.push(.Refused { title: "", text: "" }); return true }
+    let .Some(l) = u.nav.rows().at((at - ROW_SLOT).to_u64()) else { out.push(.Refused { title: "", text: "" }); return true }
+    let of = l.of.clone()
+    match l.press {
+        .Nothing => out.push(.Refused { title: one_line(l.title), text: l.refusal.clone() })
+        .Pair => { u.open_keys(s); out.push(.Felt) }
+        .Retry => if of is .Machine { env } { out.push(.RetryEnv { env: env.clone() }) } else { out.push(.AskAgents) }
+        .Fold | .Unfold => {
+            let open = l.press is .Unfold
+            if u.nav.middle is .Agents { u.nav.agents.fold(of, open) } else { u.nav.list.fold(of, open) }
+            let lines = u.nav.lines(s, now_ms)
+            u.nav.put(lines, .Some(of))
+            // They are as new as can be; making them twice in one frame costs a millisecond.
+            u.nav.made_ms = now_ms
+            u.nav.aim.rest(now_ms)
+            out.push(.Felt)
+        }
+        .Open => {
+            if of is .File { index, .. } { out.push(.ShowFile { index }); return true }
+            let to: Option<threet.model.Key> = match of {
+                .Thread { thread } | .Above { thread } => .Some(thread.clone())
+                .Agent { id } => if s.nav.tree.nodes.find_index({ n => n.id == id }) is .Some(i) { s.nav.tree.nodes[i].thread.clone() } else { .None }
+                _ => .None
+            }
+            if to is .Some(thread) { out.push(.Go { thread: thread.clone(), mark: u.mark(s) }) } else { out.push(.Refused { title: "", text: "" }) }
+        }
+    }
+    true
+}
+
+fn Ui.press_key(mut u: Ui, k: u64, s: threet.model.State, now_ms: i64, mut out: Vec<threet.model.Event>) {
+    match u.nav.foot.key_at(k).act {
+        .Nothing => {}
+        .New => out.push(.NewThread)
+        .Search => out.push(.Search)
+        .Back => { out.push(.Back); out.push(.Felt) }
+        .Agents => out.push(.Turn { face: .Agents })
+        .Changes => out.push(.OpenDiff { item: "" })
+        .Next => out.push(.Next)
+        .More => out.push(.More)
+        .Undo => out.push(.Undo)
+        .Zoom | .Attach | .Enter | .DeleteWord => u.press_page_key(u.nav.foot.key_at(k).act, s, mut out)
+        .Need { thread } => out.push(.Go { thread: thread.clone(), mark: u.mark(s) })
+    }
+}
+
+/// Where the text of the open thread stands. A place still to be found is that place: on the agents page the reader may not
+/// have seen this thread's text since it came back, and still hold another's.
+fn Ui.mark(u: Ui, s: threet.model.State) -> Option<threet.model.Mark> {
+    if s.open.is_none() { return .None }
+    if s.nav.want.is_some() { return s.nav.want.clone() }
+    if u.reader.thread == s.open { u.reader.mark(s.items, READER_PX_H - 6.0, s.scroll) } else { .None }
+}
+
+/// The ways to pair.
+fn Ui.open_keys(mut u: Ui, s: threet.model.State) {
+    u.entry = Entry { page: .Ways, tail: s.tail.clone(), acts: s.writes, ..Entry.new() }
+    u.typing = true
+}
+
+/// The threads above the open one: "Release > Fix the index". What does not fit goes from the middle; both ends tell the most.
+pub fn path_of(s: threet.model.State, k: threet.model.Key) -> str {
+    let parts: Vec<str> = []
+    let row = s.row_of(k)
+    let up: Vec<threet.model.Ancestor> = if s.nav.tree.lineage is .Some(l) { l.up.clone() } else { [] }
+    let group = if row is .Some(r) { r.group.clone() } else { "" }
+    if group.is_empty() && !up.is_empty() { if s.row_of(up[0].thread) is .Some(r) { group = r.group.clone() } }
+    if s.group_name(group) is .Some(g) { parts.push(one_line(g)) }
+    if s.nav.tree.lineage is .Some(l) { if l.up_cut { parts.push("\u{2026}") } }
+    for a in up { parts.push(one_line(a.title)) }
+    let machine = if s.envs.len() < 2 { "" } else { s.env_name(k.env) }
+    if up.is_empty() { return facts([std.text.join(parts, ""), if row is .Some(r) { r.project_name.clone() } else { "" }, machine]) }
+    // The second goes first, and then the next: both ends tell the most.
+    let from: u64 = 1
+    while from + 1 < parts.len() && width_of(parts, from) > PATH_LETTERS { from += 1 }
+    if from > 1 { parts = [if i == 0 { parts[0].clone() } else if i == 1 { "\u{2026}" } else { parts[from + i - 2].clone() } for i in 0..parts.len() - from + 2] }
+    std.text.join(parts, "  \u{203A}  ")
+}
+
+/// At 20 px over 600.
+priv const PATH_LETTERS: u64 = 52
+/// Of the first and those from `from` on.
+priv fn width_of(parts: [str], from: u64) -> u64 { let n = parts[0].len(); for i in from..parts.len { n += parts[i].len() + 4 }; n }

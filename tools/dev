@@ -1,0 +1,21 @@
+#!/bin/bash
+# One command for each thing, from the PC.
+#   tools/dev build       the core here, the app on the headset            tools/dev test        every quick test: core, app, protocol
+#   tools/dev demo [out]  pairs, streams and restarts against test servers on the headset; no XR session, pictures in ./demo-out
+#   tools/dev gallery [out] [names]   a picture of every state of the interface
+# tools/deploy.sh installs. The core needs Linux with the Node of tools/node.sh; on Windows this uses WSL.
+# THREET_CACHE: where T3's packages lie (default ~/.cache/3t, 2 GB, fetched once).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd); cd "$root"
+core() { # core WHAT...
+  local go='cache=${THREET_CACHE:-$HOME/.cache/3t}; tools/node.sh "$cache/node" && PATH=$cache/node:$PATH && export PATH && for w in "$@"; do tools/core.sh "$w" || exit 1; done'
+  if [ "$(uname -s)" = Linux ]; then bash -c "$go" core "$@"; else WSLENV="${WSLENV:-}:THREET_CACHE" MSYS_NO_PATHCONV=1 wsl -e bash -c "$go" core "$@"; fi
+}
+what=${1:-}; shift || true
+case $what in
+  build) core fetch build; tools/build.sh ;;
+  test) core fetch build check test; tools/build.sh --test ;;
+  demo) tests/whole/run.sh "${1:-demo-out}" whole ;;
+  gallery) fixtures/sim/gallery/run.sh "$@" ;;
+  *) sed -n 2,8p "$0"; exit 2 ;;
+esac

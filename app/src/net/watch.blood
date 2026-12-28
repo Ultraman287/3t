@@ -1,0 +1,70 @@
+/// `watch [fake [SPEED] | CORE] [SECONDS] [open ENV THREAD]` starts a core as the app does and prints what the app would receive.
+/// Texts are shown by length only.
+namespace threet.net.watch
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn number(s: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+priv fn describe(e: threet.model.FromNet) -> str {
+    match e {
+        .Link { link, detail } => "link ${match link { .Starting => "starting", .Ready => "ready", .Restarting => "restarting", .Broken => "broken" }} $detail",
+        .Damaged { t } => "damaged $t",
+        .Said { message } => match message {
+            .Welcome { core, writes, .. } => "welcome $core writes $writes",
+            .Envs { items } => "envs ${items.len()}: ${std.text.join([e.id.clone() for e in items], ", ")}",
+            .EnvIs { item } => "env ${item.id} ${if item.phase is .Online { "online" } else { "away" }}",
+            .Rows { env, items, .. } => "threads $env ${items.len()}",
+            .RowIs { env, item } => "thread $env ${item.id} rev ${item.rev}",
+            .Items { thread, items, .. } => "items ${thread.env} ${thread.id} ${items.len()}",
+            .ItemIs { item, .. } => "item ${item.id} ${item.text.len()} bytes",
+            .Append { id, at, text, .. } => "append $id at $at, ${text.len()} bytes",
+            .Asks { thread, items, .. } => "asks ${thread.env} ${thread.id} ${items.len()}",
+            .Told { text, .. } => "notice $text",
+            .Strange { t } => "unknown message $t",
+            _ => "another message",
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { threet.net.Native } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+        let cfg = threet.net.default_config("watch-${std.sys.Clock.now()}")
+        let commands = threet.net.command_channel()
+        let events = threet.net.event_channel()
+        let fake: u64 = 0
+        let seconds: u64 = 10
+        let i: u64 = 0
+        let open: Option<threet.model.Key> = .None
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "fake" { fake = 1 }
+            else if a == "open" { open = .Some(threet.model.Key { env: args.get(i + 1) ?? "", id: args.get(i + 2) ?? "" }); i += 2 }
+            else if number(a) is .Some(n) { if fake == 1 && i == 1 { fake = std.num.max(n, 1) } else { seconds = n } }
+            else { cfg.program = a }
+            i += 1
+        }
+        scope {
+            let t = fork { if fake > 0 { threet.net.run_fake(fake, commands, events) } else { threet.net.run(cfg, commands, events) } }
+            let start = std.sys.Clock.now()
+            loop {
+                let ms = (std.sys.Clock.now() - start) / 1_000_000
+                if ms >= seconds * 1000 { break }
+                if move events.recv_timeout(100_000_000) is .Ok(e) {
+                    say("$ms ms  ${describe(e)}")
+                    if (e is .Said { message: .Rows { .. } }) && open.clone() is .Some(thread) { open = .None; let _ = commands.try_send(.Open { thread }) }
+                }
+            }
+            std.sync.Channel.close(events)
+            std.sync.Channel.close(commands)
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move events)
+    } }
+    0
+}

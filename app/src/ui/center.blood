@@ -1,0 +1,155 @@
+/// The centre while there is no list to show: words straight on the void, no panel behind them.
+namespace threet.ui
+
+pub enum Center {
+    /// Something is under way.
+    Busy { title: str, detail: str },
+    /// The app cannot go on by itself: what happened, and what a person can do.
+    Trouble { title: str, detail: str, button: str },
+    /// Compare this code with the one on the other device.
+    Approve { code: str, name: str },
+    /// A cued trial. The dot and ring are separate panels, so a cue appears without any drawing.
+    Trial { done: u32, total: u32 },
+    TrialResult { rows: Vec<(str, str)> },
+}
+
+/// What the centre says before there is a list. Pure.
+pub fn center_for(s: threet.model.State) -> Center {
+    if s.is_pairing() { if s.pairing is .Some(p) { return pairing_step(p, s.writes) } }
+    match s.recovery() {
+        .CoreStarting => .Busy { title: "Starting", detail: "" }
+        .CoreRestarting { detail } => .Busy { title: "Starting again", detail: if detail.is_empty() { "The part that talks to T3 stopped. The cards show what was last known." } else { "$detail. The cards show what was last known." } }
+        .CoreBroken { detail } => .Trouble { title: "This installation is broken", detail: "$detail\nInstall the app again. Your threads are safe in T3.", button: "" }
+        .Unpaired => .Trouble { title: "No machine yet", detail: "Pair this headset with a computer that runs T3 Code.", button: "Pair a machine" }
+        .Waiting | .Fine { .. } => .Busy { title: "Loading your threads", detail: "" }
+        .AllAway { env } => if s.env(env) is .Some(e) { away_center(s, e) } else { .Busy { title: "Connecting", detail: "" } }
+    }
+}
+
+priv fn pairing_step(p: threet.model.PairingState, writes: bool) -> Center {
+    let plain_http = if p.insecure { "\nThis connection is not encrypted. Use it only on a network you trust." } else { "" }
+    match p.step {
+        .AwaitingApproval => .Approve { code: p.code.clone(), name: p.name.clone() }
+        .Checking | .Reaching | .Working => .Busy { title: "Looking for that machine", detail: "A click on the stick stops this.$plain_http" }
+        .Redeeming | .Saving | .Done | .Failed => .Busy { title: "Signing in", detail: "${if writes { "To read, and to send what you confirm." } else { "For reading only." }}$plain_http" }
+    }
+}
+
+/// What helps with this machine, in one or two sentences.
+pub fn env_help(e: threet.model.Env) -> str {
+    match e.reason {
+        .HeadsetOffline => "The headset has no network. It goes on by itself when Wi-Fi is back."
+        .ApprovalPending => "Allow this headset in T3 on that machine, under Settings, Sharing & access."
+        .NotPaired | .Expired | .Permission | .Configuration => "This headset is no longer signed in there. Pair it again."
+        .Revoked => "Someone signed this headset out in T3. Pair it again to come back."
+        .ServerTooOld => "T3 on that machine is too old for this app. Update T3 there."
+        .ServerTooNew => "T3 on that machine is newer than this app. Update this app."
+        .Other => if e.detail.is_empty() { "T3 gave no reason." } else { e.detail.clone() }
+        _ => if e.away_is_normal { "It is asleep or switched off. Its threads appear when it is back." } else { "It does not answer. Check that it is on and runs T3. This keeps trying." }
+    }
+}
+
+/// Tailscale runs here and wants something of the person before machines behind it can be reached.
+pub fn tailscale_waits(s: threet.model.State) -> bool { s.tail.state is .SignIn | .Approve | .Failed }
+pub const TAILSCALE: str = "Tailscale is not connected: look under Pair, Tailscale."
+
+priv fn away_center(s: threet.model.State, e: threet.model.Env) -> Center {
+    let name = s.env_name(e.id)
+    let rest = if s.envs.len() > 1 { "\nThe other ${count_of(s.envs.len() - 1, "machine")} cannot be reached either." } else { "" }
+    let tail = if tailscale_waits(s) { "\n$TAILSCALE" } else { "" }
+    let detail = "${env_help(e)}$rest$tail"
+    .Trouble { title: "$name is ${match e.phase { .Reconnecting => if e.reason is .ApprovalPending { "waiting for you" } else { "not connected" }, _ => env_word(e) }}", detail, button: pair_button(s) }
+}
+
+/// Pairing is one press away: again for a machine that lost its login, else for another one.
+priv fn pair_button(s: threet.model.State) -> str {
+    for e in s.envs { if e.fix is .Pair { return "Pair ${s.env_name(e.id)} again" } }
+    "Pair another machine"
+}
+
+pub fn Center.button(c: Center) -> str {
+    match c { .Trouble { button, .. } => button.clone(), _ => "" }
+}
+
+pub fn Center.key(c: Center) -> u64 {
+    match c {
+        .Busy { title, detail } => mixed(21, title, detail)
+        .Trouble { title, detail, button } => mixed(mixed(22, title, detail), button, "")
+        .Approve { code, name } => mixed(23, code, name)
+        .Trial { done, total } => mixed(24, "$done $total", "")
+        .TrialResult { rows } => {
+            let k: u64 = 25
+            for r in rows { k = mixed(k, r.0, r.1) }
+            k
+        }
+    }
+}
+
+priv const X: f32 = 110.0
+priv const W: f32 = 800.0
+priv const BIG: threet.tx.Type = threet.tx.Type { size: 42.0, weight: 600, font: .Sans, align: .Center, lines: 2 }
+priv const PLAIN: threet.tx.Type = threet.tx.Type { size: 27.0, weight: 400, font: .Sans, align: .Center, lines: 6 }
+
+pub fn draw_center(p: threet.tx.Panel, c: Center) needs { threet.tx.Raw } {
+    match c {
+        .Busy { title, detail } => {
+            draw_working(p, READER_PX_W / 2.0 - 15.0, 400.0, SOFT)
+            let _ = say(p, 430.0, title, detail)
+        }
+        .Trouble { title, detail, button } => {
+            draw_off(p, 370.0)
+            let _ = say(p, 410.0, title, detail)
+            draw_button(p, button)
+        }
+        .Approve { code, name } => {
+            let y = say(p, 330.0, "Is it the same code?", "Compare it with the one T3 shows${if name.is_empty() { "" } else { " on $name" }}, and allow this headset there.")
+            let _ = p.text(X, y + 50.0, W, threet.tx.Type { size: 90.0, weight: 650, font: .Mono, align: .Center, lines: 1 }, INK, code)
+        }
+        .Trial { done, total } => {
+            // The middle stays empty: the resting dot sits there.
+            let _ = p.text(X, 660.0, W, threet.tx.Type { size: 26.0, weight: 500, align: .Center, lines: 1 }, INK, "Look at the dot. When it jumps or blinks, pull the trigger.")
+            let _ = p.text(X, 702.0, W, threet.tx.Type { size: 24.0, align: .Center, lines: 2 }, SOFT, "If a ring appears, glance at the ring as you pull.")
+            // Progress as a line, not a score: nothing here should change how you look.
+            p.rect(READER_PX_W / 2.0 - 150.0, 800.0, 300.0, 6.0, 3.0, RAISED)
+            if total > 0 { p.rect(READER_PX_W / 2.0 - 150.0, 800.0, std.num.max(300.0 * done.to_f32() / total.to_f32(), 6.0f32), 6.0, 3.0, SOFT) }
+            let _ = p.text(X, 820.0, W, threet.tx.Type { size: SMALL, align: .Center, lines: 1 }, FAINT, "$done of $total")
+        }
+        .TrialResult { rows } => {
+            let y = say(p, 250.0, "Done", "")
+            y += 40.0
+            for r in rows {
+                let _ = p.text(X + 60.0, y, 420.0, threet.tx.Type { size: 24.0, lines: 1 }, SOFT, r.0)
+                let _ = p.text(X + 400.0, y, W - 460.0, threet.tx.Type { size: 24.0, weight: 600, align: .Right, lines: 1 }, INK, r.1)
+                p.rect(X + 60.0, y + 42.0, W - 120.0, 1.5, 0.0, HAIRLINE)
+                y += 58.0
+            }
+        }
+    }
+}
+
+/// A large line and a quiet one under it. Returns the bottom.
+priv fn say(p: threet.tx.Panel, y: f32, title: str, detail: str) -> f32 needs { threet.tx.Raw } {
+    let bottom = y + p.text(X, y, W, BIG, INK, title)
+    if detail.is_empty() { return bottom }
+    bottom + 14.0 + p.text(X + 40.0, bottom + 14.0, W - 80.0, PLAIN, SOFT, detail)
+}
+
+priv fn draw_off(p: threet.tx.Panel, cy: f32) needs { threet.tx.Raw } {
+    let cx = READER_PX_W / 2.0
+    p.stroke(cx - 18.0, cy - 18.0, 36.0, 36.0, 18.0, 4.0, SOFT)
+    p.rect(cx - 9.0, cy - 2.0, 18.0, 4.0, 2.0, SOFT)
+}
+
+// The button's box on the centre panel. Aiming takes its area from the same numbers.
+priv const BUTTON_X: f32 = 290.0
+priv const BUTTON_Y: f32 = 800.0
+priv const BUTTON_W: f32 = 440.0
+priv const BUTTON_H: f32 = 110.0
+
+priv fn draw_button(p: threet.tx.Panel, label: str) needs { threet.tx.Raw } {
+    if label.is_empty() { return }
+    p.rect(BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H, 24.0, SURFACE)
+    let _ = p.text(BUTTON_X + 20.0, BUTTON_Y + 37.0, BUTTON_W - 40.0, threet.tx.Type { size: 27.0, weight: 600, align: .Center, lines: 1 }, INK, label)
+}
+
+pub fn button_area() -> Area { reader_area().part(BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H) }

@@ -1,0 +1,347 @@
+{
+ "type": "question-single",
+ "about": "One choice, with previews.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 100,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "waiting",
+    "pendingRuntimeRequest": {
+     "id": "request-question-single",
+     "kind": "user_input",
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "blocking": true
+    },
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 101,
+   "event": {
+    "id": "event-101",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "runtime-request.updated",
+    "payload": {
+     "id": "request-question-single",
+     "nodeId": "node-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeRequestRef": null,
+     "kind": "user_input",
+     "status": "pending",
+     "responseCapability": {
+      "type": "live",
+      "providerSessionId": "provider-session-1"
+     },
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "resolvedAt": null
+    }
+   }
+  },
+  {
+   "kind": "event",
+   "sequence": 102,
+   "event": {
+    "id": "event-102",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-question-single",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "user_input_request",
+     "requestId": "request-question-single",
+     "questions": [
+      {
+       "id": "layout",
+       "header": "Layout",
+       "question": "Which layout should the settings page use?",
+       "options": [
+        {
+         "label": "Tabs",
+         "description": "One tab per section.",
+         "preview": "[General] [Models] [Voice]\n----------------------------\n Theme      ( ) light (o) dark"
+        },
+        {
+         "label": "Sidebar",
+         "description": "Sections down the left.",
+         "preview": "General | Theme  (o) dark\nModels  |\nVoice   |"
+        }
+       ],
+       "multiSelect": false
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "question-single.choose",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-question-single.choose",
+    "threadId": "thread-1",
+    "requestId": "request-question-single",
+    "answers": {
+     "layout": "Sidebar"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "question-single.say",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-question-single.say",
+    "threadId": "thread-1",
+    "requestId": "request-question-single",
+    "answers": {
+     "layout": "Sidebar, but collapse it below 900 pixels"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "answered": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 95,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "status": "running",
+      "pendingRuntimeRequest": null,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ],
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 96,
+     "event": {
+      "id": "event-96",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-question-single",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "user_input",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "answers": {
+        "layout": "Sidebar"
+       }
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 97,
+     "event": {
+      "id": "event-97",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-question-single",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "user_input_request",
+       "requestId": "request-question-single",
+       "questions": [
+        {
+         "id": "layout",
+         "header": "Layout",
+         "question": "Which layout should the settings page use?",
+         "options": [
+          {
+           "label": "Tabs",
+           "description": "One tab per section.",
+           "preview": "[General] [Models] [Voice]\n----------------------------\n Theme      ( ) light (o) dark"
+          },
+          {
+           "label": "Sidebar",
+           "description": "Sections down the left.",
+           "preview": "General | Theme  (o) dark\nModels  |\nVoice   |"
+          }
+         ],
+         "multiSelect": false
+        }
+       ],
+       "questionAnswer": {
+        "requestId": "request-question-single",
+        "answers": {
+         "layout": "Sidebar"
+        },
+        "attachmentsByQuestionId": {},
+        "questionTextById": {
+         "layout": "Which layout should the settings page use?"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "cancelled": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 98,
+     "event": {
+      "id": "event-98",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-question-single",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "user_input",
+       "status": "cancelled",
+       "responseCapability": {
+        "type": "live",
+        "providerSessionId": "provider-session-1"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z"
+      }
+     }
+    }
+   ]
+  },
+  "answeredByAgent": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 99,
+     "event": {
+      "id": "event-99",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-question-single",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "user_input_request",
+       "requestId": "request-question-single",
+       "questions": [
+        {
+         "id": "layout",
+         "header": "Layout",
+         "question": "Which layout should the settings page use?",
+         "options": [
+          {
+           "label": "Tabs",
+           "description": "One tab per section.",
+           "preview": "[General] [Models] [Voice]\n----------------------------\n Theme      ( ) light (o) dark"
+          },
+          {
+           "label": "Sidebar",
+           "description": "Sections down the left.",
+           "preview": "General | Theme  (o) dark\nModels  |\nVoice   |"
+          }
+         ],
+         "multiSelect": false
+        }
+       ],
+       "answeredBy": {
+        "threadId": "thread-parent",
+        "title": "Coordinator"
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-question-single.choose",
+    "commandType": "runtime-request.respond",
+    "message": "Runtime request request-question-single is resolved."
+   }
+  }
+ ]
+}

@@ -1,0 +1,412 @@
+/// The engine: one `step` per display frame, `lock` when SELECT or TALK goes down.
+/// It allocates only in `Engine.new`.
+namespace threet.targeting
+
+@derive(Copy, Eq, Show)
+pub enum Source { Gaze, Head }
+
+/// One display frame of input. All times share the CLOCK_MONOTONIC base.
+@derive(Copy)
+pub struct Input {
+    /// When tx_poll returned. Not tx_input.time_ns, which lies in the future.
+    now_ns: i64
+    /// Capture time of the gaze sample; 0 if there is none.
+    gaze_ns: i64
+    /// The world ray at capture time: the head pose of that moment times eye-in-head, as xr.c gives it.
+    gaze: Option<Deg>
+    head: Option<Deg>
+}
+
+/// Tuned on a synthetic eye only (tools/score.sh tune); retune on recorded trials before trusting it.
+/// `lag_ms` and `spread_ms` above all: they follow an assumed 20 to 150 ms between looking away and pressing.
+/// Degrees and milliseconds.
+@derive(Copy)
+pub struct Config {
+    /// Invisible padding round a card. The nearer card always wins, so pads never overlap.
+    pad: f32 = 3.5
+    /// The highlighted card is treated as this much closer.
+    hyst: f32 = 0.69
+    /// A sample this far from the fixation centre starts a new fixation.
+    break_deg: f32 = 4.2
+    /// Samples a new fixation needs before it may move the highlight.
+    settle: f32 = 2.0
+    /// Samples averaged for the fixation centre.
+    smooth: f32 = 2.0
+    /// Samples ignored after the eye reopens, while the lid still covers part of the pupil.
+    reopen_ms: f32 = 14.0
+    /// The highlight stays this long after gaze leaves every card.
+    clear_ms: f32 = 150.0
+    /// Lock evidence is weighted by a bell curve centred `lag_ms` before the press.
+    lag_ms: f32 = 146.0
+    spread_ms: f32 = 25.0
+    /// Below this share of the evidence the target is contested.
+    share: f32 = 0.5
+    /// The second card must be at least this much farther away than the first.
+    margin: f32 = 2.15
+    /// Fraction of a proven pointing error removed after each confirmed target.
+    learn: f32 = 0.5
+
+    // Rules, not tuned.
+    /// The newest sample may be this old at the press: normal latency plus two lost samples.
+    fresh_ms: f32 = 60.0
+    /// Head pointing takes over after this long without gaze (SPEC).
+    fallback_ms: f32 = 700.0
+    /// Gaze takes over again after this many samples in a row.
+    regain: u32 = 4
+    /// A press this soon after head pointing takes over by itself asks: the person has not aimed the head yet.
+    /// Not applied when MODE chose head pointing.
+    takeover_ms: f32 = 1000.0
+    head_pad: f32 = 4.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Highlight {
+    /// NO_SLOT when no card is looked at.
+    slot: i32
+    since_ns: i64
+    confidence: f32
+    /// The next candidate, NO_SLOT if there is none.
+    second: i32
+    source: Source
+}
+
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// Blink, tracking gap or stale sample at the press, or a gap that hides a change of card before it.
+    NoFreshSample,
+    /// Head pointing took over just before the press.
+    SourceChanged,
+    /// Steady, but on no card.
+    NoCard,
+    /// Gaze was split between cards, or never settled.
+    Contested,
+    /// Too close to the edge between two cards.
+    NearEdge,
+    /// The evidence names a card that was never highlighted.
+    NotShown,
+}
+
+/// `Ask` keeps the draft and asks. `best` is only a suggestion for that question.
+@derive(Copy, Eq, Show)
+pub enum Lock {
+    /// `at` is where the gaze was, for `confirm`.
+    Target { slot: i32, confidence: f32, source: Source, at: Deg },
+    Ask { why: Why, best: i32, second: i32 },
+}
+
+@derive(Copy)
+priv struct Point { t_ns: i64, p: Deg, fix: u32, shown: i32 }
+
+const RING: u64 = 64
+const MAX_SLOTS: u64 = 16
+
+/// One pointing source: recent samples and the current fixation.
+priv struct Track {
+    ring: Vec<Point>
+    n: u64
+    fix: u32
+    count: u32
+    centre: Deg
+    last_ns: i64
+    inside_ns: i64
+}
+
+fn Track.new() -> Track {
+    let ring: Vec<Point> = Vec.with_capacity(RING)
+    for _ in 0..RING { ring.push(Point { t_ns: 0, p: Deg { x: 0.0, y: 0.0 }, fix: 0, shown: NO_SLOT }) }
+    Track { ring: move ring, n: 0, fix: 0, count: 0, centre: Deg { x: 0.0, y: 0.0 }, last_ns: 0, inside_ns: 0 }
+}
+
+/// The k-th newest point.
+fn Track.back(t: Track, k: u64) -> Point { t.ring[(t.n - 1 - k) % RING] }
+fn Track.held(t: Track) -> u64 { if t.n < RING { t.n } else { RING } }
+
+fn Track.add(mut t: Track, at_ns: i64, p: Deg, break_deg: f32, smooth: f32) {
+    let gap = at_ns - t.last_ns
+    if t.count == 0 || gap > ms(100.0) || p.dist(t.centre) > break_deg {
+        t.fix = if t.fix == 4_000_000_000 { 1 } else { t.fix + 1 }
+        t.count = 1
+        t.centre = p
+    } else {
+        t.count += 1
+        let k = 1.0 / t.count.to_f32().min(smooth)
+        t.centre = Deg { x: t.centre.x + (p.x - t.centre.x) * k, y: t.centre.y + (p.y - t.centre.y) * k }
+    }
+    t.last_ns = at_ns
+    t.ring[t.n % RING] = Point { t_ns: at_ns, p: p, fix: t.fix, shown: NO_SLOT }
+    t.n += 1
+}
+
+pub struct Engine {
+    pub cfg: Config
+    pub regions: Vec<Region>
+    /// Pointing error taken off every gaze sample: from calibration, then kept current by `confirm`.
+    pub bias: Deg
+    priv head_only: bool
+    priv hl: Highlight
+    priv gaze: Track
+    priv head: Track
+    priv now_ns: i64
+    priv start_ns: i64
+    priv source_ns: i64
+    priv good: u32
+    priv closed: bool
+    priv open_ns: i64
+}
+
+pub fn Engine.new(cfg: Config, move regions: Vec<Region>) -> Engine {
+    Engine {
+        cfg: cfg, regions: move regions, bias: Deg { x: 0.0, y: 0.0 }, head_only: false,
+        hl: Highlight { slot: NO_SLOT, since_ns: 0, confidence: 0.0, second: NO_SLOT, source: .Gaze },
+        gaze: Track.new(), head: Track.new(),
+        now_ns: 0, start_ns: 0, source_ns: 0, good: 0, closed: true, open_ns: 0,
+    }
+}
+
+pub fn Engine.highlight(e: Engine) -> Highlight { e.hl }
+
+/// Where the person points now, smoothed as for the highlight. None without a fresh sample.
+pub fn Engine.point(e: Engine) -> Option<Deg> {
+    let (n, at_ns, centre) = if e.hl.source == .Gaze { (e.gaze.n, e.gaze.last_ns, e.gaze.centre) } else { (e.head.n, e.head.last_ns, e.head.centre) }
+    if n > 0 && age_ms(e.now_ns, at_ns) < e.cfg.clear_ms { .Some(centre) } else { .None }
+}
+
+/// Where the present look rests: the centre of the fixation behind the highlight. None while the eye is on its way.
+pub fn Engine.resting(e: Engine) -> Option<Deg> {
+    let t: view Track = if e.hl.source == .Gaze { e.gaze } else { e.head }
+    if e.hl.slot == NO_SLOT || t.count.to_f32() + 0.5 < e.cfg.settle { .None } else { .Some(t.centre) }
+}
+
+/// MODE: true keeps head pointing on, false goes back to gaze with head pointing as the fallback.
+pub fn Engine.set_head_only(mut e: Engine, on: bool) {
+    e.head_only = on
+    e.good = 0
+    if on && e.hl.source == .Gaze { e.switch_source(.Head) }
+}
+
+/// Call when the layout or the origin changes: old samples no longer mean the same card.
+pub fn Engine.set_regions(mut e: Engine, move regions: Vec<Region>) {
+    e.regions = move regions
+    e.forget()
+}
+
+/// Also call after TX_RECENTER.
+pub fn Engine.forget(mut e: Engine) {
+    for t in 0..RING {
+        e.gaze.ring[t].t_ns = 0
+        e.head.ring[t].t_ns = 0
+    }
+    e.gaze.n = 0; e.gaze.count = 0; e.gaze.last_ns = 0
+    e.head.n = 0; e.head.count = 0; e.head.last_ns = 0
+    e.good = 0
+    e.closed = true
+    e.open_ns = 0
+    e.start_ns = 0
+    e.source_ns = 0
+    e.hl = Highlight { slot: NO_SLOT, since_ns: e.now_ns, confidence: 0.0, second: NO_SLOT, source: if e.head_only { .Head } else { .Gaze } }
+}
+
+fn ms(x: f32) -> i64 { (x * 1000.0).to_i64() * 1000 }
+fn age_ms(now: i64, t: i64) -> f32 { ((now - t) / 1000).to_f32() * 0.001 }
+
+pub fn Engine.step(mut e: Engine, i: Input) -> Highlight {
+    // A clock that jumps back makes every stored time meaningless.
+    if i.now_ns < e.now_ns - ms(1000.0) { e.forget() }
+    e.now_ns = i.now_ns
+    if e.start_ns == 0 { e.start_ns = i.now_ns }
+    if i.head is .Some(h) {
+        if h.x.is_finite() && h.y.is_finite() {
+            if i.now_ns > e.head.last_ns {
+                e.head.add(i.now_ns, h, e.cfg.break_deg, 4.0)
+                if e.hl.source == .Head { e.decide_head() }
+            }
+        }
+    }
+    e.take_gaze(i)
+    let seen = if e.gaze.last_ns > e.start_ns { e.gaze.last_ns } else { e.start_ns }
+    let lost = age_ms(i.now_ns, seen) > e.cfg.fallback_ms
+    if e.hl.source == .Gaze {
+        if lost || e.head_only { e.switch_source(.Head) }
+    } else if !e.head_only && !lost && e.good >= e.cfg.regain {
+        e.switch_source(.Gaze)
+    }
+    e.hl
+}
+
+fn Engine.take_gaze(mut e: Engine, i: Input) {
+    let .Some(raw) = i.gaze else { e.closed = true; e.good = 0; return }
+    if i.gaze_ns <= 0 || i.gaze_ns > i.now_ns + ms(5.0) || !raw.x.is_finite() || !raw.y.is_finite() { e.good = 0; return }
+    if i.gaze_ns <= e.gaze.last_ns { return }                       // same sample again
+    if age_ms(i.now_ns, i.gaze_ns) > e.cfg.fallback_ms { return }
+    if e.closed {
+        e.closed = false
+        // Shorter than a blink is a lost sample: the pupil was never covered.
+        if age_ms(i.gaze_ns, e.gaze.last_ns) > 50.0 { e.open_ns = i.gaze_ns }
+    }
+    if age_ms(i.gaze_ns, e.open_ns) < e.cfg.reopen_ms { return }
+    let p = Deg { x: raw.x - e.bias.x, y: raw.y - e.bias.y }
+    e.good += 1
+    e.gaze.add(i.gaze_ns, p, e.cfg.break_deg, e.cfg.smooth)
+    if e.hl.source == .Gaze { e.decide_gaze() }
+}
+
+fn Engine.decide_gaze(mut e: Engine) {
+    let settled = e.gaze.count.to_f32() + 0.5 >= e.cfg.settle
+    let slot = decide(mut e.hl, mut e.gaze, e.regions, settled, e.cfg.pad, e.cfg.hyst, e.cfg.clear_ms, e.now_ns)
+    e.gaze.ring[(e.gaze.n - 1) % RING].shown = slot
+}
+
+fn Engine.decide_head(mut e: Engine) {
+    let slot = decide(mut e.hl, mut e.head, e.regions, e.head.count >= 3, e.cfg.head_pad, 1.0, e.cfg.clear_ms, e.now_ns)
+    e.head.ring[(e.head.n - 1) % RING].shown = slot
+}
+
+fn decide(mut hl: Highlight, mut t: Track, regions: [Region], settled: bool, pad: f32, hyst: f32, clear_ms: f32, now: i64) -> i32 {
+    if !settled { return hl.slot }
+    let p = pick(regions, t.centre, hl.slot, hyst)
+    let reach = if p.slot == hl.slot { pad + hyst } else { pad }
+    if p.slot != NO_SLOT && p.d <= reach {
+        t.inside_ns = t.last_ns
+        if p.slot != hl.slot { hl.slot = p.slot; hl.since_ns = now }
+        hl.confidence = p.confidence()
+        hl.second = p.second
+    } else if hl.slot != NO_SLOT && age_ms(t.last_ns, t.inside_ns) >= clear_ms {
+        hl.slot = NO_SLOT
+        hl.since_ns = now
+        hl.confidence = 0.0
+        hl.second = p.slot
+    }
+    hl.slot
+}
+
+fn Engine.switch_source(mut e: Engine, to: Source) {
+    e.source_ns = e.now_ns
+    if to == .Head { e.good = 0 }
+    e.hl = Highlight { slot: NO_SLOT, since_ns: e.now_ns, confidence: 0.0, second: NO_SLOT, source: to }
+    if to == .Gaze { if e.gaze.n > 0 { e.decide_gaze() } } else if e.head.n > 0 { e.decide_head() }
+}
+
+/// What a press at `press_ns` meant, judged on the samples captured before it.
+/// Later looks do not change it, so call it once, when the button goes down.
+pub fn Engine.lock(e: Engine, press_ns: i64) -> Lock {
+    let src = e.hl.source
+    if src == .Gaze { lock_on(e.gaze, e, press_ns, src, e.cfg.pad) } else { lock_on(e.head, e, press_ns, src, e.cfg.head_pad) }
+}
+
+fn lock_on(t: Track, e: Engine, press_ns: i64, src: Source, pad: f32) -> Lock {
+    let cfg = e.cfg
+    let shown = e.hl.slot
+    let held = t.held()
+    let first: u64 = 0
+    while first < held && t.back(first).t_ns > press_ns { first += 1 }
+    if first == held || age_ms(press_ns, t.back(first).t_ns) > cfg.fresh_ms { return .Ask { why: .NoFreshSample, best: shown, second: e.hl.second } }
+    // Head pointing that has only just taken over is not yet something the person can have meant.
+    if src == .Head && !e.head_only && age_ms(press_ns, e.source_ns) < cfg.takeover_ms { return .Ask { why: .SourceChanged, best: shown, second: e.hl.second } }
+
+    // Votes: each fixation backs the card nearest its centre, weighted by when it was seen.
+    let votes: [f32; 16] = [0.0; 16]
+    let sum_x: [f32; 16] = [0.0; 16]
+    let sum_y: [f32; 16] = [0.0; 16]
+    let was_shown: [bool; 16] = [false; 16]
+    let nowhere: f32 = 0.0
+    let missing: f32 = 0.0
+    let later = NO_SLOT - 1
+    let k = first
+    while k < held {
+        let fix = t.back(k).fix
+        let w: f32 = 0.0
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        let n: u32 = 0
+        let run = k
+        while run < held {
+            let q = t.back(run)
+            let age = age_ms(press_ns, q.t_ns)
+            if q.fix != fix || age > 600.0 { break }
+            let g = bell(age, cfg)
+            w += g
+            x += g * q.p.x
+            y += g * q.p.y
+            n += 1
+            run += 1
+        }
+        if n == 0 { break }
+        let here = NO_SLOT
+        if n >= 2 {
+            let c = Deg { x: x / w, y: y / w }
+            let p = pick(e.regions, c, NO_SLOT, 0.0)
+            if p.slot >= 0 && p.slot < 16 && p.d <= pad {
+                let s = p.slot.to_u64()
+                here = p.slot
+                votes[s] += w
+                sum_x[s] += x
+                sum_y[s] += y
+                for j in k..run { if t.back(j).shown == p.slot { was_shown[s] = true } }
+            } else { nowhere += w }
+        } else { nowhere += w * 0.5 }                                  // mid-saccade
+        // Unseen time between two different places could belong to either: it speaks for no card.
+        if k > first && here != later {
+            let age = age_ms(press_ns, t.back(k - 1).t_ns) + 14.0
+            let until = age_ms(press_ns, t.back(k).t_ns) - 14.0
+            while age <= until { missing += bell(age, cfg); age += 14.0 }
+        }
+        later = here
+        k = run
+    }
+    // Nothing was seen before the oldest sample used. A few samples after a gap must not get the whole vote.
+    if k > first {
+        let age = age_ms(press_ns, t.back(k - 1).t_ns) + 14.0
+        while age <= 600.0 { missing += bell(age, cfg); age += 14.0 }
+    }
+    let best: u64 = 0
+    let second: i32 = NO_SLOT
+    let total = nowhere + missing
+    for s in 0..16u64 {
+        total += votes[s]
+        if votes[s] > votes[best] { best = s }
+    }
+    let second_votes: f32 = 0.0
+    for s in 0..16u64 { if s != best && votes[s] > second_votes { second_votes = votes[s]; second = s.to_i32() } }
+    let top = votes[best]
+    if top <= 0.0 { return .Ask { why: if nowhere > 0.0 { .NoCard } else { .Contested }, best: NO_SLOT, second: NO_SLOT } }
+    let slot = best.to_i32()
+    let share = top / total
+    if share < cfg.share {
+        if nowhere > top && nowhere > total * cfg.share { return .Ask { why: .NoCard, best: slot, second: second } }
+        return .Ask { why: if missing > total - top - missing { .NoFreshSample } else { .Contested }, best: slot, second: second }
+    }
+    let at = Deg { x: sum_x[best] / top, y: sum_y[best] / top }
+    let p = pick(e.regions, at, NO_SLOT, 0.0)
+    if p.second != NO_SLOT && p.second_d - p.d < cfg.margin { return .Ask { why: .NearEdge, best: slot, second: p.second } }
+    if !was_shown[best] { return .Ask { why: .NotShown, best: slot, second: shown } }
+    .Target { slot: slot, confidence: p.confidence() * share, source: src, at: at }
+}
+
+/// How much a look `age` ms before the press says about what was meant.
+fn bell(age: f32, cfg: Config) -> f32 {
+    let z = (age - cfg.lag_ms) / cfg.spread_ms
+    (-0.5 * z * z).max(-20.0).exp()
+}
+
+/// The person accepted this lock (opened the card and stayed, or sent to it).
+/// If the gaze lay outside the card, the excess is a proven pointing error: take part of it off.
+pub fn Engine.confirm(mut e: Engine, lock: Lock) {
+    let .Target { slot, source, at: c, .. } = lock else { return }
+    if source != .Gaze { return }
+    let best: f32 = FAR
+    let ex: f32 = 0.0
+    let ey: f32 = 0.0
+    for r in e.regions {
+        if r.slot == slot {
+            let x = c.x - c.x.clamp(r.rect.x0, r.rect.x1)
+            let y = c.y - c.y.clamp(r.rect.y0, r.rect.y1)
+            let d = r.rect.outside(c)
+            if d < best { best = d; ex = x; ey = y }
+        }
+    }
+    if best >= FAR { return }
+    e.bias = Deg { x: (e.bias.x + ex * e.cfg.learn).clamp(-3.0, 3.0), y: (e.bias.y + ey * e.cfg.learn).clamp(-3.0, 3.0) }
+}
+
+/// The highest number of slots a layout may use.
+pub fn max_slots() -> u64 { MAX_SLOTS }

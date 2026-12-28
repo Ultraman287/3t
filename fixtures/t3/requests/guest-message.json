@@ -1,0 +1,77 @@
+{
+ "type": "guest-message",
+ "about": "A guest of a shared thread wrote; the owner sends or dismisses it.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 180,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "pendingGuestMessageCount": 1,
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [],
+ "answers": [
+  {
+   "name": "guest-message.send",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-guest-message.send",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-guest-message.send",
+    "attachments": [],
+    "guestMessageId": "guest-message-1",
+    "text": "Could you try the smaller model?",
+    "deliveryIntent": "auto",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "guest-message.dismiss",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "thread.guest-message.dismiss",
+    "commandId": "xr-guest-message.dismiss",
+    "threadId": "thread-1",
+    "guestMessageId": "guest-message-1"
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "handled": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 181,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "pendingGuestMessageCount": 0,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ]
+  }
+ },
+ "refusals": []
+}

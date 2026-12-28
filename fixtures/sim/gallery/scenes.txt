@@ -1,0 +1,116 @@
+# name  session  options  | trace lines
+arc             arc
+arc-look        arc            | 500 gaze=-28,13
+arc-page-2      arc            --page 1
+# The pictures of README.md: tools/readme_pictures.sh
+readme-list     readme         --closed | 500 gaze=-28,13
+readme-thread   readme         --scroll 0 | 500 gaze=0,-4
+readme-talk     readme         --closed | 500 gaze=-28,0 / 900 down=talk
+away            away           --lines 6 --page 1
+restarting      arc            --restart
+thread          thread
+thread-top      thread         --scroll 5000
+thread-away     away
+items           items          --lines 8
+items-mid       items          --lines 8 --scroll 850
+items-top       items          --lines 8 --scroll 5000
+unknown         unknown
+streaming       streaming
+ask-command     requests       --lines 8
+ask-permission  requests       --lines 45
+ask-hooks       requests       --lines 53
+ask-feedback    requests       --lines 69
+ask-form        requests       --lines 157
+ask-form-top    requests       --lines 157 --scroll 5000
+ask-multi       requests       --lines 165
+ask-secret      requests       --lines 198
+ask-sign-in     requests       --lines 105
+ask-outside     requests       --lines 135
+ask-plan        requests       --lines 141
+ask-queued      requests       --lines 190
+machine-away    recovery       --lines 3
+machine-revoked recovery       --lines 21
+machine-other   recovery       --lines 26
+unpaired        pairing        --lines 3
+pair-address    pairing        --lines 3 | 150 gaze=0,-10 / 300 down=select / 350 down= / 370 gaze=0,-0.6 / 560 down=select / 600 down= / 700 gaze=10,-1 / 1000 down=select / 1050 down= / 1200 gaze=-14,-1 / 1500 down=select / 1550 down=
+pair-letters    pairing        --lines 3 | 150 gaze=0,-10 / 300 down=select / 350 down= / 370 gaze=0,-0.6 / 560 down=select / 600 down= / 800 gaze=-4,-20 / 1100 down=select / 1150 down= / 1300 gaze=-7,2
+pair-ways       tail           --lines 3 | 300 gaze=0,-10 / 500 down=select / 550 down= / 700 gaze=0,5.28
+pair-scan       pairing        --lines 3 | 300 gaze=0,-10 / 500 down=select / 550 down= / 700 gaze=0,5.28 / 1000 down=select / 1050 down= / 1200 gaze=0,-25
+tail-off        tail           --lines 3 | 300 gaze=0,-10 / 500 down=select / 550 down= / 700 gaze=0,-6.5 / 1000 down=select / 1050 down= / 1200 gaze=0,-25
+tail-sign-in    tail           --lines 4 | 300 gaze=0,-10 / 500 down=select / 550 down= / 700 gaze=0,-6.5 / 1000 down=select / 1050 down= / 1200 gaze=0,-25
+tail-approve    tail           --lines 5 | 300 gaze=0,-10 / 500 down=select / 550 down= / 700 gaze=0,-6.5 / 1000 down=select / 1050 down= / 1200 gaze=0,-25
+tail-on         tail           --lines 6 | 300 gaze=0,-10 / 500 down=select / 550 down= / 700 gaze=0,-6.5 / 1000 down=select / 1050 down= / 1200 gaze=0,-25
+tail-failed     tail           --lines 7 | 300 gaze=0,-10 / 500 down=select / 550 down= / 700 gaze=0,-6.5 / 1000 down=select / 1050 down= / 1200 gaze=0,-25
+pair-approve    pairing        --lines 8
+pair-reaching   pairing        --lines 17
+pair-failed     pairing        --lines 25
+pair-unreachable pairing       --lines 34
+pair-code       pairing        --lines 3 | 100 gaze=0,-10 / 230 down=select / 260 down= / 280 gaze=0,-0.6 / 410 down=select / 440 down= / 480 gaze=14.1,5.3 / 610 down=select / 640 down= / 660 gaze=-14.1,5.3 / 790 down=select / 820 down= / 840 gaze=-14.1,-12.4 / 970 down=select / 1000 down= / 1020 gaze=-4.7,5.3 / 1150 down=select / 1180 down= / 1200 gaze=-4.7,-12.4 / 1330 down=select / 1360 down= / 1380 gaze=14.1,-18.3 / 1510 down=select / 1540 down= / 1560 gaze=-16.5,-0.6 / 1690 down=select / 1720 down= / 1740 gaze=-11.8,-0.6 / 1870 down=select / 1900 down= / 1920 gaze=-7.1,-0.6 / 2050 down=select / 2080 down= / 2100 gaze=-2.4,-0.6 / 2230 down=select / 2260 down= / 2280 gaze=-16.5,5.3 / 2410 down=select / 2440 down= / 2460 gaze=-11.8,5.3 / 2590 down=select / 2620 down= / 2640 gaze=-7.1,5.3 / 2770 down=select / 2800 down= / 2820 gaze=2.4,-6.5
+ask-guest       requests       --lines 77
+ask-app         requests       --lines 99
+machine-only    alone
+long            limits         --lines 10
+page-missing    items          --lines 18 --page-is missing
+page-arriving   items          --lines 18 --page-is arriving
+page-stopped    items          --lines 18 --page-is stopped
+page-broken     items          --lines 18 --page-is broken
+page-link       items          --lines 18 --page-is link
+# Finding threads and agents. docs/NAVIGATION.md
+nav-all         overview       | 500 gaze=-28,0
+nav-row         overview       | 500 gaze=5,3.5
+nav-key         overview       | 500 gaze=11,-21
+nav-scrolled    overview       | 300 scroll=-0.6 / 900 scroll=0 / 1000 gaze=0,-6
+nav-end         overview       | 300 scroll=-1 / 2800 scroll=0
+nav-fold        overview       | 300 gaze=0,3.5 / 700 down=select / 750 down= / 1500 gaze=0,3.5
+nav-group       overview       | 300 gaze=-28,-13 / 700 down=select / 750 down= / 1500 gaze=0,-14
+nav-group-2     overview       --page 0 | 300 gaze=28,13 / 700 down=select / 750 down= / 1500 gaze=-11,-21
+nav-group-talk  overview       | 300 gaze=-28,-13 / 700 down=talk / 900 down=
+nav-words       overview       | 300 gaze=-28,13 / 700 down=talk
+nav-many        overview       --many 200
+nav-many-page-2 overview       --many 200 --page 1
+nav-away        away           --lines 6
+nav-restarting  overview       --restart
+nav-wanting     recovery       --lines 26 --closed
+nav-empty       alone          --lines 3
+nav-notice      overview       --notice
+agents-reader   lineage        --lines 11
+agents-loading  lineage        --lines 13
+agents-live     lineage        --lines 15 | 500 gaze=0,8
+agents-talk     lineage        --lines 15 | 500 gaze=0,8 / 1000 down=talk / 1200 down=
+agents-open     lineage        --lines 19 | 300 scroll=-0.9 / 420 scroll=0 / 900 gaze=0,-6 / 1300 down=select / 1350 down=
+agents-child    lineage        --lines 28
+agents-readonly lineage        --lines 34
+agents-failed   lineage        --lines 44
+agents-deep     lineage        --lines 76
+agents-60       lineage        --lines 88
+agents-gone     lineage        --lines 90
+agents-forked   lineage        --lines 66
+many-scroll     overview       --many 200 | 200 gaze=0,0 scroll=-1 / 2900 scroll=0
+# What an agent changed, and its pull request.
+review-text     changes        --lines 7 | 500 gaze=0,-6
+review-head     changes        --lines 7 | 500 gaze=0,16
+review-files    changes        --lines 10 | 500 gaze=0,5
+review-diff     changes        --lines 10 | 300 gaze=0,12 / 700 down=select / 750 down= / 1200 gaze=0,3
+review-diff-end changes        --lines 10 | 300 gaze=0,12 / 700 down=select / 750 down= / 1200 gaze=0,0 scroll=-1 / 2600 scroll=0
+review-talk     changes        --lines 10 | 300 gaze=0,12 / 700 down=select / 750 down= / 1200 gaze=0,3 / 1700 down=talk
+review-new      changes        --lines 10 | 300 gaze=0,12 / 700 down=select / 750 down= / 1200 gaze=0,-6 / 1500 down=next / 1550 down=
+review-cut      changes        --lines 10 | 300 gaze=0,-3 / 700 down=select / 750 down= / 1200 gaze=0,0 / 1500 down=next / 1550 down=
+review-pull     changes        --lines 12
+review-pull-no  changes        --lines 14
+review-failed   changes
+# Looking for something by voice, and the words before they are sent.
+find-list       overview       | 500 gaze=-11,-21
+find-empty      overview       --find
+find-hearing    overview       --find | 300 down=talk
+find-found      overview       --find --said the_parser | 500 gaze=0,10
+review          thread         --said Give_the_retry_queue_in_src/queue.ts_a_limit._Then_run_the_tests_with_--watch.
+# Steering a thread: model, queue, later, side chat, suggestion
+steer-reader    steer          --act --lines 10 | 500 gaze=-7.2,-5.5
+steer-next      steer          --act | 500 gaze=-7.2,-12.1
+steer-more      steer          --act | 300 gaze=10.5,14.0 / 550 down=select / 600 down= / 1500 gaze=7.7,2.3
+steer-models    steer          --act | 300 gaze=10.5,14.0 / 550 down=select / 600 down= / 1200 gaze=7.7,-5.9 / 1450 down=select / 1500 down= / 2200 gaze=7.7,0.2
+steer-later     steer          --act | 300 gaze=10.5,14.0 / 550 down=select / 600 down= / 1200 gaze=7.7,2.3 / 1450 down=select / 1500 down= / 2200 gaze=-7.9,-11.9
+steer-aside     steer          --act | 300 gaze=10.5,14.0 / 550 down=select / 600 down= / 1200 gaze=-7.9,2.3 / 1450 down=select / 1500 down=
+steer-undo      steer          --act | 300 gaze=10.5,14.0 / 550 down=select / 600 down= / 1200 gaze=-7.9,-5.9 / 1450 down=select / 1500 down= / 2300 gaze=-11.7,-21.4
+steer-start     steer          --act --closed | 300 gaze=0.0,-21.4 / 550 down=select / 600 down= / 1200 gaze=-7.9,3.8 / 1450 down=select / 1500 down= / 2200 gaze=0.0,-14.7
+steer-start-effort steer          --act --closed | 300 gaze=0.0,-21.4 / 550 down=select / 600 down= / 1000 gaze=-7.9,3.8 / 1250 down=select / 1300 down= / 1700 gaze=0.0,-14.7 / 1950 down=select / 2000 down= / 2350 gaze=-7.9,-11.9 / 2600 down=select / 2650 down=

@@ -1,0 +1,281 @@
+/// Blood bindings for shim/tx.h, one to one. The rules of tx.h apply: one thread, and only `poll` may block.
+/// Callers need `{ threet.tx.Raw }`; `main` and tests provide it.
+/// Package needs: `ffi: Ffi { symbols: ["tx_*"], ... }`.
+namespace threet.tx
+
+/// Metres and a unit quaternion, relative to the recentred workspace. A ray points along -Z of its pose.
+@repr(C) @derive(Copy)
+pub struct Pose {
+    px: f32
+    py: f32
+    pz: f32
+    qx: f32
+    qy: f32
+    qz: f32
+    qw: f32
+}
+
+pub fn Pose.identity() -> Pose { Pose { px: 0.0, py: 0.0, pz: 0.0, qx: 0.0, qy: 0.0, qz: 0.0, qw: 1.0 } }
+
+@derive(Copy, Eq)
+pub enum State { Idle, Visible, Focused, Exit }
+
+/// Bits of `Input.valid`.
+pub const HEAD: u32 = 1
+pub const GAZE: u32 = 2
+pub const AIM_L: u32 = 4
+pub const AIM_R: u32 = 8
+
+/// Bits of `Input.down`, `pressed` and `released`.
+pub const SELECT: u32 = 1
+pub const BACK: u32 = 2
+pub const TALK: u32 = 4
+pub const RECENTER: u32 = 8
+pub const NEXT: u32 = 16
+pub const PREV: u32 = 32
+pub const CANCEL: u32 = 64
+pub const MODE: u32 = 128
+
+/// `tx_input`, field for field.
+@repr(C) @derive(Copy)
+pub struct Input {
+    time_ns: i64
+    gaze_time_ns: i64
+    /// When `poll` returned. The clock for everything in this frame, also in the simulator.
+    now_ns: i64
+    frame: u64
+    state: u32
+    valid: u32
+    down: u32
+    pressed: u32
+    released: u32
+    scroll: f32
+    /// Above 0 is to the right.
+    scroll_x: f32
+    head: Pose
+    gaze: Pose
+    aim_l: Pose
+    aim_r: Pose
+}
+
+pub fn Input.empty() -> Input {
+    let p = Pose.identity()
+    Input { time_ns: 0, gaze_time_ns: 0, now_ns: 0, frame: 0, state: 0, valid: 0, down: 0, pressed: 0, released: 0, scroll: 0.0, scroll_x: 0.0, head: p, gaze: p, aim_l: p, aim_r: p }
+}
+
+pub fn Input.has(i: Input, valid: u32) -> bool { i.valid & valid == valid }
+pub fn Input.is_down(i: Input, button: u32) -> bool { i.down & button != 0 }
+pub fn Input.was_pressed(i: Input, button: u32) -> bool { i.pressed & button != 0 }
+pub fn Input.was_released(i: Input, button: u32) -> bool { i.released & button != 0 }
+
+@repr(C) @derive(Copy)
+pub struct Stats {
+    frames: u64
+    missed: u64
+    app_cpu_ms_p50: f32
+    app_cpu_ms_p99: f32
+    raster_ms_p50: f32
+    raster_ms_p99: f32
+    refresh_hz: f32
+    battery: f32
+    rss_kb: u32
+    layers: u32
+}
+
+@derive(Copy, Eq)
+pub enum Font { Sans, Mono }
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+@derive(Copy, Eq)
+pub enum Hand { Left, Right }
+
+pub extern service Raw {
+    fn init(app_name: std.ffi.CStr) -> i32 = "tx_init"
+    fn error() -> std.ffi.CStr = "tx_error"
+    fn poll(mut out: Input) -> i32 = "tx_poll"
+    fn submit() -> i32 = "tx_submit"
+    fn recenter() -> () = "tx_recenter"
+    fn quit() -> () = "tx_quit"
+    fn shutdown() -> () = "tx_shutdown"
+    fn haptic(hand: i32, amplitude: f32, ms: i32) -> () = "tx_haptic"
+    fn get_stats(mut out: Stats) -> () = "tx_get_stats"
+    fn panel_create(w: i32, h: i32) -> i32 = "tx_panel_create"
+    fn mark_create(w: i32, h: i32) -> i32 = "tx_mark_create"
+    fn tall_create(w: i32, h: i32, max_h: i32) -> i32 = "tx_tall_create"
+    fn panel_destroy(id: i32) -> () = "tx_panel_destroy"
+    fn panel_place(id: i32, pose: Pose, w_m: f32, h_m: f32, order: i32, visible: i32) -> () = "tx_panel_place"
+    fn begin(id: i32, clear: u32) -> i32 = "tx_begin"
+    fn rect(id: i32, x: f32, y: f32, w: f32, h: f32, radius: f32, rgba: u32) -> () = "tx_rect"
+    fn stroke(id: i32, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, rgba: u32) -> () = "tx_stroke"
+    fn circle(id: i32, cx: f32, cy: f32, r: f32, rgba: u32) -> () = "tx_circle"
+    fn clip(id: i32, x: f32, y: f32, w: f32, h: f32) -> () = "tx_clip"
+    fn text(id: i32, x: f32, y: f32, w: f32, max_lines: i32, size_px: f32, weight: i32, font: i32, align: i32, rgba: u32, utf8: std.ffi.CStr) -> f32 = "tx_text"
+    fn measure(w: f32, max_lines: i32, size_px: f32, weight: i32, font: i32, utf8: std.ffi.CStr) -> f32 = "tx_measure"
+    fn end(id: i32) -> () = "tx_end"
+    fn image_load(path: std.ffi.CStr, max_w: i32, max_h: i32) -> i32 = "tx_image_load"
+    fn image_get(image: i32, mut w: i32, mut h: i32) -> i32 = "tx_image_get"
+    fn image_free(image: i32) -> () = "tx_image_free"
+    fn image(id: i32, image: i32, x: f32, y: f32) -> () = "tx_image"
+    fn image_shutdown() -> () = "tx_image_shutdown"
+    fn qr_start() -> () = "tx_qr_start"
+    fn qr_stop() -> () = "tx_qr_stop"
+    fn qr_state() -> i32 = "tx_qr_state"
+    fn qr_take() -> std.ffi.CStr = "tx_qr_take"
+    fn room(on: i32) -> i32 = "tx_room"
+    fn mic_shutdown() -> () = "tx_mic_shutdown"
+    fn mic_start(path: std.ffi.CStr) -> i32 = "tx_mic_start"
+    fn mic_stop() -> i32 = "tx_mic_stop"
+    fn mic_ready() -> i32 = "tx_mic_ready"
+    fn mic_level() -> f32 = "tx_mic_level"
+}
+
+pub struct Error { code: i32, message: str }
+
+/// Starts the backend, or says why it could not.
+pub fn init(app_name: str) needs { Raw } fails { Error } {
+    let code = provide { std.mem.Arena } { Raw.init(to_cstr(app_name)) }
+    if code < 0 { fail Error { code, message: last_error() } }
+}
+
+pub fn last_error() -> str needs { Raw } { Raw.error().to_str() ?? "unknown error" }
+
+/// Waits for the next frame and begins it. Every `poll` that does not return `Exit` is paired with one `submit`.
+pub fn poll(mut input: Input) -> State needs { Raw } {
+    match Raw.poll(mut input) { 0 => .Idle, 1 => .Visible, 2 => .Focused, _ => .Exit }
+}
+
+pub fn submit() -> bool needs { Raw } { Raw.submit() >= 0 }
+pub fn recenter() needs { Raw } { Raw.recenter() }
+/// Asks to leave; keep polling until `Exit`.
+pub fn quit() needs { Raw } { Raw.quit() }
+pub fn shutdown() needs { Raw } { Raw.shutdown() }
+pub fn haptic(hand: Hand, amplitude: f32, ms: i32) needs { Raw } {
+    Raw.haptic(if hand is .Left { 0 } else { 1 }, amplitude, ms)
+}
+
+pub fn stats() -> Stats needs { Raw } {
+    let out = Stats { frames: 0, missed: 0, app_cpu_ms_p50: 0.0, app_cpu_ms_p99: 0.0, raster_ms_p50: 0.0, raster_ms_p99: 0.0, refresh_hz: 0.0, battery: 0.0, rss_kb: 0, layers: 0 }
+    Raw.get_stats(mut out)
+    out
+}
+
+/// A textured quad. Its pixel size is fixed at creation.
+@derive(Copy)
+pub struct Panel { id: i32, w: f32, h: f32 }
+
+pub fn Panel.create(w_px: i32, h_px: i32) -> Panel needs { Raw } fails { Error } {
+    let id = Raw.panel_create(w_px, h_px)
+    if id < 0 { fail Error { code: id, message: last_error() } }
+    Panel { id, w: w_px.to_f32(), h: h_px.to_f32() }
+}
+
+/// A panel for a web page: its picture may be up to `max_h` high, and `h` of it show at a time.
+pub fn Panel.tall(w_px: i32, h_px: i32, max_h: i32) -> Panel needs { Raw } fails { Error } {
+    let id = Raw.tall_create(w_px, h_px, max_h)
+    if id < 0 { fail Error { code: id, message: last_error() } }
+    Panel { id, w: w_px.to_f32(), h: h_px.to_f32() }
+}
+
+/// A panel for a small thing that hardly ever changes. The headset has 16 panels; all marks together take one of them.
+pub fn Panel.mark(w_px: i32, h_px: i32) -> Panel needs { Raw } fails { Error } {
+    let id = Raw.mark_create(w_px, h_px)
+    if id < 0 { fail Error { code: id, message: last_error() } }
+    Panel { id, w: w_px.to_f32(), h: h_px.to_f32() }
+}
+
+pub fn Panel.destroy(p: Panel) needs { Raw } { Raw.panel_destroy(p.id) }
+pub fn Panel.place(p: Panel, pose: Pose, w_m: f32, h_m: f32, order: i32) needs { Raw } { Raw.panel_place(p.id, pose, w_m, h_m, order, 1) }
+pub fn Panel.hide(p: Panel) needs { Raw } { Raw.panel_place(p.id, Pose.identity(), 0.1, 0.1, 0, 0) }
+
+/// Opens a drawing list. False when two are already pending: skip this redraw and try on a later frame.
+/// After true, always call `end`.
+pub fn Panel.begin(p: Panel, clear: u32) -> bool needs { Raw } { Raw.begin(p.id, clear) == 0 }
+pub fn Panel.end(p: Panel) needs { Raw } { Raw.end(p.id) }
+pub fn Panel.rect(p: Panel, x: f32, y: f32, w: f32, h: f32, radius: f32, rgba: u32) needs { Raw } { Raw.rect(p.id, x, y, w, h, radius, rgba) }
+pub fn Panel.stroke(p: Panel, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, rgba: u32) needs { Raw } { Raw.stroke(p.id, x, y, w, h, radius, width, rgba) }
+pub fn Panel.circle(p: Panel, cx: f32, cy: f32, r: f32, rgba: u32) needs { Raw } { Raw.circle(p.id, cx, cy, r, rgba) }
+pub fn Panel.clip(p: Panel, x: f32, y: f32, w: f32, h: f32) needs { Raw } { Raw.clip(p.id, x, y, w, h) }
+pub fn Panel.unclip(p: Panel) needs { Raw } { Raw.clip(p.id, 0.0, 0.0, 0.0, 0.0) }
+
+/// A picture from a file, decoded in a sandbox on another thread. Free it when nothing draws it any more.
+@derive(Copy, Eq)
+pub struct Image { id: i32 }
+
+@derive(Copy)
+pub enum Loaded { NotYet, Ready { w: f32, h: f32 }, Failed }
+
+/// Returns at once. Made to fit `w` by `h` pixels, never enlarged. None when 24 pictures exist already.
+pub fn Image.load(path: str, w: f32, h: f32) -> Option<Image> needs { Raw } {
+    let id = provide { std.mem.Arena } { Raw.image_load(to_cstr(path), w.to_i32(), h.to_i32()) }
+    if id > 0 { .Some(Image { id }) } else { .None }
+}
+pub fn Image.look(i: Image) -> Loaded needs { Raw } {
+    let w: i32 = 0
+    let h: i32 = 0
+    let r = Raw.image_get(i.id, mut w, mut h)
+    if r == 1 { .Ready { w: w.to_f32(), h: h.to_f32() } } else if r == 0 { .NotYet } else { .Failed }
+}
+pub fn Image.free(i: Image) needs { Raw } { Raw.image_free(i.id) }
+/// At its own size, with its top left corner at x, y.
+pub fn Panel.image(p: Panel, i: Image, x: f32, y: f32) needs { Raw } { Raw.image(p.id, i.id, x, y) }
+/// Before `shutdown`.
+pub fn image_shutdown() needs { Raw } { Raw.image_shutdown() }
+
+/// How a run of text looks. `lines` 0 means no limit; past the limit it ends in an ellipsis.
+@derive(Copy)
+pub struct Type { size: f32, weight: i32 = 400, font: Font = .Sans, align: Align = .Left, lines: i32 = 0 }
+
+/// Draws wrapped text and returns its laid-out height in pixels.
+pub fn Panel.text(p: Panel, x: f32, y: f32, w: f32, style: Type, rgba: u32, s: str) -> f32 needs { Raw } {
+    provide { std.mem.Arena } {
+        Raw.text(p.id, x, y, w, style.lines, style.size, style.weight, font_code(style.font), align_code(style.align), rgba, to_cstr(s))
+    }
+}
+
+pub fn measure(w: f32, style: Type, s: str) -> f32 needs { Raw } {
+    provide { std.mem.Arena } { Raw.measure(w, style.lines, style.size, style.weight, font_code(style.font), to_cstr(s)) }
+}
+
+/// The search for a QR code in what the wearer sees. `Dark` goes on looking; the two after it have given up.
+@derive(Copy, Eq)
+pub enum Scan { Off, Starting, Looking, Found, Dark, NoCamera, NoReader }
+
+/// The camera is open from here to `scan_stop`, on a thread of its own.
+pub fn scan_start() needs { Raw } { Raw.qr_start() }
+pub fn scan_stop() needs { Raw } { Raw.qr_stop() }
+pub fn scan_state() -> Scan needs { Raw } {
+    match Raw.qr_state() { 0 => .Off, 1 => .Starting, 2 => .Looking, 3 => .Found, 4 => .Dark, 6 => .NoReader, _ => .NoCamera }
+}
+/// The text of the code found, once. It may come from anybody.
+pub fn scan_take() -> str needs { Raw } { Raw.qr_take().to_str() ?? "" }
+/// The room behind the panels. False when only the wearer can switch it on.
+pub fn show_room(on: bool) -> bool needs { Raw } { Raw.room(if on { 1 } else { 0 }) != 0 }
+
+/// Closes the microphone.
+pub fn mic_shutdown() needs { Raw } { Raw.mic_shutdown() }
+
+@derive(Copy, Eq)
+pub enum Recorded { NotYet, Complete, Failed, Silent }
+
+/// Opens the microphone until `mic_stop`. False while an earlier recording is still being written.
+pub fn mic_start(wav_path: str) -> bool needs { Raw } {
+    provide { std.mem.Arena } { Raw.mic_start(to_cstr(wav_path)) >= 0 }
+}
+pub fn mic_stop() -> bool needs { Raw } { Raw.mic_stop() >= 0 }
+/// The file may be read once this is `Complete`. After `Failed` and `Silent` there is none.
+pub fn mic_ready() -> Recorded needs { Raw } {
+    let r = Raw.mic_ready()
+    if r == 1 { .Complete } else if r == -2 { .Silent } else if r < 0 { .Failed } else { .NotYet }
+}
+/// 0 to 1; negative while no sound has come yet.
+pub fn mic_level() -> f32 needs { Raw } { Raw.mic_level() }
+
+priv fn font_code(f: Font) -> i32 { match f { .Sans => 0, .Mono => 1 } }
+priv fn align_code(a: Align) -> i32 { match a { .Left => 0, .Center => 1, .Right => 2 } }
+
+/// Text from the network may hold a NUL, which C would read as the end: show a space instead.
+priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    std.ffi.CStr.from_str(s) ?? (std.ffi.CStr.from_str(std.text.replace_ascii_byte(s, 0, 32)) ?? c"")
+}

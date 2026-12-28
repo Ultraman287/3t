@@ -1,0 +1,60 @@
+/// What is said, and what should stand there.
+namespace threet.speech
+
+priv fn about() -> About {
+    About { names: ["Celery drops its connection", "3t"], texts: [
+        "I moved the retry into `State.connect` in app/src/voice_hex/voice_hex.blood:312 and left reduce.blood alone. words.blood calls talk_down.",
+        "The Celery worker loses its Redis connection. See `useThreadSearch`, core/src/session.ts and Dockerfile. I ran git push --force-with-lease on next/speak.",
+        "Tailscale is up. Then Tailscale went down, said Tailscale.",
+    ] }
+}
+priv fn made(text: str) -> str { let a = about(); tidy(text, terms_of(a, "Zorblax\tsore blacks\n"), a) }
+
+test "signs that are said become signs" {
+    let same = [
+        ("Look at session dot t s and at main dot py.", "Look at session.ts and at main.py."),
+        ("Open core slash app slash main dot T S X, please", "Open core/app/main.tsx, please"),
+        ("Rename start underscore talk to stop underscore talk", "Rename start_talk to stop_talk"),
+        ("Run it with dash dash verbose and dash v.", "Run it with --verbose and -v."),
+        ("Put it in the dot env file", "Put it in the .env file"),
+        ("Use version three point nine", "Use version 3.9"),
+        ("Call it next dash speak", "Call it next-speak"),
+    ]
+    for p in same { std.test.assert_eq(p.0, spoken(p.0), p.1) }
+}
+
+test "ordinary sentences stay as they are" {
+    for text in ["We slashed the budget, and the dot on the map is wrong.", "Please dash to the store before you talk down to anyone.", "What is the salary for this job?",
+        "Use the slash command for that.", "At this point one of us should go.", "I connected the words in one session.", "We slash costs.", "", "dot", "slash slash", "He reads the letter, dash"] {
+        std.test.assert_eq("kept", made(text), text)
+    }
+}
+
+test "names on show are written as they are" {
+    let pairs = [
+        ("Open voice hex.blood again.", "Open voice_hex.blood again."),
+        ("The bug is in reduced.blood, not in words.blood.", "The bug is in reduce.blood, not in words.blood."),
+        ("Look at core slash source slash session.ts", "Look at core/src/session.ts"),
+        ("Why does the salary worker lose its RIDI's connection?", "Why does the Celery worker lose its Redis connection?"),
+        ("Is tail scale up?", "Is Tailscale up?"),
+        ("The use thread search hook", "The useThreadSearch hook"),
+        ("Rename the talk down function", "Rename the talk_down function"),
+        ("push dash dash force with lease now", "push --force-with-lease now"),
+        ("push-force with lease now", "push --force-with-lease now"),
+        ("Add a ZOD schema in the docker file", "Add a Zod schema in the Dockerfile"),
+        ("ask sore blacks", "ask Zorblax"),
+    ]
+    for p in pairs { std.test.assert_eq(p.0, made(p.0), p.1) }
+}
+
+test "Hex gets names, those on show first, and never too many" {
+    let a = about()
+    for i in 0..400 { a.texts.push("then `Name$i` and Wort${std.text.repeat("x", i % 40)} came") }
+    let all = for_hex(terms_of(a, ""))
+    assert all.len() > 100 && all.len() <= MOST && all[0].seen
+    for t in all { assert !t.term.contains("/") && !t.term.ends_with(".blood") }
+    let few = [t.term.clone() for t in for_hex(terms_of(about(), ""))]
+    for t in ["Celery", "Redis", "Tailscale", "useThreadSearch", "Zod"] { assert few.contains(t) }
+    // Ordinary words are no names, however they are written.
+    for t in ["Then", "The", "See", "Dictation"] { assert !few.contains(t) }
+}

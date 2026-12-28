@@ -1,0 +1,205 @@
+/// One changed file in the centre: its name and counts, then its lines in one column, old above new. The stretch looked at
+/// has a line in the colour of "yours" beside it: words spoken now are about that stretch.
+namespace threet.ui
+
+/// Below the name and the counts.
+pub const DIFF_TOP: f32 = 118.0
+priv const NUMBER_X: f32 = 24.0
+priv const NUMBER_W: f32 = 56.0
+priv const SIGN_X: f32 = 90.0
+priv const CODE_X: f32 = 112.0
+/// Air between two rows.
+priv const AIR: f32 = 1.0
+
+priv const ADDED_BACK: u32 = 0x222B1FFF
+priv const REMOVED_BACK: u32 = 0x33221EFF
+
+/// `Gap`: lines between two stretches are left out. `End`: words of ours.
+@derive(Copy, Eq)
+pub enum LineKind { Same, Added, Removed, Gap, End }
+
+/// `row`: its first row on the page. `line`: its number in the file as it is now, or for a removed line of the next one that stayed.
+pub struct DiffRow { kind: LineKind, row: u64, rows: u64, line: u64, stretch: u64, text: str }
+
+pub struct DiffPage {
+    /// What it was made from: the review and the file.
+    priv of: u64 = 0
+    priv file: u64 = 0
+    priv tongue: Tongue = .Quiet
+    priv lines: Vec<DiffRow> = []
+    priv rows: u64 = 0
+    /// Of its lines, those that begin inside a comment.
+    priv inside: Vec<bool> = []
+    /// The stretch looked at.
+    priv lit: Option<u64> = .None
+    /// The height of a row.
+    priv tall: f32 = 0.0
+}
+
+/// The file's lines, wrapped to their rows. Pure.
+pub fn diff_rows(f: threet.model.DiffFile, columns: u64) -> Vec<DiffRow> {
+    let out: Vec<DiffRow> = []
+    let now: u64 = 0
+    let stretch: u64 = 0
+    let row: u64 = 0
+    if f.lines.is_empty() { return out }
+    for l in std.text.split(f.lines, "\n") {
+        let sign = if l.is_empty() { 32 } else { l.byte(0) }
+        let text = if l.is_empty() { "" } else { l[1..].clone() }
+        if sign == 64 {
+            let to = std.text.split(text, " ")
+            now = try { std.num.parse_u64(to[to.len() - 1])? } catch { _ => 0 }
+            if !out.is_empty() { stretch += 1; out.push(DiffRow { kind: .Gap, row, rows: 1, line: now, stretch, text: "" }); row += 1 }
+            continue
+        }
+        let kind: LineKind = if sign == 43 { .Added } else if sign == 45 { .Removed } else { .Same }
+        let rows = coat(text, .Quiet, mut false, columns).rows
+        out.push(DiffRow { kind, row, rows, line: now, stretch, text })
+        row += rows
+        if kind != .Removed { now += 1 }
+    }
+    if f.cut is .Some(n) { out.push(DiffRow { kind: .End, row, rows: 2, line: 0, stretch, text: if n > 0 { "${count_of(n, "more line")}. Read them in T3." } else { "The rest is missing. Read it in T3." } }) }
+    out
+}
+
+/// What to say about a file without lines.
+pub fn no_lines(f: threet.model.DiffFile) -> str {
+    if f.binary { return "Not a text file. Look at it in T3." }
+    if f.cut.is_some() { return "Too large to show here. Look at it in T3." }
+    match f.what { .Renamed => "Only its name has changed.", .Added => "An empty file.", .Deleted => "It was empty.", .Changed => "Only its rights have changed." }
+}
+
+pub fn what_word(f: threet.model.DiffFile) -> str {
+    match f.what { .Added => "new file", .Deleted => "deleted", .Renamed => "was ${f.from}", .Changed => "" }
+}
+
+/// The last part of a path, and what stands before it.
+pub fn split_path(path: str) -> (str, str) { if last_of(path, "/") is .Some(i) { (path[i + 1..].clone(), path[0..i].clone()) } else { (path.clone(), "") } }
+
+fn DiffPage.follow(mut d: DiffPage, r: threet.model.Review, f: threet.model.DiffFile) needs { threet.tx.Raw } {
+    if d.tall == 0.0 { d.tall = code_row() + AIR }
+    if d.of == r.serial && d.file == r.at + 1 { return }
+    let columns = columns_in(READER_PX_W - CODE_X - 16.0)
+    d.of = r.serial
+    d.file = r.at + 1
+    d.tongue = tongue_of(f.path)
+    d.lines = diff_rows(f, columns)
+    d.rows = if d.lines.is_empty() { 0 } else { let l: view DiffRow = d.lines[d.lines.len() - 1]; l.row + l.rows }
+    d.lit = .None
+    d.inside = []
+    let inside = false
+    for l in d.lines {
+        if l.kind is .Gap { inside = false }
+        d.inside.push(inside)
+        // What was removed says nothing about the lines that follow it.
+        if l.kind is .Same | .Added { inside = is_inside(l.text, d.tongue, inside) }
+    }
+}
+
+fn DiffPage.extent(d: DiffPage, bottom: f32) -> f32 { std.num.max(d.rows.to_f32() * d.tall + 40.0 - (bottom - DIFF_TOP), 0.0f32) }
+
+/// The stretch at a height on the panel.
+fn DiffPage.stretch_at(d: DiffPage, y: f32, scroll: f32) -> Option<u64> {
+    if y < DIFF_TOP || d.lines.is_empty() { return .None }
+    let row = ((y - DIFF_TOP + scroll) / d.tall).to_u64()
+    for l in d.lines { if row < l.row + l.rows { return .Some(l.stretch) } }
+    .None
+}
+
+/// The lines of the file between two heights, of one stretch or of all. (0, 0) if there are none.
+fn DiffPage.seen(d: DiffPage, bottom: f32, scroll: f32) -> (u64, u64) {
+    let from: u64 = 0
+    let to: u64 = 0
+    for l in d.lines {
+        let y = DIFF_TOP + l.row.to_f32() * d.tall - scroll
+        if y < DIFF_TOP - 1.0 || y + d.tall > bottom || (l.kind is .Gap | .End) || l.line == 0 { continue }
+        if d.lit is .Some(k) { if l.stretch != k { continue } }
+        if from == 0 { from = l.line }
+        to = std.num.max(to, l.line)
+    }
+    (from, to)
+}
+
+/// Name, place and counts. `left` and `right` are the small line under the name.
+priv fn draw_review_head(p: threet.tx.Panel, title: str, place: str, left: str) needs { threet.tx.Raw } {
+    p.rect(0.0, 0.0, READER_PX_W, READER_PX_H, 26.0, SURFACE)
+    let _ = p.text(SIDE, 24.0, COLUMN - 130.0, threet.tx.Type { size: 29.0, weight: 650, lines: 1 }, INK, title)
+    let _ = p.text(SIDE + COLUMN - 120.0, 31.0, 120.0, threet.tx.Type { size: SMALL, weight: 500, align: .Right, lines: 1 }, FAINT, place)
+    let _ = p.text(SIDE, 70.0, COLUMN - 230.0, small(400), FAINT, left)
+    p.rect(SIDE, DIFF_TOP - 10.0, COLUMN, 2.0, 0.0, HAIRLINE)
+}
+
+/// "+12  −3", its right edge at `right`.
+pub fn draw_counts(p: threet.tx.Panel, right: f32, y: f32, added: u64, removed: u64) needs { threet.tx.Raw } {
+    let style = threet.tx.Type { size: 21.0, weight: 600, align: .Right, lines: 1 }
+    let minus = "\u{2212}$removed"
+    let w = 14.0 + 13.0 * (minus.len() - 2).to_f32()
+    if removed > 0 { let _ = p.text(right - 150.0, y, 150.0, style, BAD, minus) }
+    if added > 0 { let _ = p.text(right - 220.0, y, 220.0 - (if removed > 0 { w + 14.0 } else { 0.0 }), style, GOOD, "+$added") }
+}
+
+fn DiffPage.draw(d: DiffPage, p: threet.tx.Panel, r: threet.model.Review, f: threet.model.DiffFile, bottom: f32) needs { threet.tx.Raw } {
+    let (name, folder) = split_path(f.path)
+    draw_review_head(p, name, if r.files.len() > 1 { "${r.at + 1} of ${r.files.len()}" } else { "" }, facts([what_word(f), folder]))
+    draw_counts(p, SIDE + COLUMN, 69.0, f.added, f.removed)
+    if d.lines.is_empty() {
+        let _ = p.text(SIDE, DIFF_TOP + 40.0, COLUMN, threet.tx.Type { size: BODY, lines: 3 }, SOFT, no_lines(f))
+        return
+    }
+    p.clip(0.0, DIFF_TOP, READER_PX_W, bottom - DIFF_TOP)
+    let columns = columns_in(READER_PX_W - CODE_X - 16.0)
+    let number = threet.tx.Type { size: SMALL, font: .Mono, align: .Right, lines: 1 }
+    let bar: Option<(f32, f32)> = .None
+    for i in 0..d.lines.len() {
+        let l: view DiffRow = d.lines[i]
+        let y = DIFF_TOP + l.row.to_f32() * d.tall - r.scroll
+        let h = l.rows.to_f32() * d.tall
+        if y + h < DIFF_TOP { continue }
+        if y > bottom { break }
+        match l.kind {
+            .Gap => { p.rect(CODE_X, y + d.tall / 2.0 - 1.0, READER_PX_W - CODE_X - 60.0, 2.0, 0.0, HAIRLINE); continue }
+            .End => { let _ = p.text(CODE_X, y + 12.0, COLUMN - 60.0, threet.tx.Type { size: 21.0, lines: 1 }, SOFT, l.text); continue }
+            .Added => { p.rect(0.0, y, READER_PX_W, h, 0.0, ADDED_BACK); let _ = p.text(SIGN_X, y, 0.0, CODE, GOOD, "+") }
+            .Removed => { p.rect(0.0, y, READER_PX_W, h, 0.0, REMOVED_BACK); let _ = p.text(SIGN_X, y, 0.0, CODE, BAD, "\u{2212}") }
+            .Same => {}
+        }
+        if d.lit == .Some(l.stretch) { bar = .Some((if bar is .Some(b) { b.0 } else { y }, y + h)) }
+        if !(l.kind is .Removed) { let _ = p.text(NUMBER_X, y + 1.0, NUMBER_W, number, FAINT, "${l.line}") }
+        let inside = d.inside[i]
+        draw_coat(p, coat(l.text, d.tongue, mut inside, columns), CODE_X, y)
+    }
+    if bar is .Some(b) { let top = std.num.max(b.0, DIFF_TOP); p.rect(10.0, top, 6.0, std.num.min(b.1, bottom) - top, 3.0, ACCENT) }
+    p.unclip()
+    if r.scroll > 2.0 { fade(p, DIFF_TOP, true) }
+    if r.scroll < d.extent(bottom) - 2.0 { fade(p, bottom, false) }
+}
+
+/// The files of a turn or thread, as rows.
+pub fn file_lines(s: threet.model.State) -> Vec<Line> {
+    let r: view threet.model.Review = s.review
+    match r.state {
+        .Loading => { return [note("Loading what changed")] }
+        .Failed => { return [note(if r.text.is_empty() { "T3 could not say what changed" } else { r.text.clone() })] }
+        _ => {}
+    }
+    let out: Vec<Line> = []
+    for i in 0..r.files.len() {
+        let f: view threet.model.DiffFile = r.files[i]
+        let (name, folder) = split_path(f.path)
+        out.push(Line { of: .File { index: i, what: f.what }, press: .Open, title: name, text: facts([what_word(f), if f.binary { "not a text file" } else { "" }, if folder.is_empty() { "in the project itself" } else { folder }]), added: f.added, removed: f.removed })
+    }
+    if r.more > 0 { out.push(note("${count_of(r.more, "more file")}. See them in T3")) }
+    else if r.cut { out.push(note("There is more. T3 left it out")) }
+    if out.is_empty() { out.push(note("Nothing changed")) }
+    out
+}
+
+/// "6 files", and "+120 −30" beside it.
+pub fn files_title(s: threet.model.State) -> (str, str) {
+    let r: view threet.model.Review = s.review
+    let whose = if r.item.is_empty() { "of this thread" } else { "of this turn" }
+    if r.files.is_empty() { return ("Changes $whose", "") }
+    let (added, removed): (u64, u64) = (0, 0)
+    for f in r.files { added += f.added; removed += f.removed }
+    ("${count_of(r.files.len() + r.more, "file")} $whose", "+$added \u{2212}$removed")
+}

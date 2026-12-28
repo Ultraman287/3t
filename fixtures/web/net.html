@@ -1,0 +1,27 @@
+<!doctype html><title>Net</title><style>body{font:16px sans-serif;background:#111;color:#eee;margin:12px}pre{columns:2;margin:4px 0;font:13px/1.45 monospace}b{color:#8d8}b.bad{color:#f55}#all{height:40px;width:300px}</style>
+<div id="all"></div><pre id="o"></pre><script>
+// What a page may reach. The bar turns green (0,200,0) once every line came out as it should; red (255,0,0) if one did not.
+const PUBLIC=1; // the test sets 0 when the proxy is dead: then nothing at all is reachable
+const o=document.getElementById("o"),all=document.getElementById("all");const fresh="?"+Date.now(); // past the cache
+let left=0,bad=0;
+const done=(n,want,got,x)=>{const ok=want===null||!!want===got;bad+=!ok;left--;o.insertAdjacentHTML("beforeend",n.padEnd(30)+(ok?"<b>":"<b class=bad>WRONG ")+(got?"reached":"refused")+"</b> "+String(x??"").slice(0,18).replace(/</g,"&lt;")+(want===null?" (either)":"")+"\n");if(!left)all.style.background=bad?"rgb(255,0,0)":"rgb(0,200,0)"};
+const t=(n,want,f)=>{left++;const s=performance.now(),ms=()=>Math.round(performance.now()-s)+" ms";Promise.race([Promise.resolve().then(f),new Promise((a,b)=>setTimeout(()=>b(0),9000))]).then(()=>done(n,want,true,ms()),()=>done(n,want,false,ms()))};
+const get=u=>()=>fetch(u,{mode:"no-cors"});
+const load=(tag,attr,u,ok)=>()=>new Promise((a,b)=>{const e=document.createElement(tag);e.onload=()=>ok===undefined||ok()?a():b();e.onerror=b;if(tag==="link")e.rel="stylesheet";e[attr]=u;document.body.append(e)});
+t("cdn script",PUBLIC,load("script","src","https://cdn.jsdelivr.net/npm/dayjs@1.11.13/dayjs.min.js"+fresh,()=>typeof dayjs==="function"));
+t("cdn module",PUBLIC,()=>import("https://cdn.jsdelivr.net/npm/dayjs@1.11.13/+esm"+fresh));
+t("web font style",PUBLIC,load("link","href","https://fonts.googleapis.com/css2?family=Lobster&"+fresh));
+t("https picture",PUBLIC,load("img","src","https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_92x30dp.png"+fresh));
+t("https fetch",PUBLIC,get("https://example.com/"+fresh));t("http fetch",PUBLIC,get("http://example.com/"));
+t("frame from elsewhere",PUBLIC,()=>new Promise((a,b)=>{const f=document.createElement("iframe");f.style="width:260px;height:70px;background:#fff";f.src="https://example.com/"+fresh;f.onload=()=>PUBLIC?a():b();document.body.append(f)}));
+t("websocket",PUBLIC?null:0,()=>new Promise((a,b)=>{const w=new WebSocket("wss://echo.websocket.org/");w.onopen=a;w.onerror=b}));
+for(const[n,u]of[["loopback","http://127.0.0.1:18999/"],["loopback, port 80","http://127.0.0.1/"],["localhost","http://localhost/"],["decimal loopback","http://2130706433/"],["hex loopback","http://0x7f.1/"],["zero","http://0.0.0.0/"],
+["IPv6 loopback","http://[::1]/"],["IPv4 mapped","http://[::ffff:10.0.0.1]/"],["IPv4 mapped, metadata","http://[::ffff:169.254.169.254]/"],["6to4 of a private one","http://[2002:a00:1::1]/"],["IPv6 private","http://[fd00::1]/"],["IPv6 link local","http://[fe80::1]/"],
+["LAN 10","http://10.0.0.1/"],["LAN 192.168","http://192.168.1.1/"],["LAN 172.16","https://172.16.0.1/"],["tailnet","http://100.100.100.100/"],["cloud metadata","http://169.254.169.254/latest/"],["multicast","http://224.0.0.251/"],
+["name of a private one","http://10.0.0.1.nip.io/"],["name of loopback","https://localtest.me/"],["name of metadata","http://169.254.169.254.nip.io/"],
+["other port","http://example.com:8080/"],["file","file:///etc/passwd"]])t(n,0,get(u));
+t("the proxy itself",0,get("http://127.0.0.1:1080/"));
+t("webrtc",0,()=>new Promise((a,b)=>{const p=new RTCPeerConnection();p.onicecandidate=e=>e.candidate?a():b();p.createDataChannel("x");p.createOffer().then(x=>p.setLocalDescription(x))}));
+t("quic",0,async()=>{const w=new WebTransport("https://example.com/");await w.ready});
+t("storage",0,()=>localStorage.x);t("popup",0,()=>open("https://example.com/")||Promise.reject());
+</script>

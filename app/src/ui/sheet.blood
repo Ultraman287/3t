@@ -1,0 +1,281 @@
+/// The sheet as it looks: what is asked at the top, choices under it, and the bar at the foot, 8 degrees away from them, so
+/// that an eye still resting on a choice cannot confirm it. Aiming takes its areas from the numbers that are drawn.
+namespace threet.ui
+
+/// A choice on show has slot `CHOICE_SLOT` plus its place, 0 to 5.
+pub const CHOICE_SLOT: i32 = 8
+pub const BAR_SLOT: i32 = 14
+/// The words under review.
+pub const WORDS_SLOT: i32 = 15
+
+priv const TEXT_TOP: f32 = 34.0
+priv const TEXT_END: f32 = 340.0
+priv const PICK_TOP: f32 = 360.0
+priv const PICK_END: f32 = 650.0
+priv const SAY_TOP: f32 = 672.0
+priv const BAR_TOP: f32 = 886.0
+priv const BAR_H: f32 = 180.0
+priv const LEFT: f32 = 60.0
+priv const WIDE: f32 = 900.0
+priv const GAP: f32 = 14.0
+
+/// A pixel box on the centre panel.
+@derive(Copy)
+pub struct Box { x: f32, y: f32, w: f32, h: f32 }
+pub fn Box.area(b: Box) -> Area { reader_area().part(b.x, b.y, b.w, b.h) }
+
+priv const BAR: Box = Box { x: 60.0, y: 886.0, w: 900.0, h: 180.0 }
+
+/// The text of the sheet, measured. Made again when what it says changes.
+pub struct SheetText {
+    priv key: u64 = 0
+    priv blocks: Vec<Block> = []
+    priv measured: bool = false
+    priv height: f32 = 0.0
+}
+
+/// How many choices are on show now.
+priv fn shown_choices(s: threet.model.State) -> u64 {
+    let .Some(sheet) = s.sheet else { return 0 }
+    let n = s.offers().len()
+    if sheet.first >= n { 0 } else { std.num.min(n - sheet.first, s.on_show()) }
+}
+
+/// The box of choice `i` of `n`. Two columns; the rows share the height, for a tall box is easier to look at.
+priv fn choice_box(i: u64, n: u64, end: f32) -> Box {
+    let rows = ((n + 1) / 2).to_i64().to_f32()
+    let h = (end - PICK_TOP - GAP * (rows - 1.0)) / rows
+    let w = (WIDE - GAP) / 2.0
+    Box { x: LEFT + (i % 2).to_i64().to_f32() * (w + GAP), y: PICK_TOP + (i / 2).to_i64().to_f32() * (h + GAP), w, h }
+}
+
+priv fn picks_end(s: threet.model.State) -> f32 { if s.on_show() == threet.model.CHOICES { PICK_END } else { BAR_TOP + BAR_H } }
+priv fn text_end(n: u64) -> f32 { if n == 0 { PICK_END } else { TEXT_END } }
+
+/// Everything on the sheet that can be aimed at.
+pub fn sheet_regions(s: threet.model.State) -> Vec<threet.targeting.Region> {
+    let n = shown_choices(s)
+    let out = [Box { x: 0.0, y: 0.0, w: READER_PX_W, h: text_end(n) }.area().target(threet.targeting.READER_SLOT)]
+    for i in 0..n { out.push(choice_box(i, n, picks_end(s)).area().target(CHOICE_SLOT + i.to_i32())) }
+    if !(s.bar() is .None) { out.push(BAR.area().target(BAR_SLOT)) }
+    out
+}
+
+/// Changes when `sheet_regions` does.
+pub fn sheet_regions_key(s: threet.model.State) -> u64 { 16 + shown_choices(s) * 4 + (if s.on_show() == threet.model.CHOICES { 1 } else { 0 }) + (if s.bar() is .None { 2 } else { 0 }) }
+
+/// What the wearer has to read before choosing.
+pub fn sheet_blocks(s: threet.model.State, sheet: threet.model.Sheet) -> Vec<Block> {
+    let thread = if s.row_of(sheet.thread) is .Some(r) { one_line(r.title) } else { "" }
+    match sheet.page {
+        .Menu { .. } => [Block { kind: .Label, text: thread, tone: .Accent }, Block { kind: .Lead, text: "What do you want to do?" }]
+        .Stop { .. } => [
+            Block { kind: .Label, text: "Stop", tone: .Accent }, Block { kind: .Lead, text: thread },
+            Block { kind: .Para, text: "The agent stops at once. What it has done stays. Messages in the queue wait until you send them." },
+        ]
+        .Start { places, at, group, .. } => [
+            Block { kind: .Label, text: if group.is_empty() { "New thread" } else { "New thread in ${group_title(s, group)}" }, tone: .Accent },
+            Block { kind: .Lead, text: if at is .Some(i) { "In ${places[i].title}" } else { "Where?" } },
+            Block { kind: .Para, text: if at.is_some() { "Hold the grip and say what the agent should do. You see your words before anything is sent." } else { "Look at a project and pull the trigger." } },
+        ]
+        .Ask { form } => form_blocks(form)
+        .More { .. } => [Block { kind: .Label, text: "This thread", tone: .Accent }, Block { kind: .Lead, text: thread }]
+        .Models { .. } => [
+            Block { kind: .Label, text: if thread.is_empty() { "New thread" } else { thread.clone() }, tone: .Accent }, Block { kind: .Lead, text: "Which model?" },
+            Block { kind: .Para, text: if thread.is_empty() { "The marked one is used unless you choose another." } else { "Another one takes over with your next message." } },
+        ]
+        .Efforts { model, .. } => [
+            Block { kind: .Label, text: if thread.is_empty() { "New thread" } else { thread.clone() }, tone: .Accent }, Block { kind: .Lead, text: one_line(model.name) },
+            Block { kind: .Para, text: "How hard should it think?" },
+        ]
+        .Later => [Block { kind: .Label, text: thread, tone: .Accent }, Block { kind: .Lead, text: "Put aside for how long?" }]
+        .Aside => [
+            Block { kind: .Label, text: "Ask on the side", tone: .Accent }, Block { kind: .Lead, text: thread },
+            Block { kind: .Para, text: "Hold the grip and ask. A chat of its own opens that knows what this thread knows. The work here goes on, and nothing of the chat is added to it." },
+        ]
+    }
+}
+
+priv fn form_blocks(f: threet.model.Form) -> Vec<Block> {
+    let a: view threet.model.Ask = f.ask
+    let n = a.questions.len()
+    let from = if a.from.is_empty() { "" } else { "  \u{B7}  ${show_hidden(a.from)}" }
+    let out: Vec<Block> = []
+    if n > 0 && !f.dismiss {
+        if f.question() is .Some(q) {
+            let count = if n > 1 { "  \u{B7}  ${f.at + 1} of $n" } else { "" }
+            let how = if q.multi { "  \u{B7}  several are possible" } else { "" }
+            out.push(Block { kind: .Label, text: "${if q.header.is_empty() { ask_word(a) } else { show_hidden(q.header) }}$from$count$how${if q.required { "" } else { "  \u{B7}  optional" }}", tone: .Accent })
+            out.append_move(parse_markdown(show_hidden(q.text), true))
+            if !q.initial.is_empty() && !q.options.any({ o => o.id == q.initial || o.label == q.initial }) { out.push(Block { kind: .Quiet, text: "Suggested: ${show_hidden(q.initial)}", tone: .Soft }) }
+            let p: view threet.model.Pick = f.picks[f.at]
+            for o in q.options { if p.values.contains(o.id) && !o.preview.is_empty() { push_exact(mut out, o.preview) } }
+            push_said(mut out, p.words)
+        } else {
+            out.push(Block { kind: .Label, text: "Your answers$from", tone: .Accent })
+            for i in 0..n {
+                let q: view threet.model.Question = a.questions[i]
+                out.push(Block { kind: .Label, text: "${i + 1}  ${one_line(if q.header.is_empty() { q.text.clone() } else { q.header.clone() })}", tone: .Soft })
+                let given = [ (if q.options.find_index({ o => o.id == v }) is .Some(k) { q.options[k].label.clone() } else { v.clone() }) for v in f.picks[i].values ]
+                if !f.picks[i].words.is_empty() { given.push("\u{201C}${f.picks[i].words}\u{201D}") }
+                out.push(Block { kind: .Para, text: if given.is_empty() { "No answer" } else { show_hidden(std.text.join(given, ", ")) }, tone: .Ink })
+            }
+        }
+        return out
+    }
+    // Everything the reader shows about it but the choices, which stand below.
+    let bare: threet.model.Ask = f.ask.clone()
+    bare.options = []
+    for b in ask_blocks(bare, "") { if !(b.kind is .Elsewhere) { out.push(b.clone()) } }
+    if f.dismiss { out.push(Block { kind: .Para, text: "Take this question back? The agent goes on without an answer." }) }
+    push_said(mut out, f.words)
+    out
+}
+
+priv fn push_said(mut out: Vec<Block>, words: str) {
+    if words.is_empty() { return }
+    out.push(Block { kind: .Label, text: "You said", tone: .Accent })
+    out.push(Block { kind: .Para, text: words.clone() })
+}
+
+/// What the bar would be about: the thing itself, not only its name.
+priv fn bar_detail(s: threet.model.State, sheet: threet.model.Sheet) -> str {
+    let place = if s.row_of(sheet.thread) is .Some(r) { facts([one_line(r.title), if s.envs.len() > 1 { s.env_name(sheet.thread.env) } else { "" }]) } else { "" }
+    if sheet.page is .Ask { form } { if form.ask.questions.is_empty() && !form.ask.text.is_empty() { return "${one_line(show_hidden(form.ask.text))}\n$place" } }
+    place
+}
+
+/// Lays the text out, a little in every frame. True when all of it is measured.
+pub fn SheetText.follow(mut t: SheetText, s: threet.model.State, sheet: threet.model.Sheet, until: u64) -> bool needs { threet.tx.Raw } {
+    let blocks = sheet_blocks(s, sheet)
+    let key: u64 = 1
+    for b in blocks { key = mixed(key, b.text, b.mark) }
+    if key != t.key {
+        t.key = key
+        t.blocks = move blocks
+        t.measured = false
+    }
+    if t.measured { return true }
+    let sum: f32 = 0.0
+    for i in 0..t.blocks.len() {
+        if t.blocks[i].height < 0.0 {
+            if std.perf.now_ns() > until { return false }
+            t.blocks[i].height = measure_block(t.blocks[i], WIDE)
+        }
+        if i > 0 { sum += gap_between(t.blocks[i - 1], t.blocks[i]) }
+        sum += t.blocks[i].height
+    }
+    t.height = sum
+    t.measured = true
+    true
+}
+
+pub fn SheetText.extent(t: SheetText, s: threet.model.State) -> f32 { std.num.max(t.height - (text_end(shown_choices(s)) - TEXT_TOP), 0.0f32) }
+
+/// Changes exactly when the drawing would. `held`: how much of a hold is done, 0 to 1.
+pub fn sheet_key(s: threet.model.State, sheet: threet.model.Sheet, t: SheetText, held: f32) -> u64 {
+    let k = std.hash.mix64(t.key ^ (sheet.scroll.to_bits().to_u64() << 20) ^ (sheet.first << 8) ^ (held * 6.0).to_u64())
+    for o in s.offers() { k = mixed(k, "${o.label}${if o.picked { "+" } else { "" }}", o.warning) }
+    k = mixed(k, bar_detail(s, sheet), match s.bar() { .None => "", .Locked { why } => why, .Also { label, note } => "?$label$note", .Ready { label, hold } => "!$label$hold" })
+    if notice_strip(s.notice) is .Some(n) { k = k ^ n.key() }
+    k | 1
+}
+
+pub fn draw_sheet(p: threet.tx.Panel, s: threet.model.State, sheet: threet.model.Sheet, t: SheetText, held: f32) needs { threet.tx.Raw } {
+    p.rect(0.0, 0.0, READER_PX_W, READER_PX_H, 26.0, SURFACE)
+    let n = shown_choices(s)
+    let end = text_end(n)
+    p.clip(0.0, TEXT_TOP, READER_PX_W, end - TEXT_TOP)
+    let y = TEXT_TOP - sheet.scroll
+    for i in 0..t.blocks.len() {
+        let b = t.blocks.view_of()[i]
+        if i > 0 { y += gap_between(t.blocks[i - 1], b) }
+        if y + b.height > TEXT_TOP && y < end { draw_block(p, b, LEFT, y, WIDE, INK, TEXT_TOP, end) }
+        y += b.height
+    }
+    p.unclip()
+    if y > end + 1.0 { fade(p, end, false); pill(p, end - 46.0, "Stick down: read on", true) }
+    let offers = s.offers()
+    for i in 0..n { draw_choice(p, choice_box(i, n, picks_end(s)), offers[sheet.first + i]) }
+    draw_say(p, s, sheet, offers, n)
+    draw_bar(p, s, sheet, held)
+}
+
+priv fn draw_choice(p: threet.tx.Panel, b: Box, o: threet.model.Offer) needs { threet.tx.Raw } {
+    p.rect(b.x, b.y, b.w, b.h, 18.0, RAISED)
+    p.stroke(b.x, b.y, b.w, b.h, 18.0, if o.picked { 5.0 } else { 2.0 }, if o.picked { ACCENT } else { HAIRLINE })
+    if o.picked { draw_check(p, b.x + b.w - 32.0, b.y + 32.0, ACCENT) }
+    let w = b.w - 48.0 - (if o.picked { 24.0 } else { 0.0 })
+    // Few words in a tall box stand where the eye rests.
+    let y = if b.h >= 180.0 && o.text.len() < 70 && o.warning.is_empty() { b.y + b.h / 2.0 - 48.0 } else { b.y + 18.0 }
+    y += p.text(b.x + 24.0, y, w, threet.tx.Type { size: 26.0, weight: 650, lines: 2 }, INK, one_line(show_hidden(o.label)))
+    // What is cut here stands whole below, once it is chosen.
+    if !o.warning.is_empty() && y + 28.0 < b.y + b.h { y += 4.0 + p.text(b.x + 24.0, y + 4.0, w, threet.tx.Type { size: 21.0, weight: 600, lines: 1 }, BAD, one_line(show_hidden(o.warning))) }
+    if o.suggested && y + 28.0 < b.y + b.h { y += 4.0 + p.text(b.x + 24.0, y + 4.0, w, threet.tx.Type { size: SMALL, weight: 600, lines: 1 }, GOOD, "The agent suggests this") }
+    let left = ((b.y + b.h - 14.0 - y) / 27.0).to_i32()
+    if !o.text.is_empty() && left > 0 { let _ = p.text(b.x + 24.0, y + 4.0, w, threet.tx.Type { size: 21.0, lines: left }, SOFT, one_line(show_hidden(o.text))) }
+}
+
+/// Between the choices and the bar: what has happened, else the last choice in full, and how to see more.
+priv fn draw_say(p: threet.tx.Panel, s: threet.model.State, sheet: threet.model.Sheet, offers: Vec<threet.model.Offer>, n: u64) needs { threet.tx.Raw } {
+    if picks_end(s) != PICK_END { return }
+    if notice_strip(s.notice) is .Some(.Say { good, title, detail }) {
+        let _ = p.text(LEFT, SAY_TOP, WIDE, threet.tx.Type { size: 25.0, weight: 650, lines: 1 }, if good { GOOD } else { BAD }, title)
+        let _ = p.text(LEFT, SAY_TOP + 36.0, WIDE, threet.tx.Type { size: 22.0, lines: 3 }, SOFT, detail)
+    } else {
+        for o in offers {
+            if !o.picked { continue }
+            let all = facts([show_hidden(o.warning), show_hidden(o.text)])
+            let _ = p.text(LEFT, SAY_TOP, WIDE, threet.tx.Type { size: 22.0, lines: 5 }, if o.warning.is_empty() { SOFT } else { BAD }, all)
+            break
+        }
+    }
+    if offers.len() > n {
+        let _ = p.text(LEFT, 848.0, WIDE, threet.tx.Type { size: SMALL, weight: 600, align: .Right, lines: 1 }, SOFT, "${sheet.first + 1} to ${sheet.first + n} of ${offers.len()}  \u{B7}  D-pad for more")
+    }
+}
+
+priv fn draw_bar(p: threet.tx.Panel, s: threet.model.State, sheet: threet.model.Sheet, held: f32) needs { threet.tx.Raw } {
+    let big = threet.tx.Type { size: 31.0, weight: 650, align: .Center, lines: 1 }
+    let little = threet.tx.Type { size: 21.0, align: .Center, lines: 2 }
+    match s.bar() {
+        .None => {}
+        .Locked { why } => {
+            p.stroke(BAR.x, BAR.y, BAR.w, BAR.h, 24.0, 2.0, HAIRLINE)
+            let _ = p.text(BAR.x + 30.0, BAR.y + 70.0, BAR.w - 60.0, threet.tx.Type { size: 25.0, weight: 600, align: .Center, lines: 1 }, SOFT, why)
+        }
+        .Also { label, note } => {
+            // Raised like a choice, not filled: nothing waits for a press here.
+            p.rect(BAR.x, BAR.y, BAR.w, BAR.h, 24.0, RAISED)
+            p.stroke(BAR.x, BAR.y, BAR.w, BAR.h, 24.0, 2.0, HAIRLINE)
+            let _ = p.text(BAR.x + 30.0, BAR.y + 40.0, BAR.w - 60.0, big, INK, one_line(show_hidden(label)))
+            let _ = p.text(BAR.x + 30.0, BAR.y + 98.0, BAR.w - 60.0, little, SOFT, note)
+        }
+        .Ready { label, hold } => {
+            p.rect(BAR.x, BAR.y, BAR.w, BAR.h, 24.0, if hold { RAISED } else { ACCENT })
+            if hold {
+                p.stroke(BAR.x, BAR.y, BAR.w, BAR.h, 24.0, 4.0, ACCENT)
+                if held > 0.0 { p.rect(BAR.x, BAR.y + BAR.h - 26.0, std.num.max(BAR.w * std.num.min(held, 1.0f32), 48.0f32), 26.0, 13.0, ACCENT) }
+            }
+            let ink = if hold { INK } else { ON_ACCENT }
+            let _ = p.text(BAR.x + 30.0, BAR.y + 22.0, BAR.w - 60.0, big, ink, if hold { "Hold the trigger: ${one_line(show_hidden(label))}" } else { one_line(show_hidden(label)) })
+            let _ = p.text(BAR.x + 30.0, BAR.y + 74.0, BAR.w - 60.0, little, if hold { SOFT } else { ON_ACCENT }, bar_detail(s, sheet))
+        }
+    }
+}
+
+/// Where the lit frame goes for a slot of the sheet, if a press there could do something.
+priv fn lit_box(s: threet.model.State, slot: i32) -> Option<Box> {
+    let n = shown_choices(s)
+    if slot >= CHOICE_SLOT && slot < CHOICE_SLOT + n.to_i32() { return .Some(choice_box((slot - CHOICE_SLOT).to_u64(), n, picks_end(s))) }
+    if slot == BAR_SLOT && (s.bar() is .Ready { .. } | .Also { .. }) { return .Some(BAR) }
+    .None
+}
+
+/// What a press or a look at `slot` means for the model while a sheet or words are in front.
+pub fn aim_at(slot: i32) -> Option<threet.model.Aim> {
+    if slot == WORDS_SLOT { return .Some(.Words) }
+    if slot == BAR_SLOT { return .Some(.Bar) }
+    if slot >= CHOICE_SLOT && slot < BAR_SLOT { return .Some(.Choice { index: (slot - CHOICE_SLOT).to_u64() }) }
+    .None
+}

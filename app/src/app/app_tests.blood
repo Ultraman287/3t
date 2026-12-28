@@ -1,0 +1,95 @@
+namespace threet.app
+
+priv fn send(id: str) -> Job { .Pass { command: .Do { u: id.clone(), thread: threet.model.Key { env: "e", id: "t" }, op: .Send { text: "words", mode: "auto", run: "", plan: "", guest: "" } } } }
+
+/// Runs the store over `jobs` and returns what reached the network and what was refused.
+priv fn stored(path: str, move jobs_in: Vec<Job>) -> (Vec<str>, Vec<str>) needs { std.sys.Host, std.tasks.Tasks } {
+    let sent: Vec<str> = []
+    let refused: Vec<str> = []
+    {
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.new(16)
+        let commands = threet.net.command_channel()
+        let events = threet.net.event_channel()
+        for j in move jobs_in { let _ = jobs.try_send(move j) }
+        std.sync.Channel.close(jobs)
+        run_store(path, jobs, commands, events)
+        loop {
+            let got = commands.try_recv()
+            if move got is .Ok(c) { if move c is .Do { u, .. } { sent.push(u) } else { sent.push("?") } } else { break }
+        }
+        loop {
+            let got = events.try_recv()
+            if move got is .Ok(e) { if move e is .Said { message: .Ack { u, state: .Refused, .. } } { refused.push(u) } } else { break }
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move events)
+    }
+    (sent, refused)
+}
+
+test "a send leaves only when the save before it is on disk" {
+    let pid = provide { std.sys.Host } { std.sys.Process.pid() }
+    let good = "/tmp/threet-store-test-$pid.json"
+    let (sent, refused) = provide { std.sys.Host, std.tasks.PoolTasks } { stored(good, [.Save { text: "one" }, send("a"), .Save { text: "two" }]) }
+    assert sent.len() == 1 && sent[0] == "a" && refused.len() == 0
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text(good)? == "two"
+        std.sys.Fs.remove(good)?
+    }
+    let (sent2, refused2) = provide { std.sys.Host, std.tasks.PoolTasks } { stored("/nowhere/at/all.json", [.Save { text: "one" }, send("b"), .Pass { command: .Query { u: "c" } }]) }
+    assert sent2.len() == 1 && sent2[0] == "?"
+    assert refused2.len() == 1 && refused2[0] == "b"
+}
+
+test "an unreadable save is set aside, not overwritten" {
+    provide { std.sys.Host } {
+        let path = "/tmp/threet-load-test-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(path, 448)?
+        std.sys.Fs.write("$path/s.json", std.bytes.of_str("{ half"))?
+        let s = load_state("$path/s.json", "session-1", [], 5)
+        assert s.drafts.len() == 0
+        assert !std.sys.Fs.exists("$path/s.json")?
+        assert std.sys.Fs.list(path)?.len() == 1
+        std.sys.Fs.remove_tree(path)?
+    }
+}
+
+test "only a clear look names a card" {
+    let at = threet.targeting.Deg { x: 0.0, y: 0.0 }
+    assert aim_of(.Target { slot: 5, confidence: 1.0, source: .Gaze, at }) is .Slot { index: 5 }
+    assert aim_of(.Target { slot: threet.targeting.READER_SLOT, confidence: 1.0, source: .Gaze, at }) is .Reader
+    assert aim_of(.Ask { why: .NearEdge, best: 2, second: 1 }) is .Ambiguous
+    assert aim_of(.Ask { why: .NoCard, best: 2, second: 1 }) is .Nothing
+}
+
+test "a hand points while it moves, not while it lies in the lap" {
+    let h = Hand {}
+    let i = threet.tx.Input.empty()
+    h.follow(i)
+    assert h.at.is_none()
+    i.valid = threet.tx.AIM_R
+    i.now_ns = 1_000_000_000
+    h.follow(i)
+    assert h.at.is_some()
+    i.now_ns = 4_000_000_000
+    h.follow(i)
+    assert h.at.is_none()
+    // A tremor does not wake it, a movement does.
+    i.aim_r.px = 0.005
+    h.follow(i)
+    assert h.at.is_none()
+    i.aim_r.px = 0.1
+    h.follow(i)
+    assert h.at.is_some()
+    // It may rest as long as it holds the button.
+    i.now_ns = 9_000_000_000
+    i.down = threet.tx.SELECT
+    h.follow(i)
+    assert h.at.is_some()
+}
+
+test "a squeezed hand presses nothing in the centre, and the other button counts" {
+    assert selects(threet.tx.SELECT) && selects(threet.tx.SELECT | threet.tx.NEXT) && !selects(threet.tx.NEXT)
+    for other in [threet.tx.CANCEL, threet.tx.BACK, threet.tx.TALK] { assert !selects(threet.tx.SELECT | other) }
+}

@@ -1,0 +1,599 @@
+/// App state, the events that change it and the effects it asks for. `reduce.blood` holds every change, `query.blood` the
+/// read-only questions the interface asks, `save.blood` what survives a restart.
+namespace threet.model
+
+pub const SLOTS: u64 = 6
+/// Cards that changed place less than this ago cannot be aimed at: the look came before the change.
+/// A press is judged by the gaze about 146 ms before it, give or take 25; this leaves room beyond that.
+pub const SETTLE_MS: i64 = 225
+/// Text must have been on screen this long before SELECT sends it.
+pub const READ_MS: i64 = 300
+/// A shorter TALK press is a slip, not speech.
+pub const MIN_TALK_MS: i64 = 250
+pub const MAX_TALK_MS: i64 = 120_000
+pub const TRANSCRIBE_MS: i64 = 30_000
+/// No answer for this long and a send counts as unknown.
+pub const ACK_MS: i64 = 20_000
+pub const NOTICE_MS: i64 = 6_000
+/// Presses in the centre are dead for this long after what stands there has changed: the hand was already moving.
+pub const DEAD_MS: i64 = 500
+/// A held press on the bar of a sheet, for what cannot be taken back.
+pub const HOLD_MS: i64 = 600
+/// Choices of a sheet on show at once: with a bar under them, and without.
+pub const CHOICES: u64 = 4
+pub const CHOICES_ALONE: u64 = 6
+/// A thread's card says for this long that the last message arrived.
+pub const LATELY_MS: i64 = 30_000
+/// A thread that was started here opens by itself within this time, or not at all.
+pub const STARTED_MS: i64 = 20_000
+/// At the start, cards wait this long for machines that have not listed their threads.
+pub const GATHER_MS: i64 = 2_000
+pub const MAX_ITEMS: u64 = 600
+/// Pictures of the open thread fetched without being asked for: the newest ones.
+pub const AUTO_ASSETS: u64 = 8
+
+/// Where the user points, as decided by the targeting module. Only a clear hit may be `Slot` or `Reader`.
+@derive(Copy)
+pub enum Aim {
+    Nothing,
+    /// Blink, gap, stale sample or two close candidates.
+    Ambiguous,
+    /// 0..6 on the visible page. A thread, a group or a blank stands there.
+    Slot { index: u64 },
+    /// The centre: the open thread, the words under review, or for TALK the sheet.
+    Reader,
+    /// On a sheet: a choice on show, counted from 0, and the bar below them.
+    Choice { index: u64 },
+    Bar,
+    /// The words under review.
+    Words,
+}
+
+@derive(Copy)
+pub enum Pointer {
+    Gaze,
+    Head,
+}
+
+/// A thread that a machine lists or listed. Which of them are on show where is in `State.nav`.
+pub struct Place {
+    env: str,
+    row: ThreadRow,
+    /// The thread left the list, or its machine has not listed it yet. Where it stood stays blank, so nothing else moves.
+    gone: bool,
+}
+
+/// How far one machine's thread list can be trusted.
+pub struct Listing {
+    env: str,
+    sync: Sync,
+    /// It has listed its threads in this run of the core, if only from its cache.
+    answered: bool,
+}
+
+pub struct AskList { thread: Key, items: Vec<Ask> }
+
+/// A picture or page asked for. `path` is a local file once `state` is Ready.
+pub struct AssetFile {
+    env: str,
+    ref: str,
+    state: AssetState,
+    path: str,
+    mime: str,
+    width: u64,
+    height: u64,
+    /// Why it failed, for people.
+    text: str,
+}
+
+/// The pairing under way, or how the last one ended. The link itself is never kept.
+pub struct PairingState {
+    u: str,
+    step: PairStep,
+    /// To compare with the one T3 shows on the other device.
+    code: str,
+    env: str,
+    name: str,
+    insecure: bool,
+    /// After `Failed`: a word from docs/PROTOCOL.md, and T3's text.
+    reason: str,
+    text: str,
+}
+
+pub struct Draft {
+    /// For a new thread: its machine, with an empty id.
+    thread: Key,
+    text: str,
+    /// The project of a thread that does not exist yet.
+    project: str = "",
+    /// A picture of what was looked at, to go with the words: a file of this app.
+    picture: str = "",
+}
+
+/// The browser tab of an agent that is being watched. `path` is the newest picture of it.
+pub struct Watched { env: str, ref: str, state: AssetState = .Loading, path: str = "", text: str = "" }
+
+/// Which threads this run of the app may write to, whatever else allows it.
+@derive(Eq)
+pub enum Reach {
+    /// Those in `State.allow`.
+    Listed,
+    All,
+    /// Those with these ids, or `machine/id`. "new" stands for threads that do not exist yet.
+    These { ids: Vec<str> },
+}
+
+/// Why nothing may be sent to a thread from here.
+@derive(Copy, Eq)
+pub enum Barred {
+    /// This run of the app or the core only reads.
+    ReadOnly,
+    /// The login on that machine does not allow it.
+    Scope,
+    /// This run may write, but not there.
+    NotThis,
+    /// The provider made this agent, and nobody but its parent can write to it.
+    Provider,
+}
+
+/// What an utterance is for. It is set when recording begins; only `queue` changes later, by a button.
+@derive(Eq)
+pub enum Goal {
+    /// A message to the target. `queue`: behind the running turn instead of into it.
+    Message { queue: bool },
+    /// The first message of a new thread in a project of the target's machine. The target's id is empty.
+    /// `group` is the one that was open when it was asked for; empty for none.
+    /// Without `with` it gets the project's own model.
+    Launch { project: str, name: str, group: str, group_name: str, with: Option<With> = .None },
+    /// While spoken: words for one question on the sheet, or, with an empty `question`, the reason for a choice.
+    /// Once sent: the whole answer. `brief`: T3 storing it is the end of it, for there is no agent to wait for.
+    Answer { ask: str, digest: str, question: str, brief: bool },
+    Stop { run: str },
+    /// Words to look for. They go to the search page and are never sent to anyone. See find.blood.
+    Find,
+    /// The first message of a side chat of the target.
+    Aside,
+    /// A press that is over once T3 has it: `id` is the queued message it is about, if any. It is not kept over a restart, and
+    /// nothing is asked when its answer is lost: the thread itself shows what became of it.
+    Set { what: Quick, id: str },
+    /// Words for the field with the cursor in a web page, never for a thread. `page` is where that field is, `host` what to call it.
+    Field { page: str, host: str },
+}
+
+@derive(Copy, Eq)
+pub enum Quick { Model, Settle, TakeUp, Later, Wake, Visit, SendNow, Remove }
+
+/// A chosen model, and what its choice is called: "Name, High".
+@derive(Eq)
+pub struct With { provider: str, model: str, effort_id: str = "", effort: str = "", name: str }
+
+@derive(Copy)
+pub enum Phase {
+    Recording,
+    Transcribing,
+    /// The same, while the next words are being spoken. It becomes a draft of its thread, never something to send.
+    Behind,
+    /// Text on screen. SELECT sends, CANCEL drops, BACK keeps it as a draft.
+    Review,
+    Sending,
+    /// T3 has stored it. Whether the agent got it is not known yet.
+    Recorded,
+    /// It may or may not have arrived. Only the core's answer settles it; it is never sent again.
+    Unknown,
+}
+
+pub struct Utterance {
+    id: str,
+    /// None: the aim was not clear, so the app asks. Once set it never changes.
+    target: Option<Key>,
+    text: str,
+    phase: Phase,
+    /// When the phase began.
+    since_ms: i64,
+    /// Sent by a version whose record of sends is gone. Nobody can say what became of it, so only the person settles it.
+    orphan: bool = false,
+    goal: Goal = .Message { queue: false },
+    /// Spoken as an addition to the target's words. If it comes to nothing, those are shown again.
+    adds: bool = false,
+    /// What was on show while they were spoken. It is put behind them, where the person can read it.
+    about: str = "",
+    /// The core has it on disk and has given it to T3's client.
+    handed: bool = false,
+    picture: str = "",
+}
+
+/// What has been chosen or said for one question.
+pub struct Pick {
+    /// Ids of options.
+    values: Vec<str> = [],
+    words: str = "",
+}
+
+/// Something that can be done about the open thread.
+@derive(Eq)
+pub enum Action {
+    Answer { list: Key, ask: str, title: str },
+    /// Takes a question back without an answer.
+    Dismiss { list: Key, ask: str, title: str },
+    Draft,
+    Stop { run: str },
+}
+
+/// An answer being put together. An answer is about exactly the request as it is shown here.
+pub struct Form {
+    /// Where the request was found: the open thread, or its machine under an empty id.
+    list: Key,
+    ask: Ask,
+    /// What a request without questions offers, declining first.
+    options: Vec<Choice>,
+    /// One for each question.
+    picks: Vec<Pick>,
+    /// The question on show; the number of questions stands for all answers together.
+    at: u64 = 0,
+    /// The chosen option of a request without questions, and the words that go with it.
+    option: str = "",
+    words: str = "",
+    /// Take it back instead of answering it.
+    dismiss: bool = false,
+}
+
+pub enum Page {
+    /// More than one thing can be done.
+    Menu { actions: Vec<Action> },
+    Ask { form: Form },
+    Stop { run: str },
+    /// Where to start a new thread, and the group it joins. Taken when the sheet opened, so that nothing moves.
+    Start { places: Vec<StartPlace>, at: Option<u64>, group: str, with: Option<With> = .None },
+    /// What can be done with the thread as a whole.
+    More { deeds: Vec<Deed> },
+    /// The one in use comes first, if `known`.
+    Models { list: Vec<ModelChoice>, known: bool },
+    /// `now` is the effort in use.
+    Efforts { model: ModelChoice, now: str },
+    /// For how long it is put aside.
+    Later,
+    /// Waits for words that open a side chat.
+    Aside,
+}
+
+@derive(Copy, Eq)
+pub enum Deed { Aside, Later, Wake, Settle, TakeUp, Model, Effort, Changes }
+
+pub struct StartPlace { env: str, project: str, title: str }
+
+/// What stands in the centre in front of the reader, to choose, and then to confirm on the bar. It is bound to what it
+/// shows: when that changes, every choice is void.
+pub struct Sheet {
+    /// The open thread. Empty for a new one.
+    thread: Key,
+    page: Page,
+    /// The first choice on show.
+    first: u64 = 0,
+    /// Pixels down from the top of its text.
+    scroll: f32 = 0.0,
+    scroll_max: f32 = 0.0,
+    /// All of its text has been on show.
+    read: bool = false,
+    /// The last choice was made then.
+    picked_ms: i64 = 0,
+    /// The trigger has been held on the bar since then.
+    holding_ms: Option<i64> = .None,
+    /// The pages it was reached from, for Back.
+    below: Vec<Page> = [],
+}
+
+/// A thread that was just settled or put aside, and where it stood.
+pub struct Undo {
+    thread: Key,
+    title: str,
+    later: bool,
+    at_ms: i64,
+    entry: Option<u64>,
+    member: Option<u64>,
+    /// It is to come back as soon as T3 has said that it went.
+    wanted: bool = false,
+}
+
+/// Something happened in a thread that is not open.
+pub struct News { text: str, at_ms: i64 }
+
+/// The last message to a thread that has arrived.
+pub struct Lately { thread: Key, at_ms: i64 }
+
+/// Whether speech can be written down.
+pub enum Voice {
+    /// This run hears no one, or nothing is known yet.
+    Quiet,
+    Starting,
+    Ready,
+    /// Why not, and what to do about it.
+    Missing { why: str },
+}
+
+/// A send that was refused, whose words went back to the thread's draft.
+pub struct Refusal {
+    utterance_id: str,
+    thread: Key,
+    project: str,
+    text: str,
+}
+
+pub enum Notice {
+    None,
+    /// The target is not clear: look at a card and press SELECT.
+    WhoFor,
+    Offline,
+    /// The thread may not be written to from here.
+    NotAllowed { why: Barred },
+    /// The sheet takes a choice here, and no words.
+    NoWords,
+    /// The request on the sheet was replaced by another.
+    Changed,
+    /// The request, or the run, is over. `text` says how.
+    Over { text: str },
+    /// Something other than a message: an answer, a stop, a new thread.
+    Settled { good: bool, title: str, detail: str },
+    /// SELECT while looking at another thread's card: the words stay under review.
+    Elsewhere,
+    Gone,
+    Busy,
+    HeardNothing,
+    VoiceFailed { reason: str },
+    Dropped,
+    KeptAsDraft,
+    /// T3 stored the message. That does not mean that the agent has it.
+    Recorded,
+    Delivered,
+    /// Something else decided first.
+    Superseded { text: str },
+    /// Words were meant for a group. They go to one thread.
+    GroupFirst,
+    /// Anything else to say about a press.
+    Say { title: str, text: str },
+    Rejected { reason: str },
+    /// The answer was lost.
+    MaybeSent,
+    /// Something the core has to say, `count` times if above 0.
+    Told { level: Level, machine: str, text: str, count: u64 },
+    /// The core sent a message this version does not know.
+    Strange { name: str },
+}
+
+pub enum Event {
+    Net { event: FromNet },
+    /// The headset was put on, woke up or changed networks.
+    Wake { why: WakeWhy },
+    /// Pair with the machine behind this link.
+    Pair { url: str },
+    /// Tailscale on or off, also for the next start.
+    Tailscale { on: bool },
+    Select { aim: Aim },
+    SelectUp,
+    /// The key at the foot: where should a new thread start?
+    NewThread,
+    /// Opens the search page, or begins there anew.
+    Search,
+    Back,
+    Cancel,
+    Next,
+    Prev,
+    Mode,
+    /// Lay the threads out again, what needs a person first. Only ever from an explicit request.
+    Arrange,
+    TalkDown { aim: Aim },
+    TalkUp,
+    /// TALK while a field of a page has the cursor.
+    TalkField { page: str, host: str },
+    /// The next message to a thread takes this picture along; "" takes it out again.
+    Attach { thread: Key, path: str },
+    /// The browser tab on show, "" for none.
+    Watch { ref: str },
+    /// Pixels; positive moves towards older items.
+    Scroll { by: f32 },
+    /// Fetch a picture or page of the open thread: an older one, or one that failed.
+    FetchFile { ref: str },
+    /// What can be done with the open thread as a whole.
+    More,
+    /// Takes back that a thread was settled or put aside.
+    Undo,
+    /// A choice about a message that waits in the queue.
+    Queue { ask: str, option: str },
+    /// Takes up what T3 suggests to say, as words under review.
+    Suggest,
+    /// Opens a thread that no card stands for: from a row, or from inside the open thread. `mark` is where its reader stood.
+    Go { thread: Key, mark: Option<Mark> },
+    /// Turns the centre between the text of the open thread and its agents.
+    Turn { face: Face },
+    /// Asks for the agents again, after they could not be loaded.
+    AskAgents,
+    /// What one turn changed, or without `item` the whole thread.
+    OpenDiff { item: str },
+    ShowFile { index: u64 },
+    OpenPull,
+    /// Of the file or pull request on show: how far it scrolls, and the lines looked at.
+    ReviewSeen { max: f32, from: u64, to: u64 },
+    /// Tries a machine again.
+    RetryEnv { env: str },
+    /// The interface did what was pressed by itself.
+    Felt,
+    /// A press that did nothing, and why. Without a title it is only felt.
+    Refused { title: str, text: str },
+    /// The interface looked for `nav.want`: this scroll shows it, or without `found` the nearest there is.
+    Landed { scroll: f32, found: bool },
+    /// The UI measured the reader: the furthest it can scroll, in pixels.
+    ReaderExtent { max: f32 },
+    /// The same for the text on the sheet.
+    SheetExtent { max: f32 },
+    Voice { voice: Voice },
+    Heard { utterance_id: str, text: str },
+    VoiceFailed { utterance_id: str, reason: str },
+    /// Once per frame, or at least a few times per second.
+    Tick,
+}
+
+@derive(Copy)
+pub enum Pulse {
+    Confirm,
+    Refuse,
+    /// Recording, but the target is unclear.
+    Ask,
+    /// Something happened elsewhere. Softer than any answer to a press.
+    Cue,
+}
+
+/// Carry these out in order. `Persist` must be on disk before a following `Do` leaves.
+pub enum Effect {
+    Core { command: ToCore },
+    MicStart { utterance_id: str },
+    /// Stop and transcribe, then answer with Heard or VoiceFailed.
+    MicStop { utterance_id: str },
+    /// Stop recording or transcribing and delete the audio.
+    MicDrop { utterance_id: str },
+    Haptic { pulse: Pulse },
+    /// Words for a field of a page.
+    TypeInto { page: str, text: str },
+    /// Write `State.save` to disk.
+    Persist,
+}
+
+pub struct State {
+    /// Action ids are `<session>.<n>`. New for each run of the app, and the same as `run` in `hello`.
+    session: str,
+    next_utterance: u64,
+    /// The only threads that may be sent to, besides what the core allows. No event changes it.
+    allow: Vec<Key>,
+    /// Set at the start only.
+    reach: Reach,
+    voice: Voice,
+    core: CoreLink,
+    core_detail: str,
+    /// Which run of the core is speaking. Another one makes everything it said void.
+    core_run: str,
+    writes: bool,
+    features: Vec<str>,
+    /// Known machines in the core's order.
+    envs: Vec<Env>,
+    /// The core has named its machines. Until then an empty `envs` means nothing.
+    envs_known: bool,
+    listings: Vec<Listing>,
+    projects: Vec<(str, Vec<Project>)>,
+    pairing: Option<PairingState>,
+    tail: Tailnet,
+    /// Every thread that is listed, in no order.
+    places: Vec<Place>,
+    nav: Nav,
+    review: Review,
+    /// False at the start, while cards wait for the machines. Nothing is on show then, so nothing can move.
+    laid_out: bool,
+    gathering_since_ms: Option<i64>,
+    /// The layout comes from the last run and must be kept. Without one, the first layout is by attention.
+    has_order: bool,
+    /// The page on show, of the open group if there is one.
+    page: u64,
+    slots_changed_ms: i64,
+    open: Option<Key>,
+    view: ViewState,
+    /// What T3 said about a view that failed or is gone.
+    view_text: str,
+    has_older: bool,
+    /// An `older` is on its way.
+    asked_older: bool,
+    /// The open thread's timeline, oldest first.
+    items: Vec<Item>,
+    /// The timeline had a gap and was asked for again; until it comes, further gaps ask for nothing.
+    reopening: bool,
+    /// Older items were put on top: the next growth of the reader is above what is being read.
+    grew_above: bool,
+    /// The open thread has answered, if only with no items.
+    loaded: bool,
+    /// Requests of the open thread, and of machines under an empty thread id.
+    asks: Vec<AskList>,
+    assets: Vec<AssetFile>,
+    /// The browser tab that is being watched.
+    tab: Option<Watched>,
+    sheet: Option<Sheet>,
+    /// A sheet that was closed half filled in. It comes back with the same request.
+    aside: Option<Sheet>,
+    /// When something else came to stand in the centre.
+    centre_ms: i64,
+    /// The thread that the person has just started, and since when: it opens when its card is there, if the centre is still empty.
+    started: Option<(Key, i64)>,
+    /// It is a side chat of this one, and opens from it.
+    started_from: Option<Key>,
+    /// What each machine offers, the last used first.
+    models: Vec<(str, Vec<ModelChoice>)>,
+    /// T3's suggestion for the open thread. See `State.suggestion`.
+    next: str,
+    undo: Option<Undo>,
+    news: Option<News>,
+    /// Whether news are said and felt. Set at the start only.
+    cues: bool,
+    cue_ms: i64,
+    /// The open thread, as it was when T3 was last told that it has been seen.
+    visited: Option<(Key, i64)>,
+    /// What to add to the monotonic time for the time of day. The app keeps it current.
+    wall_ms: i64,
+    /// Pixels up from the newest item.
+    scroll: f32,
+    scroll_max: f32,
+    drafts: Vec<Draft>,
+    /// At most one being spoken or reviewed, plus any on their way.
+    utterances: Vec<Utterance>,
+    /// The latest few refusals, in case one turns out to have arrived after all.
+    refusals: Vec<Refusal>,
+    lately: Vec<Lately>,
+    pointer: Pointer,
+    notice: Notice,
+    notice_ms: i64,
+    /// What the core said while another notice was showing.
+    told: Vec<Notice>,
+    /// Rises when anything outside the reader may look different.
+    rev: u64,
+    /// Rises when the reader's thread, items, requests or pictures change.
+    reader_rev: u64,
+}
+
+pub fn no_tailnet() -> Tailnet { Tailnet { state: .Missing, url: "", qr: [], name: "", text: "" } }
+
+/// `allow` empty means nothing can be sent.
+pub fn State.new(session: str, allow: Vec<Key>) -> State {
+    State {
+        session: session.clone(), next_utterance: 0, allow: allow.clone(), reach: .Listed, voice: .Quiet,
+        core: .Starting, core_detail: "", core_run: "", writes: false, features: [],
+        envs: [], envs_known: false, listings: [], projects: [], pairing: .None, tail: no_tailnet(),
+        places: [], nav: Nav {}, review: Review {}, laid_out: false, gathering_since_ms: .None, has_order: false, page: 0, slots_changed_ms: 0,
+        open: .None, view: .Loading, view_text: "", has_older: false, asked_older: false, items: [], loaded: false,
+        reopening: false, grew_above: false,
+        asks: [], assets: [], tab: .None, sheet: .None, aside: .None, centre_ms: 0, started: .None, started_from: .None,
+        models: [], next: "", undo: .None, news: .None, cues: true, cue_ms: 0, visited: .None, wall_ms: 0, scroll: 0.0, scroll_max: 0.0,
+        drafts: [], utterances: [], refusals: [], lately: [],
+        pointer: .Gaze, notice: .None, notice_ms: 0, told: [], rev: 0, reader_rev: 0,
+    }
+}
+
+// Bits of tx_input.pressed and released, from shim/tx.h.
+pub const BTN_SELECT: u32 = 1
+pub const BTN_BACK: u32 = 2
+pub const BTN_TALK: u32 = 4
+pub const BTN_NEXT: u32 = 16
+pub const BTN_PREV: u32 = 32
+pub const BTN_CANCEL: u32 = 64
+pub const BTN_MODE: u32 = 128
+
+/// One frame's buttons as events, in a safe order: CANCEL beats everything, and SELECT counts only when
+/// pressed without CANCEL, BACK or TALK, so a squeezed hand cannot send. RECENTER is not app state.
+/// `select_aim` is the aim now, `talk_aim` the one from just before the press.
+pub fn button_events(pressed: u32, released: u32, select_aim: Aim, talk_aim: Aim, mut out: Vec<Event>) {
+    let cancel = pressed & BTN_CANCEL != 0
+    let back = pressed & BTN_BACK != 0
+    let talk = pressed & BTN_TALK != 0
+    if cancel { out.push(.Cancel) }
+    if released & BTN_TALK != 0 { out.push(.TalkUp) }
+    if released & BTN_SELECT != 0 { out.push(.SelectUp) }
+    if back && !cancel { out.push(.Back) }
+    if talk && !cancel { out.push(.TalkDown { aim: talk_aim }) }
+    if pressed & BTN_SELECT != 0 && !cancel && !back && !talk { out.push(.Select { aim: select_aim }) }
+    if pressed & BTN_NEXT != 0 { out.push(.Next) }
+    if pressed & BTN_PREV != 0 { out.push(.Prev) }
+    if pressed & BTN_MODE != 0 { out.push(.Mode) }
+}

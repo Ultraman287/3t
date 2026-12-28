@@ -1,0 +1,480 @@
+/// A page or a picture of the open thread, a site one of its links leads to, or an agent's browser tab, in the reader's place: a
+/// press on its card opens it, BACK or Close ends it.
+/// Title, thread and Close are drawn on the centre panel. The page has a panel of its own below them, so that no page can pass
+/// for the app. This file decides what is on show and draws it; the app runs the browser and tells how it is doing (`Ui.of_page`).
+namespace threet.ui
+
+pub const PAGE_W: f32 = 1020.0
+pub const PAGE_H: f32 = 924.0
+/// How much of a page is drawn at once, for scrolling without the browser: three times what shows. 11 MB a picture.
+pub const PAGE_TALL: i32 = 2772
+/// Panel pixels for each pixel of the page, which is then 728 wide: the width T3 measures pages for.
+pub const PAGE_SCALE: f32 = 1.4
+/// Above the page.
+priv const HEAD_H: f32 = READER_PX_H - PAGE_H
+
+@derive(Copy, Eq)
+pub enum Exhibit {
+    Page,
+    Picture,
+    /// `ref` is its address.
+    Site,
+    /// A browser tab on the machine, as its agent sees it: only to watch.
+    Tab,
+    /// Not shown by the viewer: what a turn changed, and the thread's pull request. They are the model's.
+    Changes, Pull,
+    /// Nothing to show: its name says what a press asks of the model. See `key_event`.
+    Key,
+}
+
+/// A box on the centre panel, in its pixels.
+@derive(Copy)
+pub struct Spot { x: f32, y: f32, w: f32, h: f32 }
+/// `pad` is for eyes, which are never as exact as the box.
+pub fn Spot.holds(b: Spot, at: (f32, f32), pad: f32) -> bool { at.0 >= b.x - pad && at.0 < b.x + b.w + pad && at.1 >= b.y - pad && at.1 < b.y + b.h + pad }
+
+priv const CLOSE: Spot = Spot { x: 780.0, y: 34.0, w: 200.0, h: 88.0 }
+priv const ACT: Spot = Spot { x: 290.0, y: 800.0, w: 440.0, h: 110.0 }
+priv const EYE_PAD: f32 = 30.0
+
+/// Something in the reader that a press opens, and where it was last drawn.
+pub struct Card { ref: str, what: Exhibit, title: str, spot: Spot }
+
+/// How the browser and the page are doing. The app keeps it current.
+pub struct PageState {
+    browser: threet.web.Browser = .Ready
+    state: threet.web.State = .Closed
+    errors: i32 = 0
+    /// Why it was started again, or given up.
+    trouble: str = ""
+    /// The address behind a link that was pressed.
+    link: str = ""
+    /// Where a site is now, "" when that cannot be said.
+    at: str = ""
+    /// It has a page to go back to; its page is on its way; nothing answered.
+    back: bool = false
+    busy: bool = false
+    lost: bool = false
+    /// What has the cursor in the page.
+    field: threet.web.Field = .None
+    zoom: f32 = 1.0
+    /// Counts the times a site was asked for again.
+    again: u64 = 0
+    /// For the app to do with the page.
+    todo: Vec<PageAct> = []
+}
+
+@derive(Copy, Eq)
+pub enum PageAct {
+    Back, Enter, DeleteWord,
+    /// A picture of it, for the next message.
+    Save,
+}
+
+/// What the browser has to show.
+pub enum PageSource {
+    File { path: str },
+    Site { url: str },
+    /// The newest of a row of pictures, "" while there is none.
+    Pictures { path: str },
+}
+
+pub struct Viewer {
+    pub thread: threet.model.Key
+    pub ref: str
+    pub what: Exhibit
+    pub title: str
+}
+
+/// What stands below the header. Pure, so that every case can be tested.
+pub enum Scene {
+    Page
+    Picture
+    /// `percent` below 0: no bar. `button` "": none.
+    Words { title: str, detail: str, button: str, percent: i32 = -1, busy: bool = false }
+    Link { host: str, address: str }
+}
+
+/// What a press on the centre panel means while a thread is open.
+@derive(Copy, Eq)
+pub enum Pressed {
+    /// Nothing of ours: the model's turn.
+    No
+    Taken
+    /// It is in `out`, and the model answers for it.
+    Told
+    /// Ours, and nothing comes of it.
+    Refused
+    /// On the page itself. In its pixels.
+    OnPage { x: f32, y: f32 }
+    Install
+    StopInstall
+}
+
+pub fn scene_of(what: Exhibit, of_page: PageState, file: Option<view threet.model.AssetFile>, picture: threet.tx.Loaded) -> Scene {
+    if !of_page.link.is_empty() { return .Link { host: threet.web.host_of(of_page.link), address: of_page.link.clone() } }
+    if (what is .Site) && of_page.lost { return .Words { title: "The site did not answer", detail: of_page.at.clone(), button: "Try again" } }
+    if what is .Site { return in_browser(what, of_page) }
+    // The core started again and forgot it, or never could.
+    let .Some(f) = file else { return .Words { title: "It is not here any more", detail: "", button: "Load it again" } }
+    match f.state {
+        .Loading => { return .Words { title: if what is .Tab { "Looking at the agent's browser" } else { "Loading" }, detail: "", button: "", busy: true } }
+        .Failed => { return .Words { title: if what is .Tab { "The tab is not on show" } else { "It could not be loaded" }, detail: f.text.clone(), button: "Try again" } }
+        .Ready => {}
+    }
+    if what is .Picture {
+        return match picture {
+            .NotYet => .Words { title: "Loading", detail: "", button: "", busy: true }
+            // Enlarged by the browser, as soon as that has it.
+            .Ready { .. } => if of_page.zoom > 1.0 && (of_page.browser is .Ready) && (of_page.state is .Shown) { .Page } else { .Picture }
+            .Failed => .Words { title: "This picture cannot be shown here", detail: "It is damaged, too large, or of a kind this headset does not know. Look at it in T3.", button: "" }
+        }
+    }
+    in_browser(what, of_page)
+}
+
+priv fn in_browser(what: Exhibit, of_page: PageState) -> Scene {
+    match of_page.browser {
+        .Missing { total_mb } => .Words { title: "Pages need a browser", detail: "The one T3 itself uses, from Google. It is downloaded once, checked, and kept in this app's own folder.", button: "Download $total_mb MB" }
+        .Installing { percent, done_mb, total_mb } => .Words {
+            title: "Downloading the browser", detail: if percent >= 100 { "Checking and unpacking" } else { "$done_mb of $total_mb MB" }, button: "Stop", percent,
+        }
+        .Failed => .Words { title: "The browser did not arrive", detail: "What has come so far is kept.", button: "Continue" }
+        .Ready => match of_page.state {
+            .Shown => .Page
+            .Failed => .Words { title: if what is .Site { "This site cannot be shown" } else { "This page does not run here" }, detail: sentence(of_page.trouble), button: "Try again" }
+            _ => .Words { title: if of_page.trouble.is_empty() { "Opening" } else { "Opening again" }, detail: sentence(of_page.trouble), button: "", busy: true }
+        }
+    }
+}
+
+/// The app's own words for where a site is. Its end says whose it is, so a long name loses its beginning.
+pub fn site_title(at: str, asked: str) -> str {
+    let host = threet.web.host_of(if at.is_empty() { asked } else { at })
+    if host.len() > 40 { "\u{2026}${host[host.len() - 39..]}" } else if host.is_empty() { "An address that cannot be shown" } else { host }
+}
+
+priv fn kind_of(what: Exhibit, of_page: PageState) -> str {
+    match what {
+        .Page => "Page"
+        .Picture => "Picture"
+        .Tab => "The agent's browser, live"
+        .Site => facts(["Website", if of_page.at.starts_with("http://") { "not encrypted" } else { "" }, if of_page.busy { "loading" } else { "" }])
+        // These never come here: the model shows them.
+        .Changes | .Pull | .Key => ""
+    }
+}
+
+pub fn Scene.key(c: Scene) -> u64 {
+    match c {
+        .Page => 41
+        .Picture => 42
+        .Words { title, detail, button, percent, .. } => mixed(mixed(43, title, detail), button, "$percent")
+        .Link { address, .. } => mixed(44, address, "")
+    }
+}
+
+// Pointing
+
+/// The point of the centre panel in a direction from the workspace's origin, in its pixels. It may lie outside.
+pub fn centre_point(az: f32, el: f32) -> (f32, f32) {
+    let x = std.f64.tan(radians(az))
+    let y = std.f64.tan(radians(el)) / std.f64.cos(radians(az))
+    plane_px(x, y)
+}
+
+/// Where a hand's ray meets the centre panel. None when it points away from it, or beside it.
+pub fn ray_point(p: threet.tx.Pose) -> Option<(f32, f32)> {
+    let dx = -2.0 * (p.qx * p.qz + p.qw * p.qy)
+    let dy = -2.0 * (p.qy * p.qz - p.qw * p.qx)
+    let dz = -1.0 + 2.0 * (p.qx * p.qx + p.qy * p.qy)
+    let t = (-DISTANCE_M - p.pz) / dz
+    if !(dz < -0.05 && t > 0.0) { return .None }
+    let at = plane_px(((p.px + t * dx) / DISTANCE_M).to_f64(), ((p.py + t * dy) / DISTANCE_M).to_f64())
+    if at.0 >= 0.0 && at.0 < READER_PX_W && at.1 >= 0.0 && at.1 < READER_PX_H { .Some(at) } else { .None }
+}
+
+/// `x` and `y` for a plane one unit away.
+priv fn plane_px(x: f64, y: f64) -> (f32, f32) {
+    let r = reader_area()
+    let kx = x / std.f64.tan(radians(r.w / 2.0))
+    let ky = y / std.f64.tan(radians(r.h / 2.0))
+    ((1.0 + kx).to_f32() * READER_PX_W / 2.0, (1.0 - ky).to_f32() * READER_PX_H / 2.0)
+}
+
+/// The direction of a point on the centre panel, for the dot.
+pub fn point_angles(at: (f32, f32)) -> (f32, f32) {
+    let r = reader_area()
+    let x = (at.0 / READER_PX_W * 2.0 - 1.0).to_f64() * std.f64.tan(radians(r.w / 2.0))
+    let y = (1.0 - at.1 / READER_PX_H * 2.0).to_f64() * std.f64.tan(radians(r.h / 2.0))
+    ((std.f64.atan2(x, 1.0) * 180.0 / std.f64.PI).to_f32(), (std.f64.atan2(y, std.f64.hypot(x, 1.0)) * 180.0 / std.f64.PI).to_f32())
+}
+
+/// The same point in the page's pixels, None when it is not on the page.
+pub fn on_page(at: (f32, f32)) -> Option<(f32, f32)> {
+    if at.0 >= 0.0 && at.0 < PAGE_W && at.1 >= HEAD_H && at.1 < READER_PX_H { .Some((at.0, at.1 - HEAD_H)) } else { .None }
+}
+
+// Pictures
+
+/// A picture of the open thread, decoded for one size.
+pub struct Shot { ref: str, large: bool, image: threet.tx.Image, state: threet.tx.Loaded }
+
+/// A shot's picture and how far it is.
+@derive(Copy)
+pub struct Drawn { image: threet.tx.Image, state: threet.tx.Loaded }
+
+/// The reader's own; one more for the viewer. shim/image.c has room for 24.
+priv const SHOTS: u64 = 16
+/// The size of a large one: the centre panel below the header.
+priv const LARGE_W: f32 = 980.0
+priv const LARGE_H: f32 = 904.0
+
+priv fn is_picture(f: threet.model.AssetFile) -> bool { (f.state is .Ready) && f.mime.starts_with("image/") }
+
+/// Decodes what the open thread shows and lets go of the rest. Cheap unless files changed or some are still being decoded.
+pub fn Ui.follow_pictures(mut u: Ui, s: threet.model.State) needs { threet.tx.Raw } {
+    let large = if s.open.is_none() { "" } else if u.viewer is .Some(v) { if v.what is .Picture { v.ref.clone() } else { "" } } else { "" }
+    let waiting = u.shots.any({ x => x.state is .NotYet })
+    let key = mixed(s.reader_rev, large, if s.open.is_some() { "+" } else { "" })
+    if key == u.shots_of && !waiting { return }
+    if waiting {
+        for x in mut u.shots {
+            if !(x.state is .NotYet) { continue }
+            x.state = x.image.look()
+            if !(x.state is .NotYet) { u.shots_rev += 1 }
+        }
+    }
+    if key == u.shots_of { return }
+    u.shots_of = key
+    let kept: Vec<Shot> = []
+    for x in move std.mem.take(mut u.shots) {
+        let wanted = s.open.is_some() && (!x.large || x.ref == large) && s.assets.any({ f => f.ref == x.ref && is_picture(f) })
+        if wanted { kept.push(x) } else { x.image.free() }
+    }
+    u.shots = kept
+    if s.open.is_none() { return }
+    // The newest first: they are on show.
+    let i = s.assets.len()
+    while i > 0 {
+        i -= 1
+        let f: view threet.model.AssetFile = s.assets[i]
+        if !is_picture(f) { continue }
+        if f.ref == large { u.want_shot(f, true) }
+        if u.shots.len() < SHOTS { u.want_shot(f, false) }
+    }
+}
+
+pub fn Ui.want_shot(mut u: Ui, f: threet.model.AssetFile, large: bool) needs { threet.tx.Raw } {
+    if u.shots.any({ x => x.ref == f.ref && x.large == large }) { return }
+    let (w, h) = if large { (LARGE_W, LARGE_H) } else { (COLUMN, PICTURE_H) }
+    if threet.tx.Image.load(f.path, w, h) is .Some(image) { u.shots.push(Shot { ref: f.ref.clone(), large, image, state: .NotYet }) }
+}
+
+pub fn shot_of(shots: [Shot], ref: str, large: bool) -> Option<Drawn> {
+    for x in shots { if x.ref == ref && x.large == large { return .Some(Drawn { image: x.image, state: x.state }) } }
+    .None
+}
+
+// The interface's part
+
+/// The page or picture on show belongs to a thread that is open, and gives way to a sheet.
+pub fn Ui.follow_viewer(mut u: Ui, s: threet.model.State) {
+    let gone = if u.viewer is .Some(v) { s.open != .Some(v.thread.clone()) } else { false }
+    if gone || s.sheet.is_some() { u.viewer = .None }
+    if u.viewer.is_none() { u.under = .None }
+}
+
+/// What the browser shows on `page_panel`, or soon will, and a name for it: another name is another page.
+pub fn Ui.page_source(u: Ui, s: threet.model.State) -> Option<(str, PageSource)> {
+    let .Some(v) = u.viewer.clone() else { return .None }
+    if s.open != .Some(v.thread.clone()) { return .None }
+    if v.what is .Site { return .Some(("site ${u.of_page.again} ${v.ref}", .Site { url: v.ref.clone() })) }
+    if v.what is .Tab { return .Some(("tab ${v.ref}", .Pictures { path: if s.tab is .Some(t) { if t.ref == v.ref { t.path.clone() } else { "" } } else { "" } })) }
+    let .Some(f) = s.asset(v.thread.env, v.ref) else { return .None }
+    if !(f.state is .Ready) { return .None }
+    if v.what is .Page { return .Some((v.ref.clone(), .File { path: f.path.clone() })) }
+    if u.of_page.zoom > 1.0 { .Some(("picture ${v.ref}", .Pictures { path: f.path.clone() })) } else { .None }
+}
+
+/// The browser tab to be told about, "" for none.
+pub fn Ui.watched(u: Ui, s: threet.model.State) -> str {
+    if u.viewer is .Some(v) { if (v.what is .Tab) && s.core == .Ready && s.open == .Some(v.thread.clone()) { return v.ref.clone() } }
+    ""
+}
+
+/// Where words would go while the page has the cursor in a field: what to call the page, and its field.
+pub fn Ui.field(u: Ui, s: threet.model.State) -> Option<(str, threet.web.Field)> {
+    let .Some(v) = u.viewer.clone() else { return .None }
+    if (u.of_page.field is .None) || (v.what is .Tab | .Picture) || !(u.scene(s) is .Page) { return .None }
+    .Some((if v.what is .Site { threet.web.host_of(u.of_page.at) } else { one_line(v.title) }, u.of_page.field))
+}
+/// The same page, for as long as this stays the same.
+pub fn Ui.page_name(u: Ui) -> str { if u.viewer is .Some(v) { "${v.ref} ${u.of_page.at} ${u.of_page.again}" } else { "" } }
+
+pub fn Ui.page_panel(u: Ui) -> i32 { u.page.panel.id }
+/// The reader shows a card of a page, so the browser may soon be wanted.
+pub fn Ui.has_pages(u: Ui) -> bool { u.reader.cards.any({ c => !(c.what is .Picture) }) }
+
+/// SELECT at a point of the centre panel while a thread is open and no words wait. `out` may get what the model must do.
+pub fn Ui.press_at(mut u: Ui, s: threet.model.State, at: (f32, f32), mut out: Vec<threet.model.Event>) -> Pressed {
+    let .Some(open) = s.open.clone() else { return .No }
+    if u.viewer.is_none() {
+        if !(middle_of(s) is .Reader) { return .No }
+        let hit: Option<Viewer> = .None
+        for c in u.reader.cards { if c.spot.holds(at, 0.0) { hit = .Some(Viewer { thread: open.clone(), ref: c.ref.clone(), what: c.what, title: c.title.clone() }) } }
+        let .Some(v) = hit else { return .No }
+        match v.what {
+            .Changes => { out.push(.OpenDiff { item: v.ref.clone() }); return .Told }
+            .Pull => { out.push(.OpenPull); return .Told }
+            .Key => { out.push(key_event(v.ref, open, u.mark(s))); return .Told }
+            _ => {}
+        }
+        let ready = if v.what is .Site { true } else if s.asset(open.env, v.ref) is .Some(f) { !(f.state is .Failed) } else { false }
+        if !ready { out.push(.FetchFile { ref: v.ref.clone() }) }
+        // Without a core that can follow it, the last picture of a tab has to do.
+        if (v.what is .Tab) && !s.features.contains("watch") { v.what = .Picture }
+        u.show_exhibit(v)
+        return .Taken
+    }
+    if CLOSE.holds(at, EYE_PAD) { u.viewer = .None; u.under = .None; return .Taken }
+    let scene = u.scene(s)
+    match scene {
+        .Page => {
+            if u.viewer is .Some(v) { if v.what is .Tab {
+                out.push(.Refused { title: "Only to watch", text: "The agent works in this browser." })
+                return .Refused
+            } }
+            return if on_page(at) is .Some(p) { .OnPage { x: p.0, y: p.1 } } else { .Taken }
+        }
+        .Link { address, .. } => { if ACT.holds(at, EYE_PAD) { if threet.web.is_public(address) { u.follow_link(address) } else { let _ = u.close_viewer(s) } } }
+        .Words { button, .. } if !button.is_empty() && ACT.holds(at, EYE_PAD) => {
+            let .Some(v) = u.viewer.clone() else { return .Taken }
+            if v.what is .Site && (u.of_page.browser is .Ready) {
+                let again = u.of_page.again + 1
+                u.of_page = PageState { again }
+                return .Taken
+            }
+            let here = v.what is .Site || if s.asset(v.thread.env, v.ref) is .Some(f) { f.state is .Ready } else { false }
+            if here && (u.of_page.browser is .Installing { .. }) { return .StopInstall }
+            if here && !(u.of_page.browser is .Ready) { return .Install }
+            // Fetched again as well: the file may be what is wrong. The app opens the page when it is there.
+            out.push(.FetchFile { ref: v.ref.clone() })
+        }
+        _ => {}
+    }
+    .Taken
+}
+
+/// What a key in the text stands for. `open` is the thread it stands in.
+pub fn key_event(name: str, open: threet.model.Key, mark: Option<threet.model.Mark>) -> threet.model.Event {
+    let parts = std.text.split(name, PART)
+    match parts[0] {
+        "more" => .More
+        "next" => .Suggest
+        "queue" if parts.len() == 3 => .Queue { ask: parts[1].clone(), option: parts[2].clone() }
+        "thread" if parts.len() == 3 => .Go { thread: threet.model.Key { env: if parts[1].is_empty() { open.env.clone() } else { parts[1].clone() }, id: parts[2].clone() }, mark: mark.clone() }
+        _ => .Refused { title: "", text: "" }
+    }
+}
+
+/// BACK or CANCEL: from a link to its page, from a page or picture to the reader. False when neither is on show.
+pub fn Ui.close_viewer(mut u: Ui, s: threet.model.State) -> bool {
+    if u.viewer.is_none() || s.open.is_none() { return false }
+    if !u.of_page.link.is_empty() { u.of_page.link = ""; return true }
+    if u.of_page.back && u.shows_page(s) { u.of_page.todo.push(.Back); u.of_page.back = false; return true }
+    let under = std.mem.replace(mut u.under, .None)
+    u.viewer = .None
+    if under is .Some(v) { u.show_exhibit(v) }
+    true
+}
+
+priv fn Ui.show_exhibit(mut u: Ui, v: Viewer) { u.of_page = PageState {}; u.viewer = .Some(v.clone()) }
+
+/// From a page to where its link leads. BACK from there finds the page again.
+priv fn Ui.follow_link(mut u: Ui, url: str) {
+    let .Some(v) = u.viewer.clone() else { return }
+    u.under = .Some(v.clone())
+    u.show_exhibit(Viewer { thread: v.thread.clone(), ref: url.clone(), what: .Site, title: threet.web.host_of(url) })
+}
+
+pub fn Ui.scene(u: Ui, s: threet.model.State) -> Scene {
+    let .Some(v) = u.viewer.clone() else { return .Page }
+    let picture: threet.tx.Loaded = if shot_of(u.shots, v.ref, true) is .Some(x) { x.state } else { .NotYet }
+    if v.what is .Tab {
+        let t = s.tab.clone() ?? threet.model.Watched { env: "", ref: "" }
+        let f = threet.model.AssetFile { env: "", ref: "", state: if t.path.is_empty() || (t.state is .Failed) { t.state } else { .Ready }, path: t.path.clone(), mime: "", width: 0, height: 0, text: t.text.clone() }
+        return scene_of(v.what, u.of_page, .Some(f), picture)
+    }
+    scene_of(v.what, u.of_page, s.asset(v.thread.env, v.ref), picture)
+}
+
+/// The page is what is on show, not a word about it or a link in it.
+pub fn Ui.shows_page(u: Ui, s: threet.model.State) -> bool { u.viewer.is_some() && (u.scene(s) is .Page) }
+
+pub fn Ui.show_viewer(mut u: Ui, s: threet.model.State, at: Option<(f32, f32)>) needs { threet.tx.Raw } {
+    let scene = u.scene(s)
+    let .Some(v) = u.viewer.clone() else { return }
+    let thread = if s.row_of(v.thread) is .Some(r) { one_line(r.title) } else { "A thread that is no longer listed" }
+    let close_lit = if at is .Some(p) { CLOSE.holds(p, EYE_PAD) } else { false }
+    let act_lit = if at is .Some(p) { !close_lit && ACT.holds(p, EYE_PAD) } else { false }
+    let has_button = match scene { .Link { .. } => true, .Words { button, .. } => !button.is_empty(), _ => false }
+    let lit: u64 = if close_lit { 1 } else if act_lit && has_button { 2 } else { 0 }
+    let errors = if v.what is .Page { u.of_page.errors } else { 0 }
+    let title = if v.what is .Site { site_title(u.of_page.at, v.ref) } else { one_line(v.title) }
+    let kind = facts([kind_of(v.what, u.of_page), if errors > 0 { "it reports ${count_of(errors.to_u64(), "error")}" } else { "" }])
+    let key = mixed(mixed(scene.key(), title, thread), "$errors $lit", "${v.ref} $kind")
+    if u.center.start(key, CLEAR) {
+        u.drawings += 1
+        let p = u.center.panel
+        p.rect(0.0, 0.0, READER_PX_W, READER_PX_H, 26.0, SURFACE)
+        let _ = p.text(SIDE, 28.0, 680.0, small(600), SOFT, kind)
+        let _ = p.text(SIDE, 56.0, 680.0, threet.tx.Type { size: 29.0, weight: 650, lines: 1 }, INK, title)
+        let _ = p.text(SIDE, 100.0, 680.0, small(400), FAINT, "From: $thread")
+        act(p, CLOSE, "Close", close_lit)
+        match scene {
+            .Page => p.rect(0.0, HEAD_H, READER_PX_W, 40.0, 0.0, INSET)
+            .Picture => {
+                if shot_of(u.shots, v.ref, true) is .Some(x) { if x.state is .Ready { w, h } {
+                    p.image(x.image, (READER_PX_W - w) / 2.0, HEAD_H + (PAGE_H - 20.0 - h) / 2.0)
+                } }
+            }
+            .Words { title, detail, button, percent, busy } => {
+                if busy { draw_working(p, READER_PX_W / 2.0 - 15.0, 440.0, SOFT) }
+                let y = say(p, 470.0, title, detail)
+                if percent >= 0 {
+                    p.rect(READER_PX_W / 2.0 - 200.0, y + 40.0, 400.0, 8.0, 4.0, RAISED)
+                    if percent > 0 { p.rect(READER_PX_W / 2.0 - 200.0, y + 40.0, 4.0 * std.num.min(percent, 100).to_f32(), 8.0, 4.0, SOFT) }
+                }
+                if !button.is_empty() { act(p, ACT, button, lit == 2) }
+            }
+            .Link { host, address } => {
+                // The host apart from the rest, which a page can fill with anything.
+                let y = say(p, 230.0, "A link to", "")
+                y += 16.0 + p.text(SIDE, y + 16.0, COLUMN, threet.tx.Type { size: 31.0, weight: 650, font: .Mono, align: .Center, lines: 3 }, ACCENT, host)
+                p.rect(SIDE, y + 30.0, COLUMN, 230.0, 14.0, INSET)
+                let _ = p.text(SIDE + 24.0, y + 50.0, COLUMN - 48.0, threet.tx.Type { size: 21.0, font: .Mono, lines: 7 }, SOFT, address)
+                let opens = threet.web.is_public(address)
+                let _ = p.text(SIDE, y + 280.0, COLUMN, threet.tx.Type { size: 22.0, align: .Center, lines: 2 }, SOFT, if opens { "It opens in the same closed-off browser. B / Y goes back." } else { "Only sites on the public internet open here. Open the page in T3 to follow it." })
+                act(p, ACT, if opens { "Open the site" } else { "Back to the page" }, lit == 2)
+            }
+        }
+        u.center.finish()
+    }
+    u.center.at(1, reader_area())
+    if scene is .Page {
+        if u.page.placed == 0 {
+            u.page.placed = 1
+            let r = reader_area().place()
+            let px = r.w_m / READER_PX_W
+            u.page.panel.place(r.pose.moved(0.0, -(r.h_m - PAGE_H * px) / 2.0), r.w_m, PAGE_H * px, u.page.order)
+        }
+    } else { u.page.hide() }
+}
+
+/// Something to press: it fills when it is looked at.
+priv fn act(p: threet.tx.Panel, b: Spot, label: str, lit: bool) needs { threet.tx.Raw } {
+    p.rect(b.x, b.y, b.w, b.h, 24.0, RAISED)
+    if lit { p.stroke(b.x, b.y, b.w, b.h, 24.0, 4.0, INK) }
+    let _ = p.text(b.x + 16.0, b.y + b.h / 2.0 - 18.0, b.w - 32.0, threet.tx.Type { size: 27.0, weight: 600, align: .Center, lines: 1 }, INK, label)
+}

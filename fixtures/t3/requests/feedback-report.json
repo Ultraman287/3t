@@ -1,0 +1,345 @@
+{
+ "type": "feedback-report",
+ "about": "A report to the T3 team, sent only if approved. Not shown in the shell row.",
+ "shell": [],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 150,
+   "event": {
+    "id": "event-150",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-feedback-report",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": null,
+     "providerTurnId": null,
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "feedback_request",
+     "preview": {
+      "kind": "bug",
+      "subject": "Preview tool times out",
+      "expected": "A picture of the page.",
+      "actual": "A timeout after 30 seconds.",
+      "workaround": "Opened the page by hand.",
+      "trace": {
+       "turns": 3,
+       "textTurns": 3,
+       "truncated": false,
+       "entries": [
+        {
+         "turn": 1,
+         "type": "user",
+         "length": 84
+        },
+        {
+         "turn": 1,
+         "type": "tool",
+         "tool": "shell",
+         "outcome": "error",
+         "durationMs": 900
+        }
+       ]
+      }
+     },
+     "conversationTrace": {
+      "turns": 3,
+      "textTurns": 3,
+      "truncated": false,
+      "entries": [
+       {
+        "turn": 1,
+        "type": "user",
+        "length": 19,
+        "text": "Show me the preview"
+       }
+      ]
+     },
+     "feedbackStatus": "pending"
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "feedback-report.send",
+   "method": "agentFeedback.answerRequest",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "turnItemId": "item-feedback-report",
+    "answer": "send"
+   }
+  },
+  {
+   "name": "feedback-report.send-with-conversation",
+   "method": "agentFeedback.answerRequest",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "turnItemId": "item-feedback-report",
+    "answer": "send",
+    "includeConversation": true
+   }
+  },
+  {
+   "name": "feedback-report.decline",
+   "method": "agentFeedback.answerRequest",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "turnItemId": "item-feedback-report",
+    "answer": "decline"
+   }
+  }
+ ],
+ "outcomes": {
+  "sent": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 151,
+     "event": {
+      "id": "event-151",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-feedback-report",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "feedback_request",
+       "preview": {
+        "kind": "bug",
+        "subject": "Preview tool times out",
+        "expected": "A picture of the page.",
+        "actual": "A timeout after 30 seconds.",
+        "workaround": "Opened the page by hand.",
+        "trace": {
+         "turns": 3,
+         "textTurns": 3,
+         "truncated": false,
+         "entries": [
+          {
+           "turn": 1,
+           "type": "user",
+           "length": 84
+          },
+          {
+           "turn": 1,
+           "type": "tool",
+           "tool": "shell",
+           "outcome": "error",
+           "durationMs": 900
+          }
+         ]
+        }
+       },
+       "conversationTrace": {
+        "turns": 3,
+        "textTurns": 3,
+        "truncated": false,
+        "entries": [
+         {
+          "turn": 1,
+          "type": "user",
+          "length": 19,
+          "text": "Show me the preview"
+         }
+        ]
+       },
+       "feedbackStatus": "sent"
+      }
+     }
+    }
+   ]
+  },
+  "declined": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 152,
+     "event": {
+      "id": "event-152",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-feedback-report",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "feedback_request",
+       "preview": {
+        "kind": "bug",
+        "subject": "Preview tool times out",
+        "expected": "A picture of the page.",
+        "actual": "A timeout after 30 seconds.",
+        "workaround": "Opened the page by hand.",
+        "trace": {
+         "turns": 3,
+         "textTurns": 3,
+         "truncated": false,
+         "entries": [
+          {
+           "turn": 1,
+           "type": "user",
+           "length": 84
+          },
+          {
+           "turn": 1,
+           "type": "tool",
+           "tool": "shell",
+           "outcome": "error",
+           "durationMs": 900
+          }
+         ]
+        }
+       },
+       "conversationTrace": {
+        "turns": 3,
+        "textTurns": 3,
+        "truncated": false,
+        "entries": [
+         {
+          "turn": 1,
+          "type": "user",
+          "length": 19,
+          "text": "Show me the preview"
+         }
+        ]
+       },
+       "feedbackStatus": "declined"
+      }
+     }
+    }
+   ]
+  },
+  "cancelled": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 153,
+     "event": {
+      "id": "event-153",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-feedback-report",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "feedback_request",
+       "preview": {
+        "kind": "bug",
+        "subject": "Preview tool times out",
+        "expected": "A picture of the page.",
+        "actual": "A timeout after 30 seconds.",
+        "workaround": "Opened the page by hand.",
+        "trace": {
+         "turns": 3,
+         "textTurns": 3,
+         "truncated": false,
+         "entries": [
+          {
+           "turn": 1,
+           "type": "user",
+           "length": 84
+          },
+          {
+           "turn": 1,
+           "type": "tool",
+           "tool": "shell",
+           "outcome": "error",
+           "durationMs": 900
+          }
+         ]
+        }
+       },
+       "conversationTrace": {
+        "turns": 3,
+        "textTurns": 3,
+        "truncated": false,
+        "entries": [
+         {
+          "turn": 1,
+          "type": "user",
+          "length": 19,
+          "text": "Show me the preview"
+         }
+        ]
+       },
+       "feedbackStatus": "cancelled"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "agentFeedback.answerRequest",
+   "error": {
+    "_tag": "AgentFeedbackRequestError",
+    "reason": "already_answered"
+   }
+  }
+ ]
+}

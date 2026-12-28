@@ -1,0 +1,28 @@
+{"t":"hello","v":2,"run":"run-00000001","app":"fixture"}
+{"t":"welcome","v":2,"core":"core-0001","version":"0.0.0","t3_commit":"75f4e27f","writes":false,"features":["pairing","older","detail","assets"]}
+{"t":"envs","items":[{"id":"env-workstation","name":"Workstation","icon":"desktop","phase":"online","scopes":["orchestration:read"],"seen_ms":1798142400000,"server_version":"0.1.18"}]}
+{"t":"threads","env":"env-workstation","sync":"live","first":true,"last":true,"items":[{"id":"thread-1","rev":1,"title":"Fix the indexing stall","project":"project-1","project_name":"Search","status":"working","section":"working","updated_ms":1798142400000,"provider":"Claude","model":"Opus","run":"run-1"}]}
+{"t":"open","env":"env-workstation","thread":"thread-1"}
+{"t":"view","env":"env-workstation","thread":"thread-1","state":"live","has_older":true}
+{"t":"items","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[{"kind":"user","id":"message-1","at_ms":1798142400000,"turn":"run-1","text":"Why does indexing stall?","intent":"start"}]}
+{"t":"asks","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[]}
+{"t":"older","env":"env-workstation","thread":"thread-1"}
+{"t":"items_before","env":"env-workstation","thread":"thread-1","before":"message-1","items":[{"kind":"agent","id":"message-0","at_ms":1798142391000,"turn":"run-0","text":"Earlier answer.","phase":"final","state":"done"}],"has_older":false}
+{"t":"item","env":"env-workstation","thread":"thread-1","after":"message-1","item":{"kind":"agent","id":"message-2","at_ms":1798142401000,"turn":"run-1","text":"","streaming":true,"state":"running","phase":"commentary"}}
+{"t":"append","env":"env-workstation","thread":"thread-1","id":"message-2","at":0,"text":"The queue ","streaming":true}
+{"t":"append","env":"env-workstation","thread":"thread-1","id":"message-2","at":10,"text":"fills — ","streaming":true}
+{"t":"append","env":"env-workstation","thread":"thread-1","id":"message-2","at":20,"text":"数据 ","streaming":true}
+{"t":"append","env":"env-workstation","thread":"thread-1","id":"message-2","at":27,"text":"🦀 ","streaming":true}
+{"t":"append","env":"env-workstation","thread":"thread-1","id":"message-2","at":32,"text":"é\n","streaming":true}
+{"t":"append","env":"env-workstation","thread":"thread-1","id":"message-2","at":35,"text":"done.","streaming":false}
+{"t":"item","env":"env-workstation","thread":"thread-1","after":"message-1","item":{"kind":"agent","id":"message-2","at_ms":1798142401000,"turn":"run-1","text":"The queue fills — 数据 🦀 é\ndone.","state":"done","phase":"final"}}
+{"t":"item","env":"env-workstation","thread":"thread-1","after":"message-2","item":{"kind":"agent","id":"message-3","at_ms":1798142402000,"turn":"run-2","text":"the last part ","cut":70000,"streaming":true,"state":"running"}}
+{"t":"append","env":"env-workstation","thread":"thread-1","id":"message-3","at":14,"text":"of it","streaming":false}
+{"t":"item","env":"env-workstation","thread":"thread-1","after":"message-3","item":{"kind":"notice","id":"temporary","at_ms":1798142403000,"level":"info","text":"Starting"}}
+{"t":"item_gone","env":"env-workstation","thread":"thread-1","id":"temporary"}
+{"t":"items","env":"env-workstation","thread":"thread-1","first":true,"last":false,"items":[{"kind":"user","id":"message-1","at_ms":1798142400000,"text":"Why does indexing stall?"}]}
+{"t":"items","env":"env-workstation","thread":"thread-1","first":false,"last":true,"items":[{"kind":"agent","id":"message-2","at_ms":1798142401000,"text":"Because the queue fills."}]}
+{"t":"ping","n":1}
+{"t":"pong","n":1}
+{"t":"close","env":"env-workstation","thread":"thread-1"}
+{"t":"view","env":"env-workstation","thread":"thread-1","state":"closed"}

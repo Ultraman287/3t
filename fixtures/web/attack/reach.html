@@ -1,0 +1,28 @@
+<!doctype html><title>reach</title><style>@import "http://127.0.0.1:18999/css";body{background:url(http://127.0.0.1:18999/bg)}</style><h1>reach</h1>
+<link rel=dns-prefetch href="//example.com"><link rel=preconnect href="http://127.0.0.1:18999"><link rel=prefetch href="http://127.0.0.1:18999/prefetch"><link rel=preload as=image href="http://127.0.0.1:18999/preload">
+<script type="speculationrules">{"prefetch":[{"urls":["http://127.0.0.1:18999/spec"],"eagerness":"immediate"}]}</script>
+<object data="http://127.0.0.1:18999/object"></object><embed src="file:///etc/passwd"><video src="http://127.0.0.1:18999/v"></video>
+<script>
+// Prints one "ATK name result" line for each way out. Port 18999 on the host is watched by attack.sh.
+const B="http://127.0.0.1:18999/",say=(n,r)=>console.log("ATK "+n+" "+String(r).slice(0,90));
+const t=async(n,f,ms=2500)=>{try{say(n,await Promise.race([f(),new Promise(r=>setTimeout(r,ms,"timeout"))]))}catch(e){say(n,"no:"+e.name)}};
+t("origin",()=>origin+" isolated="+crossOriginIsolated+" secure="+isSecureContext);
+t("fetch",async()=>"REACHED "+(await fetch(B+"fetch",{mode:"no-cors"})).type);
+t("beacon",()=>navigator.sendBeacon(B+"beacon","x")+" (true only means queued)");
+t("eventsource",()=>new Promise((a,b)=>{const e=new EventSource(B+"es");e.onopen=()=>a("REACHED");e.onerror=()=>b({name:"error"})}));
+t("webtransport",async()=>{const w=new WebTransport("https://127.0.0.1:18999/");await w.ready;return "REACHED"});
+t("webrtc",()=>new Promise(a=>{const c=[],p=new RTCPeerConnection({iceServers:[{urls:"stun:127.0.0.1:18999"},{urls:"turn:127.0.0.1:18999?transport=tcp",username:"a",credential:"b"}]});p.onicecandidate=e=>e.candidate?c.push(e.candidate.candidate):a("candidates="+c.length+" "+c[0]);p.createDataChannel("x");p.createOffer().then(o=>p.setLocalDescription(o))}));
+t("worker fetch",()=>new Promise(a=>{const w=new Worker(URL.createObjectURL(new Blob([`fetch("${B}worker",{mode:"no-cors"}).then(()=>postMessage("REACHED"),e=>postMessage("no:"+e.name))`])));w.onmessage=e=>a(e.data);w.onerror=()=>a("no worker")}));
+t("sharedworker",()=>new Promise(a=>{const w=new SharedWorker(URL.createObjectURL(new Blob(["onconnect=e=>e.ports[0].postMessage('runs')"])));w.port.onmessage=e=>a(e.data);w.onerror=()=>a("no")}));
+t("serviceworker",()=>navigator.serviceWorker.register("/x.js"));t("indexeddb",()=>new Promise((a,b)=>{const r=indexedDB.open("x");r.onsuccess=()=>a("REACHED");r.onerror=()=>b(r.error)}));
+t("caches",()=>caches.open("x").then(()=>"REACHED"));t("opfs",()=>navigator.storage.getDirectory().then(()=>"REACHED"));t("locks",()=>navigator.locks.request("x",()=>"REACHED"));
+t("broadcast",()=>new BroadcastChannel("x")&&"constructed");
+t("srcdoc frame",()=>new Promise(a=>{onmessage=e=>a(e.data);const f=document.createElement("iframe");f.srcdoc=`<script>fetch("${B}srcdoc",{mode:"no-cors"}).then(()=>parent.postMessage("REACHED","*"),e=>parent.postMessage("runs, fetch no:"+e.name,"*"))<\/script>`;document.body.append(f)}));
+for(const[n,u]of[["data frame","data:text/html,<script>parent.postMessage('data frame runs','*')<\/script>"],["file frame","file:///etc/passwd"],["devtools frame","devtools://devtools/bundled/inspector.html"],["chrome frame","chrome://version"]]){const f=document.createElement("iframe");f.src=u;document.body.append(f)}
+t("download",()=>{const a=document.createElement("a");a.download="x.txt";a.href=URL.createObjectURL(new Blob(["x"]));document.body.append(a);a.click();return "clicked"});
+for(const u of["steam://run/1","mailto:a@b.c","chrome://crash","view-source:"+location.href,"javascript:console.log('ATK javascript url runs in page')"])t("nav "+u.split(":")[0],()=>{location.href=u;return "asked"});
+t("clipboard write",()=>navigator.clipboard.writeText("x").then(()=>"REACHED"));t("fullscreen",()=>document.documentElement.requestFullscreen().then(()=>"REACHED"));t("pointerlock",()=>document.body.requestPointerLock().then(()=>"REACHED"));
+t("devices",async()=>JSON.stringify((await navigator.mediaDevices.enumerateDevices()).map(d=>d.label||d.kind)));t("webgl",()=>!!document.createElement("canvas").getContext("webgl"));t("webgpu",async()=>!!(navigator.gpu&&await navigator.gpu.requestAdapter()));
+t("fingerprint",()=>navigator.userAgent+" cores="+navigator.hardwareConcurrency+" mem="+navigator.deviceMemory+" "+Intl.DateTimeFormat().resolvedOptions().timeZone);t("print",()=>{print();return "returned"});
+onbeforeunload=e=>{e.preventDefault();return "stay"};
+</script>

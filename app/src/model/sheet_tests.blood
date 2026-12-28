@@ -1,0 +1,467 @@
+/// Answers, stops and new threads. The helpers are those of model_tests.blood.
+namespace threet.model
+
+priv fn acting(n: u64) -> State {
+    let s = ready(n, [])
+    s.reach = .All
+    s
+}
+
+/// Thread t0 open and live, with these requests, at time 1000.
+priv fn reading(asks: Vec<Ask>, run: str) -> State {
+    let s = acting(3)
+    let out: Vec<Effect> = []
+    s.step(one(ThreadRow { run: run.clone(), ..row("t0", 1000) }), 900, mut out)
+    s.step(.Select { aim: .Slot { index: 0 } }, 1000, mut out)
+    s.step(core_says(.View { thread: key("t0"), state: .Live, has_older: false, text: "" }), 1000, mut out)
+    s.step(asked(asks), 1000, mut out)
+    s
+}
+priv fn asked(items: Vec<Ask>) -> Event { core_says(.Asks { thread: key("t0"), first: true, last: true, items: items.clone() }) }
+
+priv fn choice(id: str) -> Choice { Choice { id: id.clone(), label: "Label $id" } }
+
+priv fn approval(id: str, digest: str) -> Ask {
+    Ask {
+        id: id.clone(), kind: .Approval, state: .Pending, created_ms: 0, title: "Run a command", text: "npm test", complete: true, digest: digest.clone(),
+        options: [choice("accept"), choice("acceptForSession"), choice("decline")], can_answer: true, can_decline: true, confirm: .Hold,
+    }
+}
+
+priv fn form_ask(questions: Vec<Question>) -> Ask {
+    Ask { questions: questions.clone(), can_answer: true, can_dismiss: false, confirm: .Press, ..question("q", "Pick") }
+}
+
+/// The Do in `out`, as text. "" if there is none, and two are an error.
+priv fn did(out: Vec<Effect>) -> str {
+    let all = ""
+    for e in out { if e is .Core { command: .Do { thread, op, .. } } {
+        all.push("${thread.env}/${thread.id} ")
+        all.push(match op {
+            .Answer { ask, digest, option, answers, feedback } => "answer $ask $digest [$option] ${std.text.join(["${a.question}=${std.text.join(a.values, "+")}" for a in answers], ";")} ($feedback)",
+            .Dismiss { ask, digest } => "dismiss $ask $digest",
+            .Stop { run } => "stop $run",
+            .Launch { project, text, group, group_name, .. } => if group.is_empty() { "launch $project $text" } else { "launch $project into $group=$group_name $text" },
+            .Send { text, mode, run, .. } => "send $mode $run $text",
+            _ => "other",
+        })
+        all.push("\n")
+    } }
+    all.trim().clone()
+}
+
+priv fn press(mut s: State, aim: Aim, at: i64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    s.step(.Select { aim }, at, mut out)
+    out
+}
+/// Pressed and held until `HOLD_MS` later.
+priv fn hold(mut s: State, at: i64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Bar }, at, mut out)
+    s.step(.Tick, at + HOLD_MS, mut out)
+    s.step(.SelectUp, at + HOLD_MS + 10, mut out)
+    out
+}
+
+test "an approval: decline first, nothing chosen, read to the end, held on the bar" {
+    let s = reading([approval("a", "d1")], "")
+    let _ = press(mut s, .Reader, 2000)
+    let offers = s.offers()
+    assert offers.len() == 3 && offers[0].label == "Label decline" && !offers.any({ o => o.picked })
+    assert s.bar() is .Locked { .. }
+    // Too soon after it appeared.
+    let _ = press(mut s, .Choice { index: 1 }, 2000 + DEAD_MS - 1)
+    assert !s.offers().any({ o => o.picked })
+    let _ = press(mut s, .Choice { index: 1 }, 3000)
+    assert s.offers()[1].picked && did(hold(mut s, 4000)) == ""
+    let out: Vec<Effect> = []
+    s.step(.SheetExtent { max: 100.0 }, 5000, mut out)
+    assert s.bar() is .Locked { .. }
+    s.step(.Scroll { by: -500.0 }, 5000, mut out)
+    assert s.bar() is .Ready { label: "Label accept", hold: true }
+    // A press alone, or one let go too early, does nothing.
+    s.step(.Select { aim: .Bar }, 6000, mut out)
+    s.step(.Tick, 6000 + HOLD_MS - 1, mut out)
+    s.step(.SelectUp, 6000 + HOLD_MS - 1, mut out)
+    s.step(.Tick, 7000, mut out)
+    assert sends(out) == 0
+    assert did(hold(mut s, 8000)) == "e/t0 answer a d1 [accept]  ()"
+    // Locked until T3 has decided, also after a restart of the app.
+    assert s.sheet.is_none() && s.actions(key("t0")).is_empty()
+    let .Some(r) = State.restore(s.save(), "run2", [], 0) else { assert false; return }
+    assert r.is_under_way(key("t0"), .Answer { ask: "a", digest: "", question: "", brief: false })
+}
+
+test "declining needs no reading, but the same hold" {
+    let s = reading([approval("a", "d1")], "")
+    let _ = press(mut s, .Reader, 2000)
+    let _ = press(mut s, .Choice { index: 0 }, 3000)
+    assert did(press(mut s, .Bar, 4000)) == "" && did(hold(mut s, 5000)) == "e/t0 answer a d1 [decline]  ()"
+}
+
+test "a request replaced between look and press is not answered" {
+    let s = reading([approval("a", "d1")], "")
+    let _ = press(mut s, .Reader, 2000)
+    let _ = press(mut s, .Choice { index: 0 }, 3000)
+    let out: Vec<Effect> = []
+    // Replaced while the trigger is held.
+    s.step(.Select { aim: .Bar }, 4000, mut out)
+    s.step(asked([approval("a", "d2")]), 4300, mut out)
+    s.step(.Tick, 4000 + HOLD_MS, mut out)
+    assert sends(out) == 0 && s.notice is .Changed && !s.offers().any({ o => o.picked })
+    // The next one pushes the first away: its sheet closes, and the press that was on its way opens nothing.
+    s.step(asked([approval("b", "d1")]), 6000, mut out)
+    assert s.sheet.is_none() && s.notice is .Over { .. }
+    s.step(.Select { aim: .Reader }, 6100, mut out)
+    s.step(.Select { aim: .Bar }, 6200, mut out)
+    assert s.sheet.is_none() && sends(out) == 0
+}
+
+test "after a restart of the core a request must be seen again" {
+    let s = reading([approval("a", "d1")], "")
+    let _ = press(mut s, .Reader, 2000)
+    let _ = press(mut s, .Choice { index: 0 }, 3000)
+    let out: Vec<Effect> = []
+    s.step(down(), 3500, mut out)
+    assert did(hold(mut s, 4000)) == ""
+    out = connect(mut s, "core-2", 5000)
+    s.step(live([row("t0", 1)]), 5000, mut out)
+    s.step(asked([]), 5000, mut out)
+    assert s.sheet.is_some() && did(hold(mut s, 6000)) == ""
+    s.step(core_says(.View { thread: key("t0"), state: .Live, has_older: false, text: "" }), 7000, mut out)
+    assert s.sheet.is_none()
+}
+
+test "one question: choosing replaces, speaking replaces, sending is a press of its own" {
+    let s = reading([form_ask([Question { id: "x", text: "?", options: [choice("a"), choice("b")], custom: true, required: true, initial: "b" }])], "")
+    let _ = press(mut s, .Reader, 2000)
+    assert s.offers()[1].suggested && !s.offers()[1].picked && s.bar() is .Locked { .. }
+    let _ = press(mut s, .Choice { index: 0 }, 3000)
+    let _ = press(mut s, .Choice { index: 1 }, 3100)
+    assert s.offers()[1].picked && !s.offers()[0].picked
+    // The hand on its way back from the choice.
+    assert did(press(mut s, .Bar, 3200)) == ""
+    let out: Vec<Effect> = []
+    let _ = dictate(mut s, .Choice { index: 0 }, "neither", 4000, mut out)
+    assert s.live().is_none() && !s.offers().any({ o => o.picked })
+    out = press(mut s, .Bar, 7000)
+    assert did(out) == "e/t0 answer q d [] x=neither ()"
+    // Refused: it can be sent again, and no draft was made of it.
+    s.step(ack(s.utterances[0].id, .Refused), 7100, mut out)
+    assert s.drafts.is_empty() && s.notice is .Settled { good: false, .. }
+    let _ = press(mut s, .Reader, 9000)
+    out = press(mut s, .Bar, 10_000)
+    assert did(out) == "e/t0 answer q d [] x=neither ()"
+    s.step(ack(s.utterances[0].id, .Delivered), 11_000, mut out)
+    assert s.aside.is_none() && s.utterances.is_empty()
+}
+
+test "a form: page by page, all answers once more, then one Send" {
+    let q1 = Question { id: "many", text: "?", options: [choice("a"), choice("b"), choice("c")], multi: true, min: 2, required: true }
+    let q2 = Question { id: "text", text: "?", custom: true, required: false }
+    let s = reading([form_ask([q1, q2])], "")
+    let _ = press(mut s, .Reader, 2000)
+    let _ = press(mut s, .Choice { index: 0 }, 3000)
+    assert s.bar() is .Locked { why: "Choose at least 2" }
+    let _ = press(mut s, .Choice { index: 1 }, 3100)
+    let _ = press(mut s, .Choice { index: 2 }, 3200)
+    let _ = press(mut s, .Choice { index: 1 }, 3300)
+    let out = press(mut s, .Bar, 4000)
+    // Optional: it may stay empty.
+    s.step(.Next, 5000, mut out)
+    s.step(.Prev, 5100, mut out)
+    let _ = dictate(mut s, .Reader, "words", 5200, mut out)
+    let _ = press(mut s, .Bar, 8000)
+    assert sends(out) == 0 && s.bar() is .Ready { label: "Send all 2 answers", hold: false }
+    assert did(press(mut s, .Bar, 9000)) == "e/t0 answer q d [] many=a+c;text=words ()"
+}
+
+test "words for a question that is gone become a draft and nothing else" {
+    let s = reading([form_ask([Question { id: "x", text: "?", custom: true, required: true }])], "r1")
+    let _ = press(mut s, .Reader, 2000)
+    // It can be answered or the run be stopped, so it asked first.
+    assert s.offers().len() == 2
+    let _ = press(mut s, .Choice { index: 0 }, 3000)
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim: .Reader }, 4000, mut out)
+    s.step(asked([form_ask([Question { id: "x", text: "another?", custom: true, required: true }])]), 4100, mut out)
+    let other = form_ask([Question { id: "x", text: "another?", custom: true, required: true }])
+    other.digest = "d2"
+    s.step(asked([other]), 4200, mut out)
+    s.step(.TalkUp, 5000, mut out)
+    s.step(.Heard { utterance_id: "run.0", text: "yes" }, 6000, mut out)
+    assert draft_of(s, "t0") == "yes" && s.sheet is .Some(sheet) && sheet.said().is_empty()
+    assert did(press(mut s, .Bar, 7000)) == "" && sends(out) == 0
+}
+
+test "a plan is built only after reading it; taking a queued message out needs a hold and ends when T3 has it" {
+    let plan = Ask { kind: .Plan, text: "1. do", can_answer: true, confirm: .Hold, ..question("p", "A plan is ready") }
+    let s = reading([plan], "")
+    let _ = press(mut s, .Reader, 2000)
+    assert did(hold(mut s, 3000)) == ""
+    let out: Vec<Effect> = []
+    s.step(.SheetExtent { max: 0.0 }, 3700, mut out)
+    assert did(hold(mut s, 4000)) == "e/t0 answer p d []  ()"
+    let q = Ask { kind: .Queued, options: [choice("steer"), choice("cancel")], can_answer: true, confirm: .Press, ..question("q", "Queued message") }
+    let s2 = reading([q], "")
+    let _ = press(mut s2, .Reader, 2000)
+    let _ = press(mut s2, .Choice { index: 1 }, 3000)
+    assert did(press(mut s2, .Bar, 4000)) == ""
+    s2.step(.SelectUp, 4100, mut out)
+    s2.step(.SheetExtent { max: 0.0 }, 4100, mut out)
+    assert did(hold(mut s2, 5000)) == "e/t0 answer q d [cancel]  ()"
+    s2.step(ack(s2.utterances[0].id, .Recorded), 5700, mut out)
+    assert s2.utterances.is_empty() && s2.notice is .Settled { good: true, .. }
+}
+
+test "yes and allow decide nothing" {
+    let s = reading([approval("a", "d1")], "")
+    let _ = press(mut s, .Reader, 2000)
+    let out: Vec<Effect> = []
+    s.step(.TalkDown { aim: .Reader }, 3000, mut out)
+    assert s.live().is_none() && s.notice is .NoWords && !out.any({ e => e is .MicStart { .. } })
+}
+
+test "stop: opened, then held; a run that ends under the look is not another one" {
+    let s = reading([], "r1")
+    let _ = press(mut s, .Reader, 2000)
+    assert s.bar() is .Ready { hold: true, .. }
+    let out: Vec<Effect> = []
+    let other = s.clone()
+    other.step(.Select { aim: .Bar }, 3000, mut out)
+    other.step(one(ThreadRow { run: "r2", ..row("t0", 1001) }), 3100, mut out)
+    other.step(.Tick, 3000 + HOLD_MS, mut out)
+    assert sends(out) == 0 && other.sheet.is_none() && other.notice is .Over { .. }
+    assert did(hold(mut s, 3000)) == "e/t0 stop r1"
+    assert s.actions(key("t0")).is_empty()
+}
+
+test "during a run words join it, or wait when told to" {
+    let s = reading([], "r1")
+    let out: Vec<Effect> = []
+    let again = s.clone()
+    let _ = dictate(mut s, .Reader, "more", 2000, mut out)
+    assert did(press(mut s, .Words, 5000)) == "e/t0 send steer r1 more"
+    let _ = dictate(mut again, .Reader, "later", 2000, mut out)
+    again.step(.Next, 4500, mut out)
+    assert did(press(mut again, .Words, 5000)) == "e/t0 send queue r1 later"
+}
+
+test "a new thread: a project by looking, then words, then Send" {
+    let s = acting(1)
+    let out: Vec<Effect> = []
+    s.step(.NewThread, 1000, mut out)
+    assert s.sheet.is_none() && s.notice is .Settled { good: false, .. }
+    s.step(core_says(.Projects { env: "e", first: true, last: true, items: [Project { id: "p1", title: "One" }, Project { id: "p2", title: "Two" }] }), 1000, mut out)
+    s.step(.NewThread, 2000, mut out)
+    s.step(.TalkDown { aim: .Reader }, 3000, mut out)
+    assert s.live().is_none()
+    let _ = press(mut s, .Choice { index: 1 }, 3000)
+    let _ = dictate(mut s, .Reader, "build it", 4000, mut out)
+    // Kept, found again under its project, and added to.
+    s.step(.Back, 7000, mut out)
+    let .Some(r) = State.restore(s.save(), "run", [], 0) else { assert false; return }
+    assert r.drafts.len() == 1 && r.drafts[0].project == "p2"
+    s.step(.NewThread, 8000, mut out)
+    let _ = press(mut s, .Choice { index: 1 }, 9000)
+    let _ = dictate(mut s, .Words, "now", 10_000, mut out)
+    assert sends(out) == 0
+    // Looking at a card means that thread, not this.
+    assert did(press(mut s, .Slot { index: 0 }, 13_000)) == "" && s.notice is .Elsewhere
+    assert did(press(mut s, .Words, 14_000)) == "e/ launch p2 build it now"
+}
+
+/// A launch that T3 has just stored, at time 10 000. Its thread is not in the list yet.
+priv fn launched() -> State {
+    let s = acting(1)
+    let out: Vec<Effect> = []
+    s.step(core_says(.Projects { env: "e", first: true, last: true, items: [Project { id: "p1", title: "One" }] }), 1000, mut out)
+    s.step(.NewThread, 2000, mut out)
+    let _ = press(mut s, .Choice { index: 0 }, 3000)
+    let _ = dictate(mut s, .Reader, "build it", 4000, mut out)
+    let _ = press(mut s, .Words, 9000)
+    let u = s.utterances[0].id.clone()
+    s.step(core_says(.Ack { u, state: .Recorded, reason: "", text: "", thread: "new" }), 10_000, mut out)
+    s
+}
+
+test "a new thread joins the open group, and starts only where the group has threads" {
+    let s = acting(0)
+    let out: Vec<Effect> = []
+    let all = [Project { id: "p$i", title: "Project p$i" } for i in 1..4]
+    s.step(core_says(.Projects { env: "e", first: true, last: true, items: all.clone() }), 1000, mut out)
+    s.step(live([ThreadRow { project: "p2", ..in_group("a", "01", "g") }, ThreadRow { project: "p1", ..in_group("b", "02", "") }]), 1000, mut out)
+    s.arrange_all()
+    s.step(.NewThread, 2000, mut out)
+    assert s.offers().len() == 3
+    s.step(.Back, 2500, mut out)
+    let _ = press(mut s, .Slot { index: 0 }, 3000)
+    assert s.nav.group == .Some("g") && s.can_start()
+    s.step(.NewThread, 4000, mut out)
+    assert s.offers().len() == 1 && s.offers()[0].label == "Project p2"
+    let _ = press(mut s, .Choice { index: 0 }, 5000)
+    let _ = dictate(mut s, .Reader, "build it", 6000, mut out)
+    // Kept over a restart and a new name; it goes by the newest.
+    let .Some(r) = State.restore(s.save(), "run2", [], 0) else { assert false; return }
+    assert r.drafts.len() + r.utterances.len() == 1
+    s.step(one(ThreadRow { project: "p2", updated_ms: 99, ..in_group("a", "01", "g") }), 9000, mut out)
+    assert did(press(mut s, .Words, 10_000)) == "e/ launch p2 into g=Name of g build it"
+    // A group whose projects are not here offers nothing, and says so.
+    s.step(core_says(.Projects { env: "e", first: true, last: true, items: [all[0].clone()] }), 11_000, mut out)
+    assert !s.can_start()
+    s.step(.NewThread, 12_000, mut out)
+    assert s.sheet.is_none() && s.notice is .Settled { good: false, .. }
+}
+
+test "a thread started here opens when its card is there, once" {
+    let s = launched()
+    let u = s.utterances[0].id.clone()
+    let out: Vec<Effect> = []
+    s.step(.Tick, 10_100, mut out)
+    assert s.open.is_none()
+    s.step(one(row("new", 1000)), 10_200, mut out)
+    s.step(.Tick, 10_300, mut out)
+    assert s.open == .Some(key("new")) && out.any({ e => e is .Core { command: .Open { .. } } })
+    // Closed by the person, it stays closed.
+    s.step(.Back, 11_000, mut out)
+    s.step(core_says(.Ack { u, state: .Delivered, reason: "", text: "", thread: "new" }), 11_100, mut out)
+    s.step(.Tick, 11_200, mut out)
+    assert s.open.is_none()
+}
+
+test "a thread started here never takes the centre from something else, nor opens late" {
+    let s = launched()
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Slot { index: 0 } }, 10_100, mut out)
+    s.step(one(row("new", 1000)), 10_200, mut out)
+    s.step(.Tick, 10_300, mut out)
+    s.step(.Back, 10_900, mut out)
+    s.step(.Tick, 11_000, mut out)
+    assert s.open.is_none()
+    let late = launched()
+    late.step(.Tick, 10_000 + STARTED_MS, mut out)
+    late.step(one(row("new", 1000)), 10_100 + STARTED_MS, mut out)
+    late.step(.Tick, 10_200 + STARTED_MS, mut out)
+    assert late.open.is_none()
+}
+
+test "an addition that comes to nothing leaves the words as they were" {
+    let s = acting(2)
+    let out: Vec<Effect> = []
+    let _ = dictate(mut s, .Slot { index: 0 }, "one", 1000, mut out)
+    let _ = dictate(mut s, .Words, " ", 4000, mut out)
+    assert s.live() is .Some(u) && u.text == "one" && (u.phase is .Review) && u.target == .Some(key("t0"))
+    s.step(.TalkDown { aim: .Words }, 8000, mut out)
+    s.step(.Cancel, 8500, mut out)
+    assert s.live() is .Some(v) && v.text == "one" && s.drafts.is_empty()
+}
+
+test "what may not be written to says why" {
+    let k = key("t0")
+    let s = acting(1)
+    assert s.barred(k).is_none()
+    s.reach = .These { ids: ["t9"] }
+    assert s.barred(k) == .Some(.NotThis)
+    s.reach = .These { ids: ["new"] }
+    assert s.barred(k) == .Some(.NotThis) && s.barred(key("")).is_none()
+    s.reach = .All
+    s.envs[0].scopes = ["orchestration:read"]
+    assert s.barred(k) == .Some(.Scope)
+    s.writes = false
+    assert s.barred(k) == .Some(.ReadOnly)
+    // Then there is nothing to press, whatever a request says.
+    let r = reading([approval("a", "d1")], "r1")
+    r.writes = false
+    assert r.actions(k).is_empty()
+    let _ = press(mut r, .Reader, 2000)
+    assert r.sheet.is_none() && r.notice is .NotAllowed { why: .ReadOnly }
+}
+
+test "without speech a grip says so and opens nothing" {
+    let s = acting(1)
+    let out: Vec<Effect> = []
+    s.step(.Voice { voice: .Missing { why: "not installed" } }, 0, mut out)
+    s.step(.TalkDown { aim: .Slot { index: 0 } }, 1000, mut out)
+    assert s.live().is_none() && s.notice is .VoiceFailed { .. } && !out.any({ e => e is .MicStart { .. } })
+}
+
+// Generated sequences: requests come, change and go at any moment, and so do runs. The checker knows what was on show when
+// the trigger went down.
+
+priv struct Shown { ask: str, digest: str, option: str, run: str, at_ms: i64 }
+
+priv fn draw_ask(mut t: std.Tape) -> Ask {
+    let id = "a${t.pick(3)}"
+    let digest = "d${t.pick(3)}"
+    if t.bool() { return approval(id, "$digest!") }
+    Ask { id, digest, ..form_ask([Question { id: "x", text: "?", options: [choice("a"), choice("b")], custom: true, required: true }]) }
+}
+
+test "no answer or stop ever reaches what the wearer did not have in front of them" {
+    let sent: u64 = 0
+    let stopped: u64 = 0
+    let spoken: u64 = 0
+    for seed in 0..900 {
+        let t = std.tape.fresh(seed)
+        let s = reading([draw_ask(mut t)], "r0")
+        let now: i64 = 2000
+        let held_down: Option<Shown> = .None
+        for _ in 0..200 {
+            now += match t.pick(5) { 0 => 0, 1 => 40, 2 => 250, 3 => 600, _ => 700 }
+            let ev: Event = match t.pick(17) {
+                0 | 1 | 2 => .Select { aim: .Reader },
+                3 | 4 | 5 => .Select { aim: .Choice { index: t.pick(4) } },
+                6 | 7 | 8 => .Select { aim: .Bar },
+                9 => .SelectUp,
+                10 => asked([draw_ask(mut t)]),
+                11 => one(ThreadRow { run: if t.bool() { "r${t.pick(3)}" } else { "" }, ..row("t0", 5) }),
+                12 => .SheetExtent { max: if t.bool() { 0.0 } else { 50.0 } },
+                13 => .Scroll { by: -100.0 },
+                14 => match t.pick(4) { 0 => .Back, 1 => .Cancel, 2 => down(), _ => .Next },
+                15 => if s.live() is .Some(u) { if u.phase is .Recording { .TalkUp } else { .Heard { utterance_id: u.id.clone(), text: "word" } } } else { .TalkDown { aim: .Reader } },
+                _ => .Tick,
+            }
+            let is_up = ev is .SelectUp
+            let is_bar = ev is .Select { aim: .Bar }
+            if s.core != .Ready { let _ = connect(mut s, "c$now", now); let o: Vec<Effect> = []; s.step(live([row("t0", 5)]), now, mut o); s.step(core_says(.View { thread: key("t0"), state: .Live, has_older: false, text: "" }), now, mut o) }
+            if is_bar { if s.sheet is .Some(sheet) {
+                held_down = match sheet.page {
+                    .Ask { form } => .Some(Shown { ask: form.ask.id.clone(), digest: form.ask.digest.clone(), option: form.option.clone(), run: "", at_ms: now }),
+                    .Stop { run } => .Some(Shown { ask: "", digest: "", option: "", run: run.clone(), at_ms: now }),
+                    _ => .None,
+                }
+            } else { held_down = .None } }
+            let held_asks = s.asks_of(key("t0"))
+            let run = s.run_of(key("t0"))
+            let out: Vec<Effect> = []
+            s.step(move ev, now, mut out)
+            for e in out { if e is .Core { command: .Do { thread, op, .. } } {
+                must(thread == key("t0"), "another thread")
+                let .Some(d) = held_down else { must(false, "sent without a press on the bar"); return }
+                match op {
+                    .Answer { ask, digest, option, answers, .. } => {
+                        must(ask == d.ask && digest == d.digest && option == d.option, "not the request that was pressed")
+                        must(held_asks.any({ a => a.id == ask && a.digest == digest }), "a request that is gone")
+                        must(!option.is_empty() || !answers.is_empty(), "an empty answer")
+                        if !option.is_empty() { must(now - d.at_ms >= HOLD_MS, "an approval without a hold") }
+                        for a in answers { if a.values.contains("word") { spoken += 1 } }
+                        sent += 1
+                    },
+                    .Stop { run: r } => { must(r == d.run && r == run, "another run"); must(now - d.at_ms >= HOLD_MS, "a stop without a hold"); stopped += 1 },
+                    _ => { must(false, "a message nobody sent") },
+                }
+                // T3 decides at some time.
+                let u = s.utterances[s.utterances.len() - 1].id.clone()
+                let more: Vec<Effect> = []
+                s.step(ack(u, if t.bool() { .Delivered } else { .Refused }), now, mut more)
+                held_down = .None
+            } }
+            if is_up { held_down = .None }
+            for u in s.utterances { must(u.phase is .Recording | .Transcribing | .Behind | .Review | .Unknown, "left hanging") }
+            if s.live() is .Some(u) { if u.phase is .Review { let o: Vec<Effect> = []; s.step(.Cancel, now, mut o) } }
+        }
+    }
+    let _ = dbg("answers $sent, with words $spoken, stops $stopped")
+    assert sent > 200 && stopped > 50 && spoken > 20
+}

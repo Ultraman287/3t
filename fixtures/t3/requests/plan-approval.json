@@ -1,0 +1,217 @@
+{
+ "type": "plan-approval",
+ "about": "A finished plan waits. There is no plan approval request: the answer is a new message.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 162,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "completed",
+    "interactionMode": "plan",
+    "hasActionableProposedPlan": true,
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 163,
+   "event": {
+    "id": "event-163",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "plan.updated",
+    "payload": {
+     "id": "plan-1",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "status": "active",
+     "kind": "proposed_plan",
+     "markdown": "# Fix the stall\n\n1. Raise the batch size\n2. Add a test"
+    }
+   }
+  },
+  {
+   "kind": "event",
+   "sequence": 164,
+   "event": {
+    "id": "event-164",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-plan",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "completed",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": "2026-12-24T20:00:00.000Z",
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "proposed_plan",
+     "planId": "plan-1",
+     "markdown": "# Fix the stall\n\n1. Raise the batch size\n2. Add a test",
+     "streaming": false
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "plan-approval.leave-plan-mode",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "thread.interaction-mode.set",
+    "commandId": "xr-plan-approval.leave-plan-mode",
+    "threadId": "thread-1",
+    "interactionMode": "default"
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "plan-approval.implement",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-plan-approval.implement",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-plan-approval.implement",
+    "attachments": [],
+    "text": "Implement the plan.",
+    "sourcePlanRef": {
+     "threadId": "thread-1",
+     "planId": "plan-1"
+    },
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "plan-approval.revise",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-plan-approval.revise",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-plan-approval.revise",
+    "attachments": [],
+    "text": "Skip step 2 and measure first.",
+    "deliveryIntent": "auto",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "implemented": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 165,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "hasActionableProposedPlan": false,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ],
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 166,
+     "event": {
+      "id": "event-166",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "plan.updated",
+      "payload": {
+       "id": "plan-1",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "status": "completed",
+       "kind": "proposed_plan",
+       "markdown": "# Fix the stall\n\n1. Raise the batch size\n2. Add a test"
+      }
+     }
+    }
+   ]
+  },
+  "superseded": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 167,
+     "event": {
+      "id": "event-167",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "plan.updated",
+      "payload": {
+       "id": "plan-1",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "status": "superseded",
+       "kind": "proposed_plan",
+       "markdown": "# Fix the stall\n\n1. Raise the batch size\n2. Add a test"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-plan-approval.implement",
+    "commandType": "message.dispatch",
+    "message": "Proposed plan plan-1 is not active."
+   }
+  }
+ ]
+}

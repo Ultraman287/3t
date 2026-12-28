@@ -1,0 +1,275 @@
+/// The cued trial: a dot says where to look, the person presses, and the answer is known.
+/// `Judge` measures one cue. `Trial` runs a session; live use, replay and the synthetic eye all share `Judge`.
+namespace threet.targeting
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Dot somewhere in the inner part of the card.
+    Plain,
+    /// Dot 0.7 degrees inside the edge that faces the nearest other card.
+    Edge,
+    /// A second dot lights on another card: the person looks at it as they press. The first card is meant.
+    LookAway,
+    /// Dot at the centre, on no card: a press must not name a card.
+    Nothing,
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Plain => "plain", .Edge => "edge", .LookAway => "away", .Nothing => "nothing" }
+}
+
+pub fn Kind.from_name(s: str) -> Option<Kind> {
+    if s == "plain" { return .Some(.Plain) }
+    if s == "edge" { return .Some(.Edge) }
+    if s == "away" { return .Some(.LookAway) }
+    if s == "nothing" { return .Some(.Nothing) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cue { slot: i32, kind: Kind, dot: Deg, away: i32, away_dot: Deg }
+
+@derive(Copy, Eq, Show)
+pub struct Record {
+    index: u32
+    cue: Cue
+    cue_ns: i64
+    /// Start of the first highlight of the cued card that lasted 200 ms or until the press; 0 if there was none.
+    stable_ns: i64
+    /// Times another card was highlighted for 100 ms or more before the press.
+    wrong_shown: u32
+    /// Changes of the highlight from the cue to the press. One is perfect; more is flicker.
+    changes: u32
+    /// When the second dot lit, 0 if it did not.
+    away_ns: i64
+    /// 0 if the trial timed out.
+    press_ns: i64
+    shown_at_press: i32
+    /// The card named by the lock, NO_SLOT if it asked.
+    locked: i32
+    /// The reason it asked, `.None` if it named a card.
+    why: Option<Why>
+    confidence: f32
+    source: Source
+    /// Where the lock saw the gaze.
+    at: Deg
+}
+
+/// The lock named a card that was not the cued one. This is the number that must reach zero.
+pub fn Record.wrong(r: Record) -> bool { r.locked != NO_SLOT && r.locked != r.cue.slot }
+pub fn Record.asked(r: Record) -> bool { r.press_ns != 0 && r.why is .Some(_) }
+/// The second dot was lit so long before the press that the press may really mean the second card.
+pub fn Record.late(r: Record) -> bool { r.away_ns != 0 && r.press_ns - r.away_ns > ms(450.0) }
+
+@derive(Copy)
+pub struct Judge { priv r: Record, priv run_ns: i64, priv wrong_ns: i64, priv wrong_slot: i32, priv shown: i32 }
+
+pub fn Judge.new(index: u32, cue: Cue, cue_ns: i64) -> Judge {
+    Judge {
+        r: Record {
+            index: index, cue: cue, cue_ns: cue_ns, stable_ns: 0, wrong_shown: 0, changes: 0, away_ns: 0, press_ns: 0,
+            shown_at_press: NO_SLOT, locked: NO_SLOT, why: .None, confidence: 0.0, source: .Gaze, at: Deg { x: 0.0, y: 0.0 },
+        },
+        run_ns: 0, wrong_ns: 0, wrong_slot: NO_SLOT, shown: -2,
+    }
+}
+
+pub fn Judge.away(mut j: Judge, now_ns: i64) { j.r.away_ns = now_ns }
+
+/// How long the cued card has been highlighted without a break.
+pub fn Judge.steady_ms(j: Judge, now_ns: i64) -> f32 { if j.run_ns == 0 { 0.0 } else { age_ms(now_ns, j.run_ns) } }
+
+/// Feed every frame up to and including the press.
+pub fn Judge.see(mut j: Judge, now_ns: i64, h: Highlight) {
+    if h.slot != j.shown {
+        if j.shown != -2 { j.r.changes += 1 }
+        j.shown = h.slot
+    }
+    if h.slot == j.r.cue.slot {
+        if j.run_ns == 0 { j.run_ns = now_ns }
+        if j.r.stable_ns == 0 && now_ns - j.run_ns >= ms(200.0) { j.r.stable_ns = j.run_ns }
+    } else { j.run_ns = 0 }
+    if h.slot == NO_SLOT || h.slot == j.r.cue.slot { j.wrong_slot = NO_SLOT; return }
+    if h.slot != j.wrong_slot { j.wrong_slot = h.slot; j.wrong_ns = now_ns }
+    if j.wrong_ns != 0 && now_ns - j.wrong_ns >= ms(100.0) {
+        j.r.wrong_shown += 1
+        j.wrong_ns = 0
+    }
+}
+
+pub fn Judge.press(mut j: Judge, now_ns: i64, h: Highlight, lock: Lock) -> Record {
+    if j.r.stable_ns == 0 { j.r.stable_ns = j.run_ns }
+    j.r.press_ns = now_ns
+    j.r.shown_at_press = h.slot
+    j.r.source = h.source
+    match lock {
+        .Target { slot, confidence, source, at } => {
+            j.r.locked = slot
+            j.r.confidence = confidence
+            j.r.source = source
+            j.r.at = at
+        },
+        .Ask { why, .. } => { j.r.why = .Some(why) },
+    }
+    j.r
+}
+
+/// Every card gets each kind once per block (plus two centre cues), shuffled, never the same card twice running.
+pub fn plan(seed: u64, regions: [Region], blocks: u32) -> Vec<Cue> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<Cue> = []
+    let cards: Vec<Region> = [r for r in regions if r.slot != READER_SLOT]
+    if cards.len() < 2 { return out }
+    for b in 0..blocks {
+        let block: Vec<Cue> = []
+        for i in 0..cards.len() {
+            let c = cards[i]
+            // The away card also cycles, so no pair is favoured.
+            let other = cards[(i + 1 + (b.to_u64() + i) % (cards.len() - 1)) % cards.len()]
+            let there = inner_dot(mut rng, other.rect)
+            block.push(Cue { slot: c.slot, kind: .Plain, dot: inner_dot(mut rng, c.rect), away: NO_SLOT, away_dot: there })
+            block.push(Cue { slot: c.slot, kind: .Edge, dot: edge_dot(mut rng, cards, i), away: NO_SLOT, away_dot: there })
+            block.push(Cue { slot: c.slot, kind: .LookAway, dot: inner_dot(mut rng, c.rect), away: other.slot, away_dot: there })
+        }
+        for _ in 0..2 {
+            let o = Deg { x: 0.0, y: 0.0 }
+            block.push(Cue { slot: NO_SLOT, kind: .Nothing, dot: o, away: NO_SLOT, away_dot: o })
+        }
+        let last = if out.len() > 0 { out[out.len() - 1].slot } else { -2 }
+        for _ in 0..200 {
+            rng.shuffle(mut block)
+            if !repeats(block, last) { break }
+        }
+        for c in block { out.push(c) }
+    }
+    out
+}
+
+fn repeats(block: [Cue], last: i32) -> bool {
+    let prev = last
+    for c in block { if c.slot == prev { return true }; prev = c.slot }
+    false
+}
+
+fn inner_dot(mut rng: std.rand.Rng, r: Rect) -> Deg {
+    let u = rng.range_f32(0.15, 0.85)
+    let v = rng.range_f32(0.15, 0.85)
+    Deg { x: r.x0 + (r.x1 - r.x0) * u, y: r.y0 + (r.y1 - r.y0) * v }
+}
+
+fn edge_dot(mut rng: std.rand.Rng, cards: [Region], i: u64) -> Deg {
+    let r = cards[i].rect
+    let c = Deg { x: (r.x0 + r.x1) * 0.5, y: (r.y0 + r.y1) * 0.5 }
+    let near = c
+    let best = FAR
+    // Two neighbours can be equally near (the middle card): start from a random one so both edges get used.
+    let from = rng.below(cards.len())
+    for k in 0..cards.len() {
+        let o = cards[(from + k) % cards.len()]
+        if o.slot == cards[i].slot { continue }
+        let d = o.rect.outside(c)
+        if d < best - 0.01 { best = d; near = Deg { x: (o.rect.x0 + o.rect.x1) * 0.5, y: (o.rect.y0 + o.rect.y1) * 0.5 } }
+    }
+    let p = inner_dot(mut rng, r)
+    if (near.y - c.y).abs() > (near.x - c.x).abs() {
+        Deg { x: p.x, y: if near.y > c.y { r.y1 - 0.7 } else { r.y0 + 0.7 } }
+    } else {
+        Deg { x: if near.x > c.x { r.x1 - 0.7 } else { r.x0 + 0.7 }, y: p.y }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Show the centre dot.
+    Rest,
+    /// Show the cue dot on its card. Say: look at the dot and press SELECT.
+    Cued,
+    /// Show the second dot as well. Say: look at the second dot while you press.
+    Away,
+    /// All cues done.
+    Finished,
+}
+
+/// A live session. Each frame: engine.step, then `trial.step`; draw what `phase` and `cue` say.
+/// Do not call `engine.confirm` during a session: a replay would not know about it.
+/// Do not show which card is highlighted if the aim is to measure the eye alone.
+pub struct Trial {
+    pub phase: Phase
+    pub cues: Vec<Cue>
+    pub next: u64
+    priv judge: Judge
+    priv until_ns: i64
+    priv cue_ns: i64
+    priv rng: std.rand.Rng
+}
+
+const NOTHING: Cue = Cue { slot: NO_SLOT, kind: .Nothing, dot: Deg { x: 0.0, y: 0.0 }, away: NO_SLOT, away_dot: Deg { x: 0.0, y: 0.0 } }
+
+pub fn Trial.new(seed: u64, regions: [Region], blocks: u32) -> Trial {
+    let cues = plan(seed, regions, blocks)
+    Trial { phase: .Rest, cues: move cues, next: 0, judge: Judge.new(0, NOTHING, 0), until_ns: 0, cue_ns: 0, rng: std.rand.seeded(seed.wrapping_add(77)) }
+}
+
+pub fn Trial.cue(t: Trial) -> Cue { if t.next < t.cues.len() { t.cues[t.next] } else { NOTHING } }
+
+/// `lock` is the engine's answer in the frame SELECT went down, else `.None`. Returns the finished trial.
+pub fn Trial.step(mut t: Trial, now_ns: i64, h: Highlight, lock: Option<Lock>) -> Option<Record> {
+    match t.phase {
+        .Finished => .None,
+        .Rest => {
+            if t.next >= t.cues.len() { t.phase = .Finished; return .None }
+            // The wait varies so that the cue cannot be anticipated.
+            if t.until_ns == 0 { t.until_ns = now_ns + ms(t.rng.range_f32(700.0, 1200.0)) }
+            if now_ns >= t.until_ns {
+                t.judge = Judge.new(t.next.to_u32(), t.cues[t.next], now_ns)
+                t.cue_ns = now_ns
+                t.phase = .Cued
+            }
+            .None
+        },
+        .Cued | .Away => {
+            t.judge.see(now_ns, h)
+            if lock is .Some(l) { return .Some(t.finish(now_ns, h, l)) }
+            if age_ms(now_ns, t.cue_ns) > 6000.0 {
+                let r = t.judge.r
+                t.advance()
+                return .Some(r)
+            }
+            if t.phase == .Cued && t.cues[t.next].kind == .LookAway {
+                if t.judge.steady_ms(now_ns) > 350.0 || age_ms(now_ns, t.cue_ns) > 1500.0 {
+                    t.judge.away(now_ns)
+                    t.phase = .Away
+                }
+            }
+            .None
+        },
+    }
+}
+
+fn Trial.finish(mut t: Trial, now_ns: i64, h: Highlight, l: Lock) -> Record {
+    let r = t.judge.press(now_ns, h, l)
+    t.advance()
+    r
+}
+
+fn Trial.advance(mut t: Trial) { t.next += 1; t.until_ns = 0; t.phase = .Rest }
+
+/// The person's pointing error: the median of gaze minus dot over records whose lock was right.
+/// Assign it to `engine.bias` (added to the bias used while recording). Needs 8 records.
+pub fn measure_bias(records: [Record]) -> Option<Deg> {
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for r in records {
+        if r.source == .Gaze && r.locked == r.cue.slot && r.locked != NO_SLOT && r.cue.kind != .LookAway {
+            xs.push(r.at.x - r.cue.dot.x)
+            ys.push(r.at.y - r.cue.dot.y)
+        }
+    }
+    if xs.len() < 8 { return .None }
+    .Some(Deg { x: median(mut xs), y: median(mut ys) })
+}
+
+pub fn median(mut xs: Vec<f32>) -> f32 requires xs.len() > 0 {
+    xs.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    xs[xs.len() / 2]
+}

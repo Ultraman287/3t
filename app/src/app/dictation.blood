@@ -1,0 +1,133 @@
+/// One microphone, many utterances: starts, stops and drops recordings for the model, and hands finished ones
+/// to the voice thread. Everything here returns at once.
+namespace threet.app
+
+@derive(Copy, Eq)
+priv enum Stage { Recording, Finishing, Dropped }
+
+priv struct Take { id: str, wav: str, stage: Stage }
+
+pub struct Dictation {
+    priv cfg: threet.voice_hex.Config
+    /// In the recorder.
+    priv now: Option<Take>
+    /// Waits for the recorder to finish writing the one before.
+    priv next: Option<Take>
+    priv takes: u64
+    /// Never opens the microphone: every recording "says" this instead.
+    priv script: Option<str>
+    priv script_at_ns: i64
+}
+
+/// A scripted transcript arrives this long after TALK is released, as a real one does.
+priv const SCRIPT_NS: i64 = 500_000_000
+
+pub fn Dictation.new(move cfg: threet.voice_hex.Config, script: Option<str>) -> Dictation {
+    Dictation { cfg: move cfg, now: .None, next: .None, takes: 0, script: script.clone(), script_at_ns: 0 }
+}
+
+priv fn failed(id: str, why: str) -> threet.model.Event { .VoiceFailed { utterance_id: id.clone(), reason: why.clone() } }
+
+/// Negative while a recording waits for its first sound.
+pub fn Dictation.level(d: Dictation) -> f32 needs { threet.tx.Raw } {
+    let recording = if d.now is .Some(t) { t.stage == .Recording } else { false }
+    if d.next.is_some() { -1.0 } else if !recording { 0.0 } else if d.script.is_some() { 0.5 } else { threet.tx.mic_level() }
+}
+
+pub fn Dictation.start(mut d: Dictation, id: str, mut out: Vec<threet.model.Event>) needs { threet.tx.Raw } {
+    let take = Take { id: id.clone(), wav: d.cfg.wav_path(d.takes), stage: .Recording }
+    d.takes += 1
+    if d.now.is_some() { d.next = .Some(move take) } else { d.begin(move take, mut out) }
+}
+
+priv fn Dictation.begin(mut d: Dictation, move take: Take, mut out: Vec<threet.model.Event>) needs { threet.tx.Raw } {
+    if d.script.is_none() && !threet.tx.mic_start(take.wav) {
+        out.push(failed(take.id, "The microphone did not start"))
+        return
+    }
+    d.now = .Some(move take)
+}
+
+priv fn is_take(t: Option<Take>, id: str) -> bool { if t is .Some(x) { x.id == id } else { false } }
+
+/// Ends the recording. The answer comes later, as Heard or VoiceFailed.
+pub fn Dictation.stop(mut d: Dictation, id: str, now_ns: i64, mut out: Vec<threet.model.Event>) needs { threet.tx.Raw } {
+    if is_take(d.next, id) {
+        d.next = .None
+        out.push(failed(id, "The microphone was still busy"))
+    } else if is_take(d.now, id) {
+        d.end(.Finishing, now_ns)
+    } else { out.push(failed(id, "The recording was lost")) }
+}
+
+/// Ends the recording, or its transcription, and forgets it.
+pub fn Dictation.drop(mut d: Dictation, id: str, now_ns: i64, speak: std.sync.Channel<threet.voice_hex.Command>) needs { threet.tx.Raw } {
+    if is_take(d.next, id) { d.next = .None }
+    else if is_take(d.now, id) { d.end(.Dropped, now_ns) }
+    else { let _ = speak.try_send(.Cancel { utterance_id: id.clone() }) }
+}
+
+priv fn Dictation.end(mut d: Dictation, stage: Stage, now_ns: i64) needs { threet.tx.Raw } {
+    let .Some(t) = d.now.clone() else { return }
+    if t.stage == .Recording {
+        d.script_at_ns = now_ns + SCRIPT_NS
+        // A refusal shows up as Failed in `poll`.
+        if d.script.is_none() { let _ = threet.tx.mic_stop() }
+    }
+    d.now = .Some(Take { stage, ..t })
+}
+
+/// Once per frame.
+pub fn Dictation.poll(mut d: Dictation, now_ns: i64, speak: std.sync.Channel<threet.voice_hex.Command>, mut out: Vec<threet.model.Event>)
+    needs { threet.tx.Raw, std.sys.Fs } {
+    if d.now.clone() is .Some(t) {
+        let done = false
+        if d.script is .Some(words) {
+            if t.stage != .Recording && now_ns >= d.script_at_ns {
+                if t.stage == .Finishing { out.push(.Heard { utterance_id: t.id.clone(), text: words.clone() }) }
+                done = true
+            }
+        // A recorder that ended at its own limit waits for the model to end the recording too: earlier, its words would be nobody's.
+        } else if t.stage != .Recording || threet.tx.mic_ready() != .Complete {
+            match threet.tx.mic_ready() {
+                .NotYet => {},
+                .Complete => {
+                    if t.stage == .Dropped { try { std.sys.Fs.remove(t.wav)? } catch { std.sys.IoError { .. } => {} } }
+                    else if speak.try_send(.Transcribe { utterance_id: t.id.clone(), wav: t.wav.clone() }) is .Err(_) { out.push(failed(t.id, "Dictation is not running")) }
+                    done = true
+                },
+                .Failed => {
+                    if t.stage != .Dropped { out.push(failed(t.id, "No sound came from the microphone. Check that the headset lets apps use it")) }
+                    done = true
+                },
+                .Silent => {
+                    if t.stage != .Dropped { out.push(failed(t.id, "The microphone is silent. Is it muted?")) }
+                    done = true
+                },
+            }
+        }
+        if done { d.now = .None }
+    }
+    if d.now.is_none() && d.next.clone() is .Some(n) {
+        d.next = .None
+        d.begin(n, mut out)
+    }
+}
+
+/// What the voice thread said, as an event for the model.
+pub fn from_voice(move e: threet.voice_hex.Event) -> Option<threet.model.Event> {
+    match move e {
+        .Starting => .Some(.Voice { voice: .Starting }),
+        .Ready { .. } => .Some(.Voice { voice: .Ready }),
+        .Missing { why } => .Some(.Voice { voice: .Missing { why } }),
+        .Transcript { utterance_id, text, .. } => .Some(.Heard { utterance_id, text }),
+        .Failed { utterance_id, reason } => match reason {
+            .Cancelled => .None,
+            // An empty transcript: the model says that it heard nothing.
+            .NoSpeech => .Some(.Heard { utterance_id, text: "" }),
+            .TimedOut => .Some(failed(utterance_id, "It took too long")),
+            .Unavailable => .Some(failed(utterance_id, "Dictation is not ready")),
+            .BadRecording => .Some(failed(utterance_id, "The recording was damaged")),
+        },
+    }
+}

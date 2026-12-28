@@ -1,0 +1,769 @@
+/// The interface: State and look in, panels out. One call per frame.
+///
+///     let u = threet.ui.Ui.new()?
+///     each frame:  u.show(state, look, now_ms)            // or u.show_trial(...)
+///                  if u.take_extent() is .Some(max) { state.step(.ReaderExtent { max }, ...) }
+///                  if u.take_sheet_extent() is .Some(max) { state.step(.SheetExtent { max }, ...) }
+///
+/// The interface also owns what is only on show here: the pairing keys. The app aims with `regions`, and offers every
+/// SELECT to `press`, BACK to `back` and CANCEL to `leave` before the model sees them.
+///
+/// A panel is drawn only when its content changes; looking around only moves panels that were drawn at start.
+namespace threet.ui
+
+pub const NO_SLOT: i32 = -1
+
+/// Everything that may change on any frame without a drawing.
+@derive(Copy)
+pub struct Look {
+    /// The card looked at, the reader's slot for the whole centre, a key, or NO_SLOT.
+    highlight: i32 = NO_SLOT
+    /// Where in the centre: the middle of the look, in degrees. Tells its rows and keys apart.
+    point: Option<(f32, f32)> = .None
+    /// While the app asks who words are for: the likeliest cards, or NO_SLOT.
+    maybe_a: i32 = NO_SLOT
+    maybe_b: i32 = NO_SLOT
+    /// The head's direction, in degrees, while the head points. Shown as a small dot.
+    head: Option<(f32, f32)> = .None
+    /// 0 to 1; negative while the microphone gives no sound yet.
+    mic_level: f32 = 0.0
+    /// Where on the centre panel the person points, in its pixels, while a press there would mean something.
+    at: Option<(f32, f32)> = .None
+    /// 0 to 1; negative when unknown.
+    battery: f32 = -1.0
+    /// How much of a hold on the bar is done, 0 to 1.
+    held: f32 = 0.0
+}
+
+/// The two marks of a cued trial, as azimuth and elevation in degrees.
+@derive(Copy)
+pub struct TrialMarks { dot: Option<(f32, f32)>, ring: Option<(f32, f32)> }
+
+/// A panel and what it shows, so that the same thing is never drawn or placed twice.
+pub struct Slate {
+    panel: threet.tx.Panel
+    order: i32
+    /// 0: nothing drawn yet.
+    drawn: u64
+    /// 0: hidden.
+    placed: u64
+}
+
+pub fn Slate.new(w: i32, h: i32, order: i32) -> Slate needs { threet.tx.Raw } fails { threet.tx.Error } {
+    Slate { panel: threet.tx.Panel.create(w, h)?, order, drawn: 0, placed: 0 }
+}
+
+pub fn Slate.mark(w: i32, h: i32, order: i32) -> Slate needs { threet.tx.Raw } fails { threet.tx.Error } {
+    Slate { panel: threet.tx.Panel.mark(w, h)?, order, drawn: 0, placed: 0 }
+}
+
+/// True when `key` is new and a drawing list is open: draw, then call `finish`.
+pub fn Slate.start(mut s: Slate, key: u64, clear: u32) -> bool needs { threet.tx.Raw } {
+    if s.drawn == key || !s.panel.begin(clear) { return false }
+    s.drawn = key
+    true
+}
+
+pub fn Slate.finish(s: Slate) needs { threet.tx.Raw } { s.panel.end() }
+
+/// `key` names the position; the same key does nothing. Never 0.
+pub fn Slate.at(mut s: Slate, key: u64, a: Area) needs { threet.tx.Raw } {
+    if s.placed == key { return }
+    s.placed = key
+    let pl = a.place()
+    s.panel.place(pl.pose, pl.w_m, pl.h_m, s.order)
+}
+
+pub fn Slate.hide(mut s: Slate) needs { threet.tx.Raw } {
+    if s.placed == 0 { return }
+    s.placed = 0
+    s.panel.hide()
+}
+
+pub struct Ui {
+    priv cards: Vec<Slate>
+    priv center: Slate
+    priv rail: Slate
+    priv strip: Slate
+    priv outline: Slate
+    priv lock: Slate
+    priv maybe: Vec<Slate>
+    priv voice: Slate
+    priv dot: Slate
+    priv page: Slate
+    priv foot: Slate
+    /// The light on a row and that on a key of the foot. One is on show at most.
+    priv lights: Vec<Slate>
+
+    priv reader: Reader
+    priv reader_rev: u64
+    priv reader_open: bool
+    priv reader_drawn_ms: i64
+    /// The page of cards, made again when the state or the minute changes.
+    priv tiles: Vec<Option<Tile>>
+    priv groups: Vec<Option<GroupTile>>
+    priv tiles_of: u64
+    /// The page or picture that stands in the reader's place.
+    pub viewer: Option<Viewer>
+    /// The page whose link was followed to a site.
+    priv under: Option<Viewer>
+    priv keep: Option<(threet.model.Key, str)>
+    /// How its page is doing: the app keeps this current.
+    pub of_page: PageState
+    priv shots: Vec<Shot>
+    priv shots_of: u64
+    priv shots_rev: u64
+    /// The list, the agents of the open thread, the foot, and what of them is looked at. See overview.blood.
+    priv nav: Overview
+    /// The pairing keys, and whether they are on show. The one place the code exists before it leaves.
+    priv entry: Entry
+    priv typing: bool
+    /// The scanner runs, and since when.
+    priv scanning: bool
+    priv scan_ms: i64
+    /// The pairing whose failure was already explained.
+    priv failed_u: str
+    priv review: ReviewPage
+    priv sheet: SheetText
+    priv sheet_extent: Option<f32>
+    priv strip_h: f32
+    priv extent: f32
+    priv extent_new: bool
+    /// No card drawing starts after this time.
+    priv until: u64
+    /// Drawings started since the beginning, for tests and logs.
+    pub drawings: u64
+}
+
+/// How far the outline's panel reaches beyond the card, in degrees.
+priv const RIM: f32 = 1.0
+
+/// Creates every panel and draws the ones that never change.
+pub fn Ui.new() -> Ui needs { threet.tx.Raw } fails { threet.tx.Error } {
+    let cards: Vec<Slate> = []
+    for _ in 0..SLOTS { cards.push(Slate.new(510, 390, 1)?) }
+    let u = Ui {
+        cards: move cards
+        center: Slate.new(1020, 1080, 1)?
+        rail: Slate.new(1020, 60, 1)?
+        strip: Slate.new(1020, 840, 4)?
+        outline: Slate.mark(570, 390, 2)?
+        lock: Slate.mark(570, 390, 3)?
+        maybe: [Slate.mark(570, 390, 3)?, Slate.mark(570, 390, 3)?]
+        voice: Slate.mark(96, 96, 5)?
+        dot: Slate.mark(48, 48, 6)?
+        page: Slate { panel: threet.tx.Panel.tall(PAGE_W.to_i32(), PAGE_H.to_i32(), PAGE_TALL)?, order: 2, drawn: 0, placed: 0 }
+        foot: Slate.new(1020, 150, 1)?
+        lights: [Slate.mark(1020, 141, 2)?, Slate.mark(330, 150, 2)?]
+        reader: Reader.new()
+        reader_rev: 0
+        reader_open: false
+        reader_drawn_ms: 0
+        tiles: []
+        groups: []
+        tiles_of: 0
+        viewer: .None
+        under: .None
+        keep: .None
+        of_page: PageState {}
+        shots: []
+        shots_of: 0
+        shots_rev: 0
+        nav: Overview.new()
+        entry: Entry.new()
+        typing: false
+        scanning: false
+        scan_ms: 0
+        failed_u: ""
+        review: ReviewPage {}
+        sheet: SheetText {}
+        sheet_extent: .None
+        strip_h: 0.0
+        extent: 0.0
+        extent_new: false
+        until: 0
+        drawings: 0
+    }
+    warm()
+    draw_marks(mut u)
+    u
+}
+
+/// Loads every font at every size and weight in use, so that the first card does not pay for it in a frame.
+/// The raster has two weights. CJK and emoji come from other fonts; only text that people write needs them.
+/// Every further script is another open file, and Cairo keeps 10: more here makes frames slower, not faster.
+priv fn warm() needs { threet.tx.Raw } {
+    let plain = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 .,:;!?'()[]{}/+-_=<>\"%$#@&* \u{2713}\u{00D7}\u{2022}\u{2026}\u{2019}\u{2014}\u{2192}"
+    let wide = "$plain \u{65E5}\u{672C}\u{8A9E}\u{306E}\u{30C6} \u{1F680}\u{2705}"
+    for size in [20.0f32, 22.0, 25.0, 26.0, 28.0, 30.0] {
+        for weight in [400i32, 600] { let _ = threet.tx.measure(900.0, threet.tx.Type { size, weight }, wide) }
+    }
+    for size in [21.0f32, 23.0, 24.0, 27.0, 29.0, 31.0, 42.0] {
+        for weight in [400i32, 600] { let _ = threet.tx.measure(900.0, threet.tx.Type { size, weight }, plain) }
+    }
+    for size in [21.0f32, 22.0] { let _ = threet.tx.measure(900.0, threet.tx.Type { size, font: .Mono }, wide) }
+}
+
+/// The slot of the frame that says where words go: the locked card's slot on this page, if any.
+priv fn locked_slot(s: threet.model.State) -> Option<u64> {
+    let .Some(u) = s.live() else { return .None }
+    let .Some(id) = u.target else { return .None }
+    s.slot_of(id)
+}
+
+/// Shows the app. `now_ms` is the wall clock the rows' `updated_ms` uses.
+pub fn Ui.show(mut u: Ui, s: threet.model.State, look: Look, now_ms: i64) needs { threet.tx.Raw } {
+    u.until = std.perf.now_ns() + DRAW_NS
+    u.follow_pairing(s)
+    u.follow_viewer(s)
+    u.follow_pictures(s)
+    u.follow_scan(s, now_ms)
+    if u.is_typing(s) { u.show_entry(look, now_ms); return }
+    u.nav.follow(s, now_ms)
+    // First what answers a press, then the reader, then cards: a full page takes a few frames to fill.
+    u.show_strip(s, look.mic_level >= 0.0)
+    let middle = middle_of(s)
+    if !(middle is .Reader) || u.viewer.is_some() { u.reader_open = false }
+    if u.viewer.is_some() { u.show_viewer(s, look.at) } else { u.page.hide() }
+    match middle {
+        .Sheet => if s.sheet is .Some(sheet) { u.show_sheet(s, sheet, look.held) }
+        .Reader => if s.open is .Some(k) { if u.viewer.is_none() { u.show_reader(s, k, look.at, now_ms) } }
+        .Agents | .List | .Files | .Found => u.show_rows(s, middle, look, now_ms)
+        .Diff | .Pull => u.show_review(s, look, now_ms)
+        // The strip speaks alone.
+        .Words => u.center.hide()
+        .Big => if u.strip_h > 0.0 { u.center.hide() } else { u.show_center(center_for(s)) }
+    }
+    u.show_foot(s, look, now_ms)
+    u.make_tiles(s, now_ms)
+    for i in 0..SLOTS { u.show_card(i) }
+    let locked = locked_slot(s)
+    if locked is .Some(i) { u.lock.at(i + 1, slot_area(i).grown(RIM)) } else { u.lock.hide() }
+    let asking = if s.live() is .Some(l) { l.target.is_none() && !(l.goal is .Find | .Field { .. }) } else { false }
+    // 14 layers are all there are, and a page beside two cards in question, a strip and every mark would need one more.
+    if u.viewer.is_some() && asking { u.rail.hide() } else { u.show_rail(s, look, now_ms) }
+    if s.sheet.is_none() { for k in 0..2 { if u.maybe[k].start(1, CLEAR) { frame_with_tag(u.maybe[k].panel, "This one?", 4.0, ACCENT, false); u.maybe[k].finish() } }
+        u.show_maybe(0, if asking { look.maybe_a } else { NO_SLOT })
+        u.show_maybe(1, if asking { look.maybe_b } else { NO_SLOT })
+    } else { u.light_sheet(s, if s.live().is_none() { look.highlight } else { NO_SLOT }) }
+    let lit = look.highlight
+    if lit >= 0 && lit.to_u64() < SLOTS && locked != .Some(lit.to_u64()) && u.is_filled(lit.to_u64()) {
+        u.outline.at(lit.to_u64() + 1, slot_area(lit.to_u64()).grown(RIM))
+    } else if lit == BUTTON_SLOT && has_button(s) && u.strip_h == 0.0 {
+        u.outline.at(100, button_area().grown(RIM))
+    } else { u.outline.hide() }
+    u.show_voice(s, look.mic_level)
+    show_mark(mut u.dot, look.head)
+}
+
+// Pairing
+
+/// The keys are on show: the app must aim at `regions` and nothing else.
+pub fn Ui.is_typing(u: Ui, s: threet.model.State) -> bool { u.typing && !s.is_pairing() }
+
+/// What can be aimed at now. The same rectangles that are drawn.
+pub fn Ui.regions(u: Ui, s: threet.model.State) -> Vec<threet.targeting.Region> {
+    if u.is_typing(s) { return u.entry.regions() }
+    let out = threet.targeting.default_regions(false)
+    if s.sheet.is_some() { out.append_move(sheet_regions(s)); return out }
+    if u.words_top(s) is .Some(top) {
+        // The words cover the whole centre when they are about what stands behind them, else only where they are.
+        if top > 0.0 { out.push(reader_area().part(0.0, 0.0, READER_PX_W, top).target(threet.targeting.READER_SLOT)) }
+        out.push(reader_area().part(0.0, top, READER_PX_W, READER_PX_H - top).target(WORDS_SLOT))
+        return out
+    }
+    match middle_of(s) {
+        m if m.is_plain() => out.push((if u.has_foot(s) { centre_area() } else { reader_area() }).target(threet.targeting.READER_SLOT))
+        _ => if has_button(s) { out.push(button_area().target(BUTTON_SLOT)) }
+    }
+    out
+}
+
+/// Where the words under review begin, in pixels from the top of the centre. None while there are none, or it is not known
+/// whose they are: then a look at the reader may still say so.
+priv fn Ui.words_top(u: Ui, s: threet.model.State) -> Option<f32> {
+    let .Some(l) = s.live() else { return .None }
+    if !(l.phase is .Review) || l.target.is_none() { return .None }
+    let elsewhere = s.open.is_some() && s.open != l.target
+    .Some(if elsewhere { std.num.max(READER_PX_H - u.strip_h - 24.0, 0.0f32) } else { 0.0 })
+}
+
+/// Changes when `regions` does, so that the app need not ask every frame.
+pub fn Ui.regions_key(u: Ui, s: threet.model.State) -> u64 {
+    if u.is_typing(s) { return u.entry.key() | (1u64 << 63) }
+    if s.sheet.is_some() { return sheet_regions_key(s) }
+    if u.words_top(s) is .Some(top) { return 1000 + top.to_i32().to_u64() }
+    if middle_of(s).is_plain() { if u.has_foot(s) { 1 } else { 4 } } else if has_button(s) { 3 } else { 2 }
+}
+
+/// While words wait for an answer the strip stands in the centre alone, and a press is about them.
+priv fn has_button(s: threet.model.State) -> bool { (middle_of(s) is .Big) && !center_for(s).button().is_empty() }
+
+/// SELECT at `slot`, as lit now. True when the interface took it; then `out` may hold what the model must do.
+pub fn Ui.press(mut u: Ui, s: threet.model.State, slot: i32, now_ms: i64, mut out: Vec<threet.model.Event>) -> bool {
+    if u.is_typing(s) {
+        if u.entry.press(now_ms) is .Some(url) { out.push(.Pair { url }) }
+        if u.entry.want_tail is .Some(on) { u.entry.want_tail = .None; out.push(.Tailscale { on }) }
+        if u.entry.closed { let _ = u.leave(s) }
+        return true
+    }
+    if slot == threet.targeting.READER_SLOT { return u.press_centre(s, now_ms, mut out) }
+    if slot != BUTTON_SLOT || !has_button(s) { return false }
+    u.open_keys(s)
+    true
+}
+
+/// BACK while typing takes the last letter away.
+pub fn Ui.back(mut u: Ui, s: threet.model.State) -> bool {
+    if !u.is_typing(s) { return false }
+    u.entry.back()
+    true
+}
+
+/// CANCEL puts the keys away. While T3 is being asked, the model ends the pairing instead.
+pub fn Ui.leave(mut u: Ui, s: threet.model.State) -> bool {
+    if !u.is_typing(s) { return false }
+    u.typing = false
+    u.entry = Entry.new()
+    true
+}
+
+/// A pairing that failed goes back to the keys and says why; one that worked puts them away.
+priv fn Ui.follow_pairing(mut u: Ui, s: threet.model.State) {
+    let .Some(p) = s.pairing else { return }
+    if (p.step is .Done) && u.typing { u.typing = false; u.entry = Entry.new() }
+    if !(p.step is .Failed) || u.failed_u == p.u { return }
+    // Not over a recording or a hold: they would go on unseen. It is said once the hand has let go.
+    if s.is_held() { return }
+    u.failed_u = p.u.clone()
+    // A link that came from a file fails too, and has no keys on show yet.
+    u.typing = true
+    u.entry.failed(p.reason, p.text)
+}
+
+/// Looked for this long without finding a code. The camera does not stay open for somebody who has walked away.
+priv const SCAN_MS: i64 = 60_000
+
+/// The scanner runs while its page is on show, whichever way that ends.
+priv fn Ui.follow_scan(mut u: Ui, s: threet.model.State, now_ms: i64) needs { threet.tx.Raw } {
+    let want = u.is_typing(s) && (u.entry.page is .Scan)
+    if want != u.scanning {
+        u.scanning = want
+        u.scan_ms = now_ms
+        if want { threet.tx.scan_start() } else { threet.tx.scan_stop() }
+        u.entry.room = threet.tx.show_room(want)
+    }
+    if u.typing { u.entry.tail = s.tail.clone(); u.entry.acts = s.writes }
+    if !want { return }
+    u.entry.scan = threet.tx.scan_state()
+    if u.entry.scan is .Found { u.entry.saw(threet.tx.scan_take()) } else if now_ms - u.scan_ms > SCAN_MS { u.entry.saw_nothing() }
+}
+
+priv fn Ui.show_entry(mut u: Ui, look: Look, now_ms: i64) needs { threet.tx.Raw } {
+    for i in 0..SLOTS { u.cards[i].hide() }
+    u.strip.hide()
+    u.rail.hide()
+    u.outline.hide()
+    u.lock.hide()
+    u.voice.hide()
+    u.page.hide()
+    u.hide_foot()
+    u.strip_h = 0.0
+    u.reader_open = false
+    u.entry.look(look.highlight, now_ms)
+    if u.center.start(u.entry.key(), CLEAR) {
+        u.drawings += 1
+        draw_entry_page(u.center.panel, u.entry)
+        u.center.finish()
+    }
+    u.center.at(3, entry_area())
+    // One frame for each width of key, drawn once.
+    let keys = u.entry.keys()
+    let lit: Option<view KeyCap> = if u.entry.aim.lit < 0 { .None } else { keys.get_view(u.entry.aim.lit.to_u64()) }
+    let cols: u32 = if lit is .Some(c) { if c.cols > 2 { c.cols } else { 2 } } else { 2 }
+    for k in 0..2 {
+        if u.maybe[k].start(if k == 0 { 2 } else { 2 + cols.to_u64() }, CLEAR) {
+            let (w, h) = light_size(if k == 0 { 1 } else { cols })
+            let p = u.maybe[k].panel
+            p.stroke((570.0 - w) / 2.0 + 3.0, (390.0 - h) / 2.0 + 3.0, w - 6.0, h - 6.0, if cols > 2 && k == 1 { 14.0 } else { 44.0 }, if cols > 2 && k == 1 { 6.0 } else { 14.0 }, INK)
+            u.maybe[k].finish()
+        }
+    }
+    if lit is .Some(c) {
+        let k: u64 = if c.cols == 1 { 0 } else { 1 }
+        let (w, h) = light_size(c.cols)
+        let a = c.area()
+        u.maybe[k].at(1000 + (c.row * 8 + c.col).to_u64(), Area { w: a.w * 570.0 / w, h: a.h * 390.0 / h, ..a })
+        u.maybe[1 - k].hide()
+    } else { u.maybe[0].hide(); u.maybe[1].hide() }
+    show_mark(mut u.dot, look.head)
+}
+
+/// The lit key's frame on its panel, in the shape of a key this many columns wide.
+priv fn light_size(cols: u32) -> (f32, f32) { if cols == 1 { (312.0, 390.0) } else { (570.0, 712.0 / cols.to_f32()) } }
+
+/// Shows a cued trial: plain cards, the marks, and progress. Everything else is hidden.
+/// Pass the highlight only if the person should see it.
+pub fn Ui.show_trial(mut u: Ui, center: Center, marks: TrialMarks, highlight: i32) needs { threet.tx.Raw } {
+    for i in 0..SLOTS {
+        if u.cards[i].start(700 + i, CLEAR) {
+            u.drawings += 1
+            u.cards[i].panel.rect(0.0, TAB_PX, CARD_PX_W, CARD_PX_H, 22.0, SURFACE)
+            u.cards[i].finish()
+        }
+        u.cards[i].at(1, card_panel(i))
+    }
+    u.reader_open = false
+    u.show_center(center)
+    u.hide_foot()
+    u.strip_h = 0.0
+    u.strip.hide()
+    u.rail.hide()
+    u.lock.hide()
+    u.maybe[0].hide()
+    u.maybe[1].hide()
+    u.page.hide()
+    if highlight >= 0 && highlight.to_u64() < SLOTS { u.outline.at(highlight.to_u64() + 1, slot_area(highlight.to_u64()).grown(RIM)) } else { u.outline.hide() }
+    show_mark(mut u.dot, marks.dot)
+    // A trial has no words, so the ring borrows the voice's panel.
+    if u.voice.start(2, CLEAR) {
+        u.voice.panel.circle(48.0, 48.0, 46.0, faded(0x121110FF, 200))
+        u.voice.panel.stroke(8.0, 8.0, 80.0, 80.0, 40.0, 12.0, INK)
+        u.voice.finish()
+    }
+    show_mark(mut u.voice, marks.ring)
+}
+
+/// How far the reader can scroll, when that has changed: send it to the model as `ReaderExtent`.
+pub fn Ui.take_extent(mut u: Ui) -> Option<f32> {
+    if !u.extent_new { return .None }
+    u.extent_new = false
+    .Some(u.extent)
+}
+
+/// The same for the text of a sheet, as `SheetExtent`: also once it has all been on show.
+pub fn Ui.take_sheet_extent(mut u: Ui) -> Option<f32> { std.mem.replace(mut u.sheet_extent, .None) }
+
+priv fn Ui.show_sheet(mut u: Ui, s: threet.model.State, sheet: threet.model.Sheet, held: f32) needs { threet.tx.Raw } {
+    if u.sheet.follow(s, sheet, std.perf.now_ns() + MEASURE_NS) {
+        let max = u.sheet.extent(s)
+        if max != sheet.scroll_max || (!sheet.read && sheet.scroll >= max) { u.sheet_extent = .Some(max) }
+        if u.center.start(sheet_key(s, sheet, u.sheet, held), CLEAR) {
+            u.drawings += 1
+            draw_sheet(u.center.panel, s, sheet, u.sheet, held)
+            u.center.finish()
+        }
+    }
+    u.center.at(1, reader_area())
+}
+
+/// A frame round the choice or bar that is looked at. Its shape is drawn again only when the shape changes.
+priv fn Ui.light_sheet(mut u: Ui, s: threet.model.State, slot: i32) needs { threet.tx.Raw } {
+    u.maybe[1].hide()
+    let .Some(b) = lit_box(s, slot) else { u.maybe[0].hide(); return }
+    let k = std.num.min(560.0 / b.w, 380.0 / b.h)
+    let (w, h) = (b.w * k, b.h * k)
+    if u.maybe[0].start(10 + b.h.to_i32().to_u64(), CLEAR) {
+        u.maybe[0].panel.stroke((570.0 - w) / 2.0 + 3.0, (390.0 - h) / 2.0 + 3.0, w - 6.0, h - 6.0, 18.0 * k, 6.0, INK)
+        u.maybe[0].finish()
+    }
+    let a = b.area()
+    u.maybe[0].at(2000 + slot.to_u64() * 1000 + b.h.to_i32().to_u64(), Area { w: a.w * 570.0 / w, h: a.h * 390.0 / h, ..a })
+}
+
+priv fn Ui.is_filled(u: Ui, slot: u64) -> bool { slot < u.tiles.len() && (u.tiles[slot].is_some() || u.groups[slot].is_some()) }
+
+/// A card with the gap above it, where its group's tab stands.
+priv fn card_panel(slot: u64) -> Area {
+    let a = slot_area(slot)
+    Area { el: a.el + TAB_H / 2.0, h: a.h + TAB_H, ..a }
+}
+
+priv fn Ui.make_tiles(mut u: Ui, s: threet.model.State, now_ms: i64) {
+    let key = mixed(s.rev.wrapping_mul(31).wrapping_add((now_ms / 60_000).to_u64()) | 1, s.core_run, "${s.places_key()}")
+    if u.tiles_of == key { return }
+    u.tiles_of = key
+    u.tiles = tiles(s, now_ms)
+    u.groups = group_tiles(s)
+}
+
+priv fn Ui.show_card(mut u: Ui, i: u64) needs { threet.tx.Raw } {
+    if u.groups[i] is .Some(g) {
+        if std.perf.now_ns() < u.until && u.cards[i].start(g.key(), CLEAR) {
+            u.drawings += 1
+            draw_group(u.cards[i].panel, g)
+            u.cards[i].finish()
+        }
+        u.cards[i].at(1, card_panel(i))
+        return
+    }
+    let .Some(t) = u.tiles[i] else { u.cards[i].hide(); return }
+    if std.perf.now_ns() < u.until && u.cards[i].start(t.key(), CLEAR) {
+        u.drawings += 1
+        draw_card(u.cards[i].panel, t)
+        u.cards[i].finish()
+    }
+    u.cards[i].at(1, card_panel(i))
+}
+
+priv fn Ui.show_center(mut u: Ui, c: Center) needs { threet.tx.Raw } {
+    if u.center.start(c.key(), CLEAR) {
+        u.drawings += 1
+        draw_center(u.center.panel, c)
+        u.center.finish()
+    }
+    u.center.at(1, reader_area())
+}
+
+/// Card drawings start only this long into a frame.
+priv const DRAW_NS: u64 = 700_000
+/// Time per frame for measuring text that is not needed yet.
+priv const MEASURE_NS: u64 = 600_000
+/// A streaming answer redraws at most this often.
+priv const STREAM_MS: i64 = 66
+
+priv fn Ui.show_reader(mut u: Ui, s: threet.model.State, k: threet.model.Key, at: Option<(f32, f32)>, now_ms: i64) needs { threet.tx.Raw } {
+    let fresh = !u.reader_open || u.reader_rev != s.reader_rev
+    // Laying out new text waits its turn too: an answer can change many times a second.
+    let due = !u.reader_open || now_ms - u.reader_drawn_ms >= STREAM_MS
+    let asks = if fresh && due || !u.reader.measured { s.asks_shown(k) } else { [] }
+    if fresh && due {
+        u.reader.sync(k, s.items, asks, s.assets, if s.envs.len() > 1 { s.env_name(k.env) } else { "" }, s.suggestion())
+        u.reader.place_header(heading(s, k, now_ms))
+        u.reader_rev = s.reader_rev
+        u.reader_open = true
+    }
+    let bottom = if u.strip_h > 0.0 { READER_PX_H - u.strip_h - 30.0 } else { READER_PX_H - 6.0 }
+    let ready = u.reader.measure(asks, s.assets, bottom - 100.0 + s.scroll, MEASURE_NS)
+    if u.reader.measured {
+        let e = u.reader.extent(bottom)
+        u.extent = e
+        u.extent_new = e != s.scroll_max
+        if s.nav.want is .Some(m) { if s.loaded && u.reader_rev == s.reader_rev { u.nav.land(s, u.reader.scroll_to(m, s.items, bottom)) } }
+    }
+    if ready && u.reader_rev == s.reader_rev {
+        // `rev` covers the row and its machine; the minute covers the ages in the header.
+        let lit = ""
+        if at is .Some(p) { for c in u.reader.cards { if c.spot.holds(p, 0.0) { lit = c.ref.clone() } } }
+        let key = mixed(mixed(std.hash.mix64(s.reader_rev.wrapping_mul(31).wrapping_add(s.rev)), lit, "${u.shots_rev}") ^ (s.scroll.to_bits().to_u64() << 20) ^ u.strip_h.to_bits().to_u64(), k.id, "${k.env} ${now_ms / 60_000}")
+        if u.center.start(key, CLEAR) {
+            u.drawings += 1
+            u.reader.draw(u.center.panel, heading(s, k, now_ms), bottom, s.scroll, empty_words(s), s.has_older, u.shots, lit)
+            u.center.finish()
+            u.reader_drawn_ms = now_ms
+        }
+    }
+    u.center.at(1, reader_area())
+}
+
+/// The reader's header, from the thread's row and its machine.
+pub fn heading(s: threet.model.State, k: threet.model.Key, now_ms: i64) -> Heading {
+    let live = s.is_live(k.env)
+    let warning = view_warning(s, k, live)
+    let .Some(r) = s.row_of(k) else {
+        return Heading { mood: .Unknown, word: if s.view is .Loading { "Loading" } else { "Not in the list" }, live, place: path_of(s, k), title: if s.view is .Loading { "" } else { "A thread that is no longer listed" }, facts: "", warning }
+    }
+    let mood = mood_of(r.status, r.unread)
+    let more: Vec<str> = []
+    if s.only_reads() { let above = s.write_to(); more.push(if above.is_empty() { "Read only" } else { "Read only. Write to ${one_line(above)}" }) }
+    if (mood is .Busy) && r.run_since_ms > 0 { more.push(if now_ms - r.run_since_ms < 60_000 { "just started" } else { "working for ${age(now_ms, r.run_since_ms)}" }) } else { more.push(if now_ms - r.updated_ms < 60_000 { "changed just now" } else { "changed ${age(now_ms, r.updated_ms)} ago" }) }
+    if r.agents > 0 { more.push(count_of(r.agents, "agent")) }
+    if r.tasks > 0 { more.push(count_of(r.tasks, "task")) }
+    if r.needs_you > 1 || r.needs_you_min { more.push(if r.needs_you_min { "${r.needs_you} or more requests" } else { "${r.needs_you} requests" }) }
+    let mine = sent_words(s, k)
+    let loud = s.fate(k) is .Some(.Unsure | .Refused)
+    if !mine.is_empty() && !loud { more.push(mine.clone()) }
+    let (pull, pull_mood) = if r.pulls.is_empty() { ("", Mood.Quiet) } else {
+        let (words, m) = pull_words(r.pulls[0])
+        (facts(["#${r.pulls[0].number}", words, if r.pulls.len() > 1 { "${r.pulls.len() - 1} more" } else { "" }]), m)
+    }
+    Heading {
+        mood, word: row_word(r), live, pull, pull_mood,
+        place: path_of(s, k),
+        title: one_line(r.title), facts: facts(more), warning: if warning.is_empty() && loud { mine } else { warning },
+        model: one_line(if r.model_name.is_empty() { std.text.trim("${r.provider} ${r.model}") } else { r.model_name.clone() }), effort: one_line(r.effort_name), opens: !s.deeds(k).is_empty(),
+    }
+}
+
+/// What became of the words sent from here, and what to do about it. The strip speaks for those that may be lost.
+priv fn sent_words(s: threet.model.State, k: threet.model.Key) -> str {
+    let .Some(f) = s.fate(k) else { return "" }
+    match f {
+        .Sending => "sending your words",
+        .Stored => "T3 has your words",
+        .Unsure => "Your words may not have arrived. Do not repeat them yet.",
+        .Refused => "Not sent. Your words are a draft: pull the trigger here to see them.",
+        .Delivered => "your words have arrived",
+    }
+}
+
+priv fn view_warning(s: threet.model.State, k: threet.model.Key, live: bool) -> str {
+    match s.view {
+        .Gone => { return if s.view_text.is_empty() { "This thread is gone from T3." } else { "${s.view_text}." } }
+        .Failed => { return if s.view_text.is_empty() { "T3 could not open this thread." } else { "${s.view_text}." } }
+        _ => {}
+    }
+    if live { return if s.view is .Cached { "Not up to date yet. Loading what is new." } else { "" } }
+    let why = if s.core != .Ready { "T3 is being connected again" } else if s.env(k.env) is .Some(e) { "${s.env_name(k.env)}: ${env_word(e)}" } else { "This machine is gone" }
+    "$why. This is what was last received."
+}
+
+priv fn empty_words(s: threet.model.State) -> str {
+    if s.view is .Gone | .Failed { "Nothing to show." } else if s.loaded { "No messages yet" } else { "Loading" }
+}
+
+priv fn Ui.show_strip(mut u: Ui, s: threet.model.State, mic_open: bool) needs { threet.tx.Raw } {
+    let strip = strip_for(s, mic_open)
+    // What the trigger does in the reader, it does not do on a page.
+    if u.viewer.is_some() && (strip is .Offer { .. } | .Draft { .. } | .Refused { .. } | .Unsettled { .. }) { strip = .None }
+    if strip is .None {
+        u.strip_h = 0.0
+        u.strip.hide()
+        return
+    }
+    if u.strip.start(strip.key(), CLEAR) {
+        u.drawings += 1
+        u.strip_h = draw_strip(u.strip.panel, strip)
+        u.strip.finish()
+    }
+    let docked = u.is_docked(s)
+    let key: u64 = if docked { 1 } else { 2 }
+    if u.strip.placed != key {
+        u.strip.placed = key
+        let pl = strip_home(docked)
+        u.strip.panel.place(pl.pose, pl.w_m, pl.h_m, u.strip.order)
+    }
+}
+
+/// Over the foot of the reader. With nothing to read a short strip sits higher; a tall one needs the room.
+priv fn Ui.is_docked(u: Ui, s: threet.model.State) -> bool { !(middle_of(s) is .Words | .Big) || u.strip_h > 400.0 }
+
+/// In the reader's own plane, so the two never look skewed against each other.
+priv fn strip_home(docked: bool) -> Placement {
+    if !docked { return Area { az: 0.0, el: 5.0, w: STRIP_W, h: STRIP_H }.place() }
+    let r = reader_area().place()
+    let px = r.w_m / READER_PX_W
+    Placement { pose: r.pose.moved(0.0, -(r.h_m - STRIP_PX_H * px) / 2.0), w_m: r.w_m, h_m: STRIP_PX_H * px }
+}
+
+priv const RAIL: Area = Area { az: 0.0, el: 19.6, w: 34.0, h: 2.0 }
+
+priv fn Ui.show_rail(mut u: Ui, s: threet.model.State, look: Look, now_ms: i64) needs { threet.tx.Raw } {
+    let pointing = if s.pointer is .Head { "Pointing with your head" } else if look.head.is_some() { "Eyes lost, using your head" } else { "" }
+    // The empty centre already says it in large type.
+    let link = if (middle_of(s) is .Big) && u.strip_h == 0.0 { "" } else { rail_line(s, now_ms) }
+    let battery = if look.battery >= 0.0 && look.battery <= 0.2 { "Battery ${(look.battery * 20.0).to_u32() * 5} %" } else { "" }
+    let pages = s.pages()
+    if pages == 1 && pointing.is_empty() && link.is_empty() && battery.is_empty() {
+        u.rail.hide()
+        return
+    }
+    let right = facts([battery, if pages == 1 { "" } else { "Page ${s.page + 1} of $pages" }])
+    let key = mixed(mixed(900, pointing, link), right, "")
+    if u.rail.start(key, CLEAR) {
+        u.drawings += 1
+        let left = if link.is_empty() { pointing } else { link }
+        let _ = u.rail.panel.text(18.0, 18.0, 700.0, small(500), if link.is_empty() { FAINT } else { SOFT }, left)
+        let _ = u.rail.panel.text(702.0, 18.0, 300.0, threet.tx.Type { size: SMALL, weight: 500, align: .Right, lines: 1 }, FAINT, right)
+        u.rail.finish()
+    }
+    u.rail.at(1, RAIL)
+}
+
+/// The one line above the centre: what is not connected, else what has just happened elsewhere, else a plan that runs out.
+pub fn rail_line(s: threet.model.State, now_ms: i64) -> str {
+    let trouble = trouble_line(s)
+    if !trouble.is_empty() { return trouble }
+    if s.news is .Some(n) { return one_line(n.text) }
+    for e in s.envs {
+        if !(e.phase is .Online) { continue }
+        for l in e.limits {
+            if l.resets_ms > 0 && l.resets_ms <= now_ms { continue }
+            let free = if l.resets_ms > 0 { ", resets in ${age(l.resets_ms, now_ms)}" } else { "" }
+            return "${one_line(l.name)}: ${l.percent} % used (${one_line(l.label)})$free"
+        }
+    }
+    ""
+}
+
+/// One calm line while something is not connected.
+priv fn trouble_line(s: threet.model.State) -> str {
+    match s.recovery() {
+        .Fine { away } => {
+            // The list has a row for each of them.
+            if away == 0 || (middle_of(s) is .List) { return "" }
+            if away > 1 { return "$away machines away" }
+            for e in s.envs { if !(e.phase is .Online | .Connecting | .Syncing) { return "${s.env_name(e.id)}: ${env_word(e)}" } }
+            ""
+        }
+        .CoreStarting | .Waiting => "Connecting"
+        .CoreRestarting { .. } => "Starting again"
+        .CoreBroken { .. } => "Broken installation"
+        .Unpaired => "No machine paired"
+        .AllAway { env } => if s.env(env) is .Some(e) { "${s.env_name(env)}: ${env_word(e)}" } else { "No connection" }
+    }
+}
+
+priv fn Ui.show_maybe(mut u: Ui, k: u64, slot: i32) needs { threet.tx.Raw } {
+    if slot >= 0 && u.is_filled(slot.to_u64()) { u.maybe[k].at(slot.to_u64() + 1, slot_area(slot.to_u64()).grown(RIM)) } else { u.maybe[k].hide() }
+}
+
+/// The dot in the strip that swells with the voice. One image, only its size on the panel changes.
+priv fn Ui.show_voice(mut u: Ui, s: threet.model.State, level: f32) needs { threet.tx.Raw } {
+    let recording = if s.live() is .Some(l) { l.phase is .Recording } else { false }
+    if !recording || u.strip_h == 0.0 { u.voice.hide(); return }
+    let step = (std.num.clamp(level, 0.0f32, 1.0f32) * 24.0).to_u32()
+    let key = 1 + step.to_u64() * 2 + (if u.is_docked(s) { 1 } else { 0 })
+    if u.voice.placed == key { return }
+    u.voice.placed = key
+    let home = strip_home(u.is_docked(s))
+    let px = home.w_m / STRIP_PX_W
+    let size = (30.0 + step.to_f32() * 2.0) * px
+    let at = home.pose.moved((VOICE_X - STRIP_PX_W / 2.0) * px, (STRIP_PX_H / 2.0 - (STRIP_PX_H - 24.0 - u.strip_h + VOICE_Y)) * px)
+    u.voice.panel.place(at, size, size, u.voice.order)
+}
+
+priv fn show_mark(mut s: Slate, at: Option<(f32, f32)>) needs { threet.tx.Raw } {
+    let .Some(a) = at else { s.hide(); return }
+    let key = std.hash.mix64((a.0.to_bits().to_u64() << 32) | a.1.to_bits().to_u64()) | 1
+    s.at(key, Area { az: a.0, el: a.1, w: 1.6, h: 1.6 })
+}
+
+/// Draws the panels that never change.
+priv fn draw_marks(mut u: Ui) needs { threet.tx.Raw } {
+    // Outline: a soft halo in bone just outside the card. Attention, not a choice.
+    if u.outline.start(1, CLEAR) {
+        let p = u.outline.panel
+        // Each ring reaches in to the same edge, so the light adds up without seams.
+        for i in 0..8 {
+            let d = 1.0 + 3.0 * i.to_f32()
+            p.stroke(d, d, 570.0 - 2.0 * d, 390.0 - 2.0 * d, 52.0 - d, 26.0 - d, faded(INK, 6 + 2 * i.to_u32()))
+        }
+        p.stroke(23.0, 23.0, 524.0, 344.0, 29.0, 3.0, faded(INK, 215))
+        u.outline.finish()
+    }
+    if u.lock.start(1, CLEAR) {
+        frame_with_tag(u.lock.panel, "Your words go here", 8.0, ACCENT, true)
+        u.lock.finish()
+    }
+    if u.lights[0].start(1, CLEAR) { draw_light(u.lights[0].panel, 1020.0, ROW_PX, 18.0); u.lights[0].finish() }
+    if u.lights[1].start(1, CLEAR) { draw_light(u.lights[1].panel, 330.0, FOOT_PX_H, 24.0); u.lights[1].finish() }
+    if u.voice.start(1, CLEAR) {
+        u.voice.panel.circle(48.0, 48.0, 47.0, ACCENT)
+        u.voice.finish()
+    }
+    if u.dot.start(1, CLEAR) {
+        u.dot.panel.circle(24.0, 24.0, 13.0, faded(0x121110FF, 200))
+        u.dot.panel.circle(24.0, 24.0, 9.0, INK)
+        u.dot.finish()
+    }
+}
+
+/// A frame round a card with a tag on its top edge, over the gap between rows.
+priv fn frame_with_tag(p: threet.tx.Panel, tag: str, width: f32, rgba: u32, solid: bool) needs { threet.tx.Raw } {
+    p.stroke(30.0 - width, 30.0 - width, 510.0 + 2.0 * width, 330.0 + 2.0 * width, 22.0 + width, width, rgba)
+    let w = 40.0 + 11.0 * tag.len().to_i64().to_f32()
+    p.rect(285.0 - w / 2.0, 0.0, w, 38.0, 19.0, if solid { rgba } else { RAISED })
+    if !solid { p.stroke(285.0 - w / 2.0, 0.0, w, 38.0, 19.0, 3.0, rgba) }
+    let _ = p.text(285.0 - w / 2.0, 6.0, w, threet.tx.Type { size: SMALL, weight: 650, align: .Center, lines: 1 }, if solid { ON_ACCENT } else { INK }, tag)
+}

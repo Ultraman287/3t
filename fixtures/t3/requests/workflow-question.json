@@ -1,0 +1,63 @@
+{
+ "type": "workflow-question",
+ "about": "A workflow run asks a person. It arrives on workflows.subscribe, not in a thread.",
+ "shell": [],
+ "thread": [],
+ "answers": [
+  {
+   "name": "workflow-question.answer",
+   "method": "workflows.answer",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "runId": "workflow-run-1",
+    "name": "ship",
+    "choice": "approve",
+    "reason": "Looks right."
+   }
+  }
+ ],
+ "outcomes": {},
+ "refusals": [
+  {
+   "method": "workflows.answer",
+   "error": {
+    "_tag": "WorkflowRequestError",
+    "message": "That question is no longer open."
+   }
+  }
+ ],
+ "stream": {
+  "method": "workflows.subscribe",
+  "items": []
+ },
+ "question": {
+  "runId": "workflow-run-1",
+  "name": "ship",
+  "request": {
+   "title": "Ship this release?",
+   "choices": [
+    "approve",
+    "reject"
+   ],
+   "choiceDetails": [
+    {
+     "value": "approve",
+     "description": "Publish now."
+    },
+    {
+     "value": "reject",
+     "description": "Hold it back.",
+     "requireReason": true
+    }
+   ]
+  },
+  "kind": "approval",
+  "askedAt": "2026-12-24T20:00:00.000Z",
+  "thread": {
+   "threadId": "thread-1",
+   "environmentId": null
+  }
+ }
+}

@@ -1,0 +1,401 @@
+/// Where the person is: what stands in the six places, the open group, and the way back from a thread. docs/NAVIGATION.md
+/// has the design. `State.places` holds the rows of every thread; the entries here say which of them stand where.
+///
+/// A filled place changes what it stands for only by a page turn, Arrange, opening a group or going back.
+namespace threet.model
+
+/// What stands in one place.
+@derive(Eq)
+pub enum Entry {
+    /// Free. A new entry may take it while it is not on show.
+    Empty,
+    Thread { key: Key },
+    /// Members may be on several machines. Never the target of words.
+    Group { id: str },
+}
+
+/// What the centre shows of an open thread.
+@derive(Copy, Eq)
+pub enum Face { Text, Agents, Files, Diff, Pull }
+
+/// Where someone was reading: the entry at the top of the reader, and how much of it is above the edge.
+pub struct Mark { item: str, at_ms: i64, above: f32 }
+
+/// A thread that was left for another one inside or above it.
+pub struct Crumb {
+    thread: Key,
+    title: str,
+    face: Face,
+    /// None: at the newest.
+    mark: Option<Mark>,
+    /// What was on show, kept for the last two only.
+    seen: Option<Seen>,
+}
+
+pub struct Seen { items: Vec<Item>, tree: Tree, has_older: bool, scroll: f32 }
+
+pub struct Nav {
+    /// Threads without a group, and groups. Place i is slot i % 6 of page i / 6.
+    entries: Vec<Entry> = [],
+    /// The open group, its members in their places, and the page to go back to.
+    group: Option<str> = .None,
+    members: Vec<Entry> = [],
+    all_page: u64 = 0,
+    face: Face = .Text,
+    tree: Tree = Tree {},
+    /// The way back, the oldest first.
+    trail: Vec<Crumb> = [],
+    /// Scroll to this once the timeline is there.
+    want: Option<Mark> = .None,
+    /// How often older items were asked for on its account.
+    tries: u64 = 0,
+    /// The search page, open in the place of the list. It stays under a thread that is opened from it.
+    find: Option<Find> = .None,
+}
+
+priv const TRAIL: u64 = 32
+/// Steps that keep what they showed.
+priv const KEPT: u64 = 2
+priv const TRIES: u64 = 3
+
+/// Pinned, active or at work: not put aside by its owner.
+pub fn ThreadRow.in_play(r: ThreadRow) -> bool { r.section is .Pinned | .Active | .Working }
+
+// What is on show
+
+pub fn State.entry_count(s: State) -> u64 { if s.nav.group.is_some() { s.nav.members.len() } else { s.nav.entries.len() } }
+
+/// What stands in a slot of the visible page.
+pub fn State.entry(s: State, slot: u64) -> Option<view Entry> {
+    if slot >= SLOTS || !s.laid_out { return .None }
+    let at = s.page * SLOTS + slot
+    if s.nav.group.is_some() { s.nav.members.get_view(at) } else { s.nav.entries.get_view(at) }
+}
+
+/// The slot of the visible page where this thread stands by itself.
+pub fn State.slot_of(s: State, k: Key) -> Option<u64> {
+    for i in 0..SLOTS { if s.entry(i) is .Some(.Thread { key }) { if key == k { return .Some(i) } } }
+    .None
+}
+
+/// Changes when the places stand for something else. For whoever remembers looks at them.
+pub fn State.places_key(s: State) -> u64 {
+    std.hash.wyhash(if s.nav.group is .Some(g) { g.clone() } else { "" }, s.page + (if s.nav.group.is_some() { 1_000_000 } else { 0 }))
+}
+
+/// Its row: from its machine's list, or, for an open thread that no list has, from what came with it.
+pub fn State.row_of(s: State, k: Key) -> Option<ThreadRow> {
+    if s.place_of(k) is .Some(i) { if !s.places[i].gone { return .Some(s.places[i].row.clone()) } }
+    if s.open == .Some(k.clone()) { if s.nav.tree.lineage is .Some(l) { return l.row.clone() } }
+    .None
+}
+
+/// Rows in T3's order: by section, then as its machine ranks them.
+pub fn by_t3(a: ThreadRow, b: ThreadRow) -> Ordering {
+    let section = section_rank(a.section).cmp(section_rank(b.section))
+    if section != .Equal { return section }
+    // Rows without an order come after those with one.
+    let ordered = a.order.is_empty().cmp(b.order.is_empty())
+    if ordered != .Equal { return ordered }
+    let order = a.order.cmp(b.order)
+    if order != .Equal { return order }
+    b.updated_ms.cmp(a.updated_ms)
+}
+
+priv fn section_rank(s: Section) -> u64 { match s { .Pinned => 0, .Active => 1, .Working => 2, .Snoozed => 3, .Settled => 4 } }
+
+/// Indices into `places` of the threads that are there, in T3's order.
+pub fn State.in_t3_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..s.places.len() if !s.places[i].gone]
+    out.sort_by({ a, b => by_t3(s.places[a].row, s.places[b].row) })
+    out
+}
+
+// Who stands where
+
+priv fn entry_for(env: str, r: ThreadRow) -> Entry {
+    if r.group.is_empty() { .Thread { key: Key { env: env.clone(), id: r.id.clone() } } } else { .Group { id: r.group.clone() } }
+}
+
+priv fn has_members(s: State, id: str) -> bool { s.places.any({ p => !p.gone && p.row.group == id }) }
+
+/// There is something to show in it.
+priv fn stands(s: State, e: Entry) -> bool {
+    match e { .Empty => false, .Thread { key } => is_listed(s, key), .Group { id } => has_members(s, id) }
+}
+
+/// Nothing stands there, and nothing is expected back.
+priv fn is_free(s: State, e: Entry) -> bool {
+    match e {
+        .Empty => true,
+        .Thread { key } => !is_listed(s, key) && !is_kept(s, key) && !is_awaited(s, key.env),
+        .Group { id } => !has_members(s, id) && !s.envs.any({ x => is_awaited(s, x.id) }),
+    }
+}
+
+/// For tests and tools: every listed thread takes its place, in T3's order, as at the first start.
+pub fn State.arrange_all(mut s: State) { s.laid_out = true; s.nav.entries = all_entries(s) }
+
+/// Gives an entry a place: a free one that is not on show, else the next at the end. False when it has one.
+priv fn seat(mut s: State, inside: bool, e: Entry, now_ms: i64) -> bool {
+    let list = if inside { std.mem.take(mut s.nav.members) } else { std.mem.take(mut s.nav.entries) }
+    let on_show = inside == s.nav.group.is_some()
+    let page = if on_show { s.page } else { s.nav.all_page }
+    let is_new = !list.contains(e)
+    if is_new {
+        if list.find_index({ x => is_free(s, x) }) is .Some(first) {
+            let at = first
+            while at < list.len() && (at / SLOTS == page || !is_free(s, list[at])) { at += 1 }
+            if at < list.len() { list[at] = e.clone() } else { list.push(e.clone()) }
+        } else { list.push(e.clone()) }
+        // A card that appears is news to someone looking at the blank.
+        if on_show && list[list.len() - 1] == e && (list.len() - 1) / SLOTS == page { s.slots_changed_ms = now_ms }
+    }
+    if inside { s.nav.members = list } else { s.nav.entries = list }
+    is_new
+}
+
+/// Whether an entry on show is blank now, for a caller about to change that.
+priv fn is_blank_on_show(s: State, e: Entry) -> bool {
+    for i in 0..SLOTS { if s.entry(i) is .Some(x) { if x == e { return !stands(s, e) } } }
+    false
+}
+
+/// Places that are not on show let go of threads that joined a group, or left the open one.
+priv fn sweep(mut s: State) {
+    let inside = s.nav.group.is_some()
+    let entries = std.mem.take(mut s.nav.entries)
+    for i in 0..entries.len() {
+        if !inside && i / SLOTS == s.page { continue }
+        if entries[i] is .Thread { key } { if group_of(s, key) is .Some(g) { if !g.is_empty() { entries[i] = .Empty } } }
+    }
+    s.nav.entries = entries
+    let members = std.mem.take(mut s.nav.members)
+    for i in 0..members.len() {
+        if i / SLOTS == s.page { continue }
+        if members[i] is .Thread { key } { if group_of(s, key) is .Some(g) { if s.nav.group != .Some(g) { members[i] = .Empty } } }
+    }
+    s.nav.members = members
+}
+
+/// Of a thread that is listed.
+priv fn group_of(s: State, k: Key) -> Option<str> {
+    if s.place_of(k) is .Some(i) { if !s.places[i].gone { return .Some(s.places[i].row.group.clone()) } }
+    .None
+}
+
+/// Everything in play, in T3's order: threads by themselves, and a group where its first member is.
+priv fn all_entries(s: State) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in s.in_t3_order() {
+        if !s.places[i].row.in_play() { continue }
+        let e = entry_for(s.places[i].env, s.places[i].row)
+        // Only a group can come twice.
+        if (e is .Group { .. }) && out.contains(e) { continue }
+        out.push(e)
+    }
+    out
+}
+
+/// Members in play, in T3's order. A group whose members are all put aside shows those.
+priv fn group_entries(s: State, id: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let aside: Vec<Entry> = []
+    for i in s.in_t3_order() {
+        if s.places[i].row.group != id { continue }
+        let e: Entry = .Thread { key: s.places[i].key() }
+        if s.places[i].row.in_play() { out.push(e) } else { aside.push(e) }
+    }
+    if out.is_empty() { aside } else { out }
+}
+
+/// Rows that nothing refers to any more.
+priv fn forget_gone(mut s: State) {
+    let keep: Vec<Place> = []
+    for p in move std.mem.take(mut s.places) {
+        let k = p.key()
+        if !p.gone { keep.push(move p); continue }
+        let e: Entry = .Thread { key: k.clone() }
+        if is_kept(s, k) || is_awaited(s, p.env) || s.nav.entries.contains(e) || s.nav.members.contains(e) { keep.push(move p) }
+    }
+    s.places = keep
+}
+
+// Moving about
+
+priv fn open_group(mut s: State, id: str, now_ms: i64, mut out: Vec<Effect>) {
+    if s.nav.group.is_none() { s.nav.all_page = s.page }
+    s.nav.find = .None
+    s.nav.group = .Some(id.clone())
+    s.nav.members = group_entries(s, id)
+    s.page = 0
+    s.slots_changed_ms = now_ms
+    sweep(mut s)
+    out.push(.Persist)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+priv fn leave_group(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    s.nav.group = .None
+    s.nav.members = []
+    s.page = std.num.min(s.nav.all_page, s.pages() - 1)
+    s.slots_changed_ms = now_ms
+    sweep(mut s)
+    out.push(.Persist)
+}
+
+/// Opens a thread in the reader. What was open must be closed.
+priv fn show_thread(mut s: State, k: Key, now_ms: i64, mut out: Vec<Effect>) {
+    close_sheet(mut s, now_ms)
+    s.centre_ms = now_ms
+    s.open = .Some(k.clone())
+    s.view = .Loading
+    out.push(.Core { command: .Open { thread: k.clone() } })
+}
+
+/// A press on an agent, on a thread above, on a row, or on what needs you. With a thread open it is a step, and Back undoes it.
+priv fn go(mut s: State, k: Key, mark: Option<Mark>, now_ms: i64, mut out: Vec<Effect>) {
+    if s.open == .Some(k.clone()) { set_face(mut s, .Text, now_ms, mut out); return }
+    if s.envs_known && s.env(k.env).is_none() { refuse(mut s, .Say { title: "It is on another machine", text: "Pair that machine to open it here." }, now_ms, mut out); return }
+    if s.open.clone() is .Some(from) {
+        let title = if s.row_of(from) is .Some(r) { r.title.clone() } else { "" }
+        let seen = Seen { items: std.mem.take(mut s.items), tree: std.mem.replace(mut s.nav.tree, Tree {}), has_older: s.has_older, scroll: s.scroll }
+        s.nav.trail.push(Crumb { thread: from, title, face: if s.nav.face == .Agents { .Agents } else { .Text }, mark: mark.clone(), seen: if s.loaded { .Some(seen) } else { .None } })
+        if s.nav.trail.len() > TRAIL { s.nav.trail = [s.nav.trail[i].clone() for i in 1..s.nav.trail.len()] }
+        if s.nav.trail.len() > KEPT { s.nav.trail[s.nav.trail.len() - 1 - KEPT].seen = .None }
+    } else { s.nav.trail.clear() }
+    close_reader(mut s, now_ms, mut out)
+    show_thread(mut s, k, now_ms, mut out)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+/// Back from an open thread: to its text, to the thread it was opened from, or to the overview.
+priv fn step_back(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    if s.is_review() { leave_review(mut s, now_ms, mut out); return }
+    if s.nav.face == .Agents { set_face(mut s, .Text, now_ms, mut out); return }
+    close_reader(mut s, now_ms, mut out)
+    let .Some(at) = s.step_before() else { s.nav.trail.clear(); return }
+    s.nav.trail.truncate(at + 1)
+    let last: Option<Crumb> = try { .Some(s.nav.trail.remove(at)?) } catch { std.NotFound { .. } => .None }
+    let .Some(c) = move last else { return }
+    let Crumb { thread, face, mark, seen, .. } = move c
+    show_thread(mut s, thread, now_ms, mut out)
+    if move seen is .Some(h) {
+        let Seen { items, tree, has_older, scroll } = move h
+        s.items = items
+        s.nav.tree = tree
+        if s.nav.tree.state is .Live { s.nav.tree.state = .Cached }
+        s.has_older = has_older
+        s.scroll = scroll
+        s.loaded = true
+        // Old until the new ones come.
+        s.view = .Cached
+    }
+    s.nav.want = mark
+    s.nav.tries = 0
+    if face == .Agents { set_face(mut s, .Agents, now_ms, mut out) }
+}
+
+/// Where Back leads from an open thread: the last step whose thread is still there, as an index into the trail.
+pub fn State.step_before(s: State) -> Option<u64> {
+    let i = s.nav.trail.len()
+    while i > 0 {
+        i -= 1
+        let k: view Key = s.nav.trail[i].thread
+        if s.env(k.env).is_none() { continue }
+        // A list that is live is proof that it was deleted.
+        if s.place_of(k) is .Some(p) { if s.places[p].gone && s.is_live(k.env) { continue } }
+        return .Some(i)
+    }
+    .None
+}
+
+pub fn State.has_agents_page(s: State) -> bool { s.open.is_some() && s.features.contains("lineage") && s.nav.tree.has_any() }
+
+priv fn set_face(mut s: State, face: Face, now_ms: i64, mut out: Vec<Effect>) {
+    if s.nav.face == face { return }
+    let .Some(k) = s.open.clone() else { return }
+    let agents = s.nav.face == .Agents || face == .Agents
+    s.nav.face = face
+    s.centre_ms = now_ms
+    s.reader_rev += 1
+    if agents && s.features.contains("lineage") { out.push(.Core { command: .Agents { thread: k, on: face == .Agents } }) }
+}
+
+/// The interface looked for the mark: `scroll` puts it where it was, or, with `found` false, the nearest there is.
+priv fn landed(mut s: State, scroll: f32, found: bool, mut out: Vec<Effect>) {
+    if s.nav.want.is_none() { return }
+    s.scroll = clamp_scroll(scroll, s.scroll_max)
+    // What was kept from before is replaced soon, and then this is asked again.
+    if !(s.view is .Live) { return }
+    if !found && s.has_older && s.nav.tries < TRIES && s.features.contains("older") && s.items.len() < MAX_ITEMS {
+        if s.asked_older { return }
+        let .Some(k) = s.open.clone() else { return }
+        s.nav.tries += 1
+        s.asked_older = true
+        out.push(.Core { command: .Older { thread: k } })
+        return
+    }
+    s.nav.want = .None
+}
+
+// What needs the person
+
+/// The thread to open next, and how many more wait.
+pub struct Need {
+    thread: Key,
+    status: ThreadStatus,
+    /// "Release / Fix the index".
+    place: str,
+    more: u64,
+}
+
+/// Of live machines, what waits for a person: T3's order of urgency, then who has waited longest. When a thread under a row
+/// waits, it is that one. What is open is left out, and so is a thread below on a machine that is away.
+pub fn State.next_need(s: State) -> Option<Need> {
+    let best: Option<u64> = .None
+    let best_rank: u64 = 99
+    let best_ms: i64 = 0
+    // Threads, not rows: one agent may wait below two of them. Rows alone never name the same thread twice.
+    let seen: Vec<Key> = []
+    let shared = false
+    for i in 0..s.places.len() {
+        let p: view Place = s.places[i]
+        if p.gone || attention(p.row) != .NeedsYou || !s.is_live(p.env) { continue }
+        let r: view ThreadRow = p.row
+        let below = waits_below(s, r)
+        let thread = if below { Key { env: r.waiter_env.clone(), id: r.waiter_thread.clone() } } else { p.key() }
+        if s.open == .Some(thread.clone()) || (below && !s.is_live(r.waiter_env)) { continue }
+        shared = shared || below
+        if !shared || !seen.contains(thread) { seen.push(thread.clone()) }
+        let rank = need_rank(if below { r.waiter_status } else { r.status })
+        if rank > best_rank || (rank == best_rank && r.updated_ms >= best_ms) { continue }
+        best_rank = rank
+        best_ms = r.updated_ms
+        best = .Some(i)
+    }
+    let .Some(b) = best else { return .None }
+    let r: view ThreadRow = s.places[b].row
+    let group = if s.group_name(r.group) is .Some(g) { "$g / " } else { "" }
+    let more = seen.len() - 1
+    if !waits_below(s, r) { return .Some(Need { thread: s.places[b].key(), status: r.status, place: "$group${r.title}", more }) }
+    .Some(Need { thread: Key { env: r.waiter_env.clone(), id: r.waiter_thread.clone() }, status: r.waiter_status, place: "$group${r.title} / ${r.waiter_title}", more })
+}
+
+/// It waits because of a thread under it that can be opened here.
+priv fn waits_below(s: State, r: ThreadRow) -> bool { !r.waiter_thread.is_empty() && s.features.contains("lineage") && s.env(r.waiter_env).is_some() }
+
+priv fn need_rank(s: ThreadStatus) -> u64 { match s { .Input => 0, .Approval => 1, _ => 2 } }
+
+/// The name last given to a group.
+pub fn State.group_name(s: State, id: str) -> Option<str> {
+    if id.is_empty() { return .None }
+    let name = ""
+    let named_ms: i64 = -1
+    for p in s.places {
+        if p.gone || p.row.group != id || p.row.group_name.is_empty() || p.row.updated_ms <= named_ms { continue }
+        name = p.row.group_name.clone()
+        named_ms = p.row.updated_ms
+    }
+    if name.is_empty() { .None } else { .Some(name) }
+}

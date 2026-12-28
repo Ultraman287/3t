@@ -1,0 +1,218 @@
+/// Web pages in panels: a thin typed layer over `tx_web_*` in shim/tx.h, whose rules apply. A page is T3's own, a public site, or
+/// a view that shows one picture after the other. One page is open at a time. Everything a page sends back is untrusted text.
+/// Callers need `{ threet.web.Raw }`; `main` and tests provide it.
+namespace threet.web
+
+/// `Waiting`: the browser is not installed; the page opens once it is. `Failed`: open it again to retry, or close it.
+@derive(Copy, Eq)
+pub enum State { Closed, Waiting, Starting, Loading, Shown, Failed }
+
+@derive(Eq)
+pub enum Event {
+    Loaded
+    /// The full address, http or https. Show it whole with `host_of` apart, and act only on a separate press.
+    Link(str)
+    /// The page reloads by itself.
+    Crashed(str)
+    GaveUp(str)
+    /// A site: the address it is at now, "" for one that cannot be named. It has answered.
+    At(str)
+    /// A site: nothing answered at this address.
+    Lost(str)
+    /// `save` is done: the path, "" when it failed.
+    Saved(str)
+}
+
+/// What has the cursor in a page, once a press has put it there. Nothing is ever typed into a `Secret` one.
+@derive(Copy, Eq)
+pub enum Field { None, Text, Secret }
+
+@derive(Copy, Eq)
+pub enum Key { Enter, DeleteWord }
+
+/// `tx_web_info`, field for field.
+@repr(C) @derive(Copy)
+pub struct Info { state: i32, height_px: i32, console_errors: i32, frames: i32, back: i32, field: i32, busy: i32 }
+
+/// `tx_web_browser`, field for field.
+@repr(C) @derive(Copy)
+pub struct BrowserInfo { state: i32, percent: i32, done_mb: i32, total_mb: i32 }
+
+@derive(Copy, Eq)
+pub enum Browser {
+    Missing { total_mb: i32 }
+    Installing { percent: i32, done_mb: i32, total_mb: i32 }
+    Ready
+    Failed
+}
+
+pub extern service Raw {
+    fn page(@ptr html: [u8], len: i32) -> i32 = "tx_web_page"
+    fn file(path: std.ffi.CStr) -> i32 = "tx_web_file"
+    fn site(url: std.ffi.CStr) -> i32 = "tx_web_site"
+    fn view_page() -> i32 = "tx_web_view"
+    fn back(panel: i32) -> () = "tx_web_back"
+    fn zoom(panel: i32, by: f32) -> () = "tx_web_zoom"
+    fn type_in(panel: i32, text: std.ffi.CStr) -> () = "tx_web_type"
+    fn key(panel: i32, key: i32) -> () = "tx_web_key"
+    fn show(panel: i32, path: std.ffi.CStr) -> () = "tx_web_show"
+    fn save(panel: i32, path: std.ffi.CStr) -> () = "tx_web_save"
+    fn open(panel: i32, page: i32, theme: std.ffi.CStr, scale: f32) -> i32 = "tx_web_open"
+    fn close(panel: i32) -> () = "tx_web_close"
+    fn visible(panel: i32, on: i32) -> () = "tx_web_visible"
+    fn pointer(panel: i32, x: f32, y: f32, down: i32) -> () = "tx_web_pointer"
+    fn scroll(panel: i32, x: f32, y: f32, dx: f32, dy: f32) -> () = "tx_web_scroll"
+    fn get(panel: i32, mut out: Info) -> () = "tx_web_get"
+    fn event(panel: i32) -> i32 = "tx_web_event"
+    fn text() -> std.ffi.CStr = "tx_web_text"
+    fn browser_get(mut out: BrowserInfo) -> () = "tx_web_browser_get"
+    fn install(on: i32) -> () = "tx_web_install"
+    fn shutdown() -> () = "tx_web_shutdown"
+}
+
+/// A copy of a page, for one `open`. May be made on any thread: do it where the bytes arrive.
+@derive(Copy, Eq)
+pub struct Page { handle: i32 }
+
+/// None when the page is empty or over 32 MiB.
+pub fn page(html: str) -> Option<Page> needs { Raw } {
+    let bytes = std.bytes.of_str(html)
+    if bytes.len() == 0 || bytes.len() > 33554432 { return .None }
+    let handle = Raw.page(bytes, bytes.len().to_i32())
+    if handle > 0 { .Some(Page { handle }) } else { .None }
+}
+
+/// A page in a file, which is read when it opens, off this thread. None when the path is not absolute.
+pub fn file(path: str) -> Option<Page> needs { Raw } {
+    let handle = provide { std.mem.Arena } { Raw.file(std.ffi.CStr.from_str(path) ?? c"") }
+    if handle > 0 { .Some(Page { handle }) } else { .None }
+}
+
+/// A site on the public internet. It goes where its own links lead, in the same closed-off browser, and nowhere private.
+pub fn site(url: str) -> Option<Page> needs { Raw } {
+    let handle = provide { std.mem.Arena } { Raw.site(std.ffi.CStr.from_str(url) ?? c"") }
+    if handle > 0 { .Some(Page { handle }) } else { .None }
+}
+
+/// An empty page for `show`.
+pub fn view() -> Option<Page> needs { Raw } {
+    let handle = Raw.view_page()
+    if handle > 0 { .Some(Page { handle }) } else { .None }
+}
+/// The picture in this file, in place of the one before. Of several that wait only the last is shown.
+pub fn show(panel: i32, path: str) needs { Raw } { provide { std.mem.Arena } { Raw.show(panel, std.ffi.CStr.from_str(path) ?? c"") } }
+
+/// One step back in a site's history: `Info.back` says whether there is one.
+pub fn back(panel: i32) needs { Raw } { Raw.back(panel) }
+/// 1 to 4, as two fingers do it. `scroll` then moves over the page in both directions.
+pub fn zoom(panel: i32, by: f32) needs { Raw } { Raw.zoom(panel, by) }
+/// Into the field with the cursor, as if typed. Refused where a password goes.
+pub fn write(panel: i32, text: str) needs { Raw } { provide { std.mem.Arena } { Raw.type_in(panel, std.ffi.CStr.from_str(text) ?? c"") } }
+pub fn key(panel: i32, k: Key) needs { Raw } { Raw.key(panel, match k { .Enter => 1, .DeleteWord => 2 }) }
+/// What is on show, as a PNG in a new private file. `Saved` tells when.
+pub fn save(panel: i32, path: str) needs { Raw } { provide { std.mem.Arena } { Raw.save(panel, std.ffi.CStr.from_str(path) ?? c"") } }
+
+/// `theme` is T3's theme as JSON, "" for none. `scale` is panel pixels for each CSS pixel. False: refused.
+pub fn open(panel: i32, page: Page, theme: str, scale: f32) -> bool needs { Raw } {
+    provide { std.mem.Arena } { Raw.open(panel, page.handle, std.ffi.CStr.from_str(theme) ?? c"", scale) == 0 }
+}
+pub fn close(panel: i32) needs { Raw } { Raw.close(panel) }
+/// Hide a page that cannot be seen: it then costs nothing.
+pub fn visible(panel: i32, on: bool) needs { Raw } { Raw.visible(panel, if on { 1 } else { 0 }) }
+/// In panel pixels. Call it when the point moves or the button changes. A press counts only after a `point` with `down` false
+/// since the page was opened, so a button still held from before presses nothing.
+pub fn point(panel: i32, x: f32, y: f32, down: bool) needs { Raw } { Raw.pointer(panel, x, y, if down { 1 } else { 0 }) }
+/// The pointer left the page. A press still held becomes no click.
+pub fn leave(panel: i32) needs { Raw } { Raw.pointer(panel, -1.0, -1.0, 0) }
+/// In panel pixels; `dy` above 0 moves down the page.
+pub fn scroll(panel: i32, x: f32, y: f32, dx: f32, dy: f32) needs { Raw } { Raw.scroll(panel, x, y, dx, dy) }
+
+pub fn info(panel: i32) -> Info needs { Raw } {
+    let out = Info { state: 0, height_px: 0, console_errors: 0, frames: 0, back: 0, field: 0, busy: 0 }
+    Raw.get(panel, mut out)
+    out
+}
+pub fn Info.is(i: Info) -> State { state_of(i.state) }
+pub fn Info.field_of(i: Info) -> Field { match i.field { 1 => .Text, 2 => .Secret, _ => .None } }
+
+/// The next event, None when there is none. Take them all, every frame.
+pub fn event(panel: i32) -> Option<Event> needs { Raw } {
+    let kind = Raw.event(panel)
+    if kind == 0 { return .None }
+    event_of(kind, Raw.text().to_str() ?? "")
+}
+
+pub fn browser() -> Browser needs { Raw } {
+    let out = BrowserInfo { state: 0, percent: 0, done_mb: 0, total_mb: 0 }
+    Raw.browser_get(mut out)
+    browser_of(out)
+}
+/// Starts or resumes the download. Ask first: it is 130 MB.
+pub fn install() needs { Raw } { Raw.install(1) }
+/// Stops it and keeps what has come.
+pub fn stop_install() needs { Raw } { Raw.install(0) }
+/// Before `tx.shutdown`.
+pub fn shutdown() needs { Raw } { Raw.shutdown() }
+
+/// Where a ray hits a panel of `w_m` by `h_m` metres and `w_px` by `h_px` pixels, from the hit measured in metres from the
+/// panel's centre, x to the right and y up. None outside it.
+pub fn panel_point(x_m: f32, y_m: f32, w_m: f32, h_m: f32, w_px: f32, h_px: f32) -> Option<(f32, f32)> {
+    if !(w_m > 0.0 && h_m > 0.0) { return .None }
+    let u = x_m / w_m + 0.5
+    let v = 0.5 - y_m / h_m
+    if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 { .Some((u * w_px, v * h_px)) } else { .None }
+}
+
+pub fn state_of(n: i32) -> State {
+    match n { 1 => .Waiting, 2 => .Starting, 3 => .Loading, 4 => .Shown, 5 => .Failed, _ => .Closed }
+}
+
+pub fn event_of(kind: i32, move text: str) -> Option<Event> {
+    match kind {
+        1 => .Some(.Loaded)
+        2 => if text == "" { .None } else { .Some(.Link(text)) }
+        3 => .Some(.Crashed(text))
+        4 => .Some(.GaveUp(text))
+        5 => .Some(.At(text))
+        6 => .Some(.Lost(text))
+        7 => .Some(.Saved(text))
+        _ => .None
+    }
+}
+
+pub fn browser_of(b: BrowserInfo) -> Browser {
+    match b.state {
+        1 => .Installing { percent: b.percent, done_mb: b.done_mb, total_mb: b.total_mb }
+        2 => .Ready
+        3 => .Failed
+        _ => .Missing { total_mb: b.total_mb }
+    }
+}
+
+/// The host a link really goes to, "" when there is none: "https://a.example:8080/x" gives "a.example:8080".
+/// A name before an "@" is not the host, though a page may well want it to look like one.
+/// Draw it apart from the address, because a page chooses the rest of the text.
+pub fn host_of(url: str) -> str {
+    let after = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return "" }
+    let bytes = std.bytes.of_str(url)
+    let end = after
+    while end < bytes.len() && bytes[end] != 47 && bytes[end] != 63 && bytes[end] != 35 {
+        end += 1
+        if bytes[end - 1] == 64 { after = end }
+    }
+    url[after..end].clone()
+}
+
+/// Whether a link may lead out: a name on the public internet, which is all the browser can reach. Never a machine of one's own.
+pub fn is_public(url: str) -> bool {
+    let after = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return false }
+    let rest: str = url[after..]
+    let authority = rest[0..(std.text.find_byte_from(rest, 0, { b => b == 47 || b == 63 || b == 35 }) ?? rest.len())].clone()
+    if std.text.contains(authority, "@") || std.text.contains(authority, "[") { return false }
+    let name = authority[0..(std.text.find_byte_from(authority, 0, { b => b == 58 }) ?? authority.len())].clone()
+    let parts = std.text.split(name, ".")
+    let last = parts[parts.len() - 1].clone()
+    // A number at the end is an address, and those are for machines.
+    if parts.len() < 2 || last.is_empty() || std.text.find_byte_from(last, 0, { b => b < 48 || b > 57 }).is_none() { return false }
+    !["localhost", "local", "internal", "lan", "home", "test", "invalid", "arpa"].any({ x => x == last }) && !name.ends_with(".ts.net")
+}

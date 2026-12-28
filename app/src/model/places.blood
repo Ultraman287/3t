@@ -1,0 +1,196 @@
+/// Who stands where. A place changes hands only where nobody is looking, and only a button reorders.
+namespace threet.model
+
+/// A clear aim at a thread that is there, else None. Never a guess.
+priv fn aimed_thread(s: State, aim: Aim, now_ms: i64) -> Option<Key> {
+    let k: Key = match aim {
+        .Nothing | .Ambiguous | .Choice { .. } | .Bar | .Words => { return .None },
+        .Slot { index } => {
+            if now_ms - s.slots_changed_ms < SETTLE_MS { return .None }
+            let .Some(p) = s.slot(index) else { return .None }
+            p.key()
+        },
+        .Reader => {
+            let .Some(open) = s.open else { return .None }
+            // On the agents page the look is on one of its rows, not on the thread they belong to.
+            if s.only_reads() || s.nav.face == .Agents { return .None }
+            open.clone()
+        },
+    }
+    if s.is_present(k) { .Some(k) } else { .None }
+}
+
+/// A clear aim at a group. It opens; words never go to it.
+priv fn aimed_group(s: State, aim: Aim, now_ms: i64) -> Option<str> {
+    let .Slot { index } = aim else { return .None }
+    if now_ms - s.slots_changed_ms < SETTLE_MS { return .None }
+    let .Some(.Group { id }) = s.entry(index) else { return .None }
+    if has_members(s, id) { .Some(id.clone()) } else { .None }
+}
+
+/// The place has something in it the user would miss.
+priv fn is_kept(s: State, k: Key) -> bool {
+    s.draft_index(k).is_some() || s.open == .Some(k.clone()) || s.utterances.any({ u => u.target == .Some(k.clone()) })
+}
+
+priv fn listing(s: State, env: str) -> Option<u64> { s.listings.find_index({ l => l.env == env }) }
+
+/// The machine may still bring this thread back, because it has not said what it has.
+priv fn is_awaited(s: State, env: str) -> bool {
+    if s.env(env).is_none() { return !s.envs_known }
+    if listing(s, env) is .Some(i) { !s.listings[i].answered } else { true }
+}
+
+/// Takes over a row, and gives it a place. Returns whether the order changed.
+priv fn put_row(mut s: State, env: str, move row: ThreadRow, now_ms: i64) -> bool {
+    let k = Key { env: env.clone(), id: row.id.clone() }
+    let _ = store_row(mut s, env, move row, now_ms)
+    seat_row(mut s, k, now_ms)
+}
+
+/// True when it may need a place: it is new, is back, or belongs elsewhere than before.
+priv fn store_row(mut s: State, env: str, move row: ThreadRow, now_ms: i64) -> bool {
+    let k = Key { env: env.clone(), id: row.id.clone() }
+    let e = entry_for(env, row)
+    let unnamed = Key { env: "", id: row.id.clone() }
+    // A card that appears is news to someone looking at the blank.
+    if is_blank_on_show(s, e) { s.slots_changed_ms = now_ms }
+    if s.place_of(k) is .Some(i) {
+        let was: view Place = s.places[i]
+        let same = !was.gone && was.row.group == row.group && was.row.in_play() == row.in_play()
+        s.places[i] = Place { env: env.clone(), row, gone: false }
+        return !same
+    }
+    if s.place_of(unnamed) is .Some(j) {
+        // A layout saved by version 1 did not name the machine: whoever has the thread takes the seat.
+        s.places[j] = Place { env: env.clone(), row, gone: false }
+        for i in 0..s.nav.entries.len() { if s.nav.entries[i] is .Thread { key } { if key == unnamed { s.nav.entries[i] = .Thread { key: k.clone() } } } }
+    } else { s.places.push(Place { env: env.clone(), row, gone: false }) }
+    true
+}
+
+/// Gives what a thread belongs to a place if it has none: a blank one the user cannot see now, else the next at the end.
+/// Threads put aside by their owner get none.
+priv fn seat_row(mut s: State, k: Key, now_ms: i64) -> bool {
+    if !s.laid_out { return false }
+    let i = s.place_of(k) ?? 0
+    if !s.places[i].row.in_play() || is_leaving(s, k) { return false }
+    let e = entry_for(k.env, s.places[i].row)
+    // It stands by itself, on show, and has joined a group just now: it stays until the page turns.
+    let changed = seat(mut s, false, e, now_ms)
+    if s.nav.group is .Some(g) { if s.places[i].row.group == g { let _ = seat(mut s, true, .Thread { key: k.clone() }, now_ms) } }
+    changed
+}
+
+/// Rows of threads that are gone cost time with every message.
+priv const MANY_GONE: u64 = 50
+
+/// One machine's whole list. Only a live one says what is gone; an old one is not proof.
+priv fn put_rows(mut s: State, env: str, sync: Sync, move items: Vec<ThreadRow>, now_ms: i64, mut out: Vec<Effect>) {
+    if s.env(env).is_none() { return }
+    let answered = !(sync is .Loading) || !items.is_empty()
+    if listing(s, env) is .Some(i) {
+        s.listings[i].sync = sync
+        s.listings[i].answered = s.listings[i].answered || answered
+    } else { s.listings.push(Listing { env: env.clone(), sync, answered }) }
+    if sync is .Live {
+        for p in mut s.places { if p.env == env && !p.gone && !items.any({ r => r.id == p.row.id }) { p.gone = true } }
+    }
+    // Everything is stored before anything gets a place, and known threads get theirs first: so nothing new can take the
+    // place of a thread or a group that is still there.
+    let known: Vec<Key> = []
+    let fresh: Vec<Place> = []
+    for r in move items {
+        if s.place_of(Key { env: env.clone(), id: r.id.clone() }) is .Some(_) {
+            let k = Key { env: env.clone(), id: r.id.clone() }
+            if store_row(mut s, env, move r, now_ms) { known.push(k) }
+        }
+        else { fresh.push(Place { env: env.clone(), row: move r, gone: false }) }
+    }
+    fresh.sort_by({ a, b => by_t3(a.row, b.row) })
+    for p in move fresh {
+        let Place { row, .. } = move p
+        known.push(Key { env: env.clone(), id: row.id.clone() })
+        let _ = store_row(mut s, env, move row, now_ms)
+    }
+    let changed = false
+    for k in known { changed = seat_row(mut s, k, now_ms) || changed }
+    if s.laid_out { if changed { out.push(.Persist) } }
+    else if !s.envs.any({ e => is_awaited(s, e.id) }) { lay_out(mut s, now_ms, mut out) }
+    if s.laid_out && s.places.filter({ p => p.gone }).len() > MANY_GONE { forget_gone(mut s) }
+    name_machines(mut s, mut out)
+}
+
+/// Shows the cards for the first time: as they were at the last run, or in T3's order.
+priv fn lay_out(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    s.gathering_since_ms = .None
+    if s.laid_out { return }
+    // An earlier version saved an order of threads and knew no groups on cards.
+    if s.nav.entries.is_empty() && s.has_order {
+        for p in s.places {
+            let e: Entry = if p.gone { .Thread { key: p.key() } } else if p.row.in_play() { entry_for(p.env, p.row) } else { .Empty }
+            if !s.nav.entries.contains(e) { s.nav.entries.push(e) }
+        }
+    }
+    // Blanks of threads that are certainly gone would only be holes. Those of a machine still awaited keep their place.
+    s.nav.entries = [e.clone() for e in s.nav.entries if !is_free(s, e)]
+    s.laid_out = true
+    s.slots_changed_ms = now_ms
+    for e in all_entries(s) { if !s.nav.entries.contains(e) { s.nav.entries.push(e.clone()) } }
+    // The group that was open at the last run waits, empty, for machines that have not answered. From now on only a button closes it.
+    if s.nav.group.clone() is .Some(g) {
+        if has_members(s, g) || s.envs.any({ e => is_awaited(s, e.id) }) { s.nav.members = group_entries(s, g) } else { s.nav.group = .None }
+    }
+    s.has_order = true
+    forget_gone(mut s)
+    out.push(.Persist)
+}
+
+/// T3's order as it is now, without what was put aside since: of the open group, or of everything.
+priv fn arrange(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    if !s.laid_out { return }
+    if s.nav.group.clone() is .Some(g) { s.nav.members = group_entries(s, g) } else {
+        // What a machine has not listed yet keeps a place at the end.
+        let waiting = [e.clone() for e in s.nav.entries if !stands(s, e) && !is_free(s, e)]
+        s.nav.entries = all_entries(s)
+        for e in waiting { s.nav.entries.push(e.clone()) }
+    }
+    forget_gone(mut s)
+    s.page = 0
+    s.slots_changed_ms = now_ms
+    out.push(.Persist)
+}
+
+priv fn turn_page(mut s: State, forward: bool, now_ms: i64, mut out: Vec<Effect>) {
+    if if forward { s.page + 1 >= s.pages() } else { s.page == 0 } {
+        out.push(.Haptic { pulse: .Refuse })
+        return
+    }
+    s.page = if forward { s.page + 1 } else { s.page - 1 }
+    s.slots_changed_ms = now_ms
+    sweep(mut s)
+}
+
+/// Drafts of version 1 name no machine. Once every machine has answered and exactly one has the thread, it is that one.
+priv fn name_machines(mut s: State, mut out: Vec<Effect>) {
+    if s.envs.any({ e => is_awaited(s, e.id) }) { return }
+    for i in 0..s.drafts.len() {
+        if only_owner(s, s.drafts[i].thread) is .Some(k) { s.drafts[i].thread = k; out.push(.Persist) }
+    }
+    for i in 0..s.utterances.len() {
+        if s.utterances[i].target.clone() is .Some(t) {
+            if only_owner(s, t) is .Some(k) { s.utterances[i].target = .Some(k); out.push(.Persist) }
+        }
+    }
+}
+
+priv fn only_owner(s: State, k: Key) -> Option<Key> {
+    if !k.env.is_empty() { return .None }
+    let found: Option<Key> = .None
+    for p in s.places {
+        if p.gone || p.row.id != k.id { continue }
+        if found.is_some() { return .None }
+        found = .Some(p.key())
+    }
+    found
+}

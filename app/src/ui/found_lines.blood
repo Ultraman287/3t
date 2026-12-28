@@ -1,0 +1,41 @@
+/// The search page as rows: what was found, and which machines are still asked or were not. Pure.
+/// It stands in the place of the list, which stays as it was behind it.
+namespace threet.ui
+
+pub fn found_lines(s: threet.model.State) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let .Some(f) = s.nav.find else { return out }
+    if f.query.is_empty() {
+        out.push(hint_line("Hold the grip and say what you look for", "Words from a title, a project or a message."))
+        out.push(hint_line("Such as \"retry loop\"", "Few words find more. All of them must be there."))
+        out.push(hint_line("Nothing you say here is sent to an agent", "B or Y goes back to the list."))
+        return out
+    }
+    let home = s.envs.len() < 2
+    for h in f.hits {
+        let row = s.row_of(h.thread)
+        let mood: Mood = if row is .Some(r) { mood_of(r.status, r.unread) } else { .Quiet }
+        let text = match h.from {
+            .Title => if row is .Some(r) { one_line(r.preview) } else { "" }
+            .User => "You: ${one_line(h.snippet)}"
+            .Agent => one_line(h.snippet)
+        }
+        out.push(Line {
+            of: .Thread { thread: h.thread.clone() }, press: .Open, mood, title: one_line(h.title), text,
+            right: if home { h.project_name.clone() } else { s.env_name(h.thread.env) }, since_ms: h.at_ms, old: !s.is_live(h.thread.env),
+        })
+    }
+    if out.is_empty() && f.answered && f.waiting == 0 { out.push(hint_line("Nothing has all of these words", "Hold the grip and say fewer, or others.")) }
+    for m in f.missed { out.push(hint_line(if m == "The rest" { "The search was cut off" } else { "The messages on ${one_line(m)} were not searched" }, "")) }
+    out
+}
+
+priv fn hint_line(title: str, text: str) -> Line { Line { of: .Note { text: title.clone() }, title: title.clone(), text: text.clone() } }
+
+/// What was asked, and how it goes.
+pub fn found_title(s: threet.model.State) -> (str, str) {
+    let .Some(f) = s.nav.find else { return ("", "") }
+    if f.query.is_empty() { return ("Search", "") }
+    let n = f.hits.len()
+    (one_line("\u{201C}${f.query}\u{201D}"), facts([if n > 0 { "$n found" } else { "" }, if f.waiting > 0 || !f.answered { "searching" } else { "" }]))
+}

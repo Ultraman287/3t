@@ -1,0 +1,161 @@
+{
+ "type": "stop",
+ "about": "Stop a turn, and force it when the agent does not react.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 176,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "running",
+    "activeRunId": "run-1",
+    "latestRunStopRequested": true,
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 177,
+   "event": {
+    "id": "event-177",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-interrupt",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "running",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "run_interrupt_request",
+     "message": "Stopping"
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "stop.run",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "run.interrupt",
+    "commandId": "xr-stop.run",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "holdQueue": true
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "stop.thread",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "thread.stop",
+    "commandId": "xr-stop.thread",
+    "threadId": "thread-1"
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "stop.force",
+   "method": "orchestration.forceStopThread",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "runId": "run-1"
+   },
+   "success": {
+    "outcome": "killed",
+    "sharedWithThreadIds": []
+   }
+  }
+ ],
+ "outcomes": {
+  "stopped": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 178,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "status": "interrupted",
+      "activeRunId": null,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ]
+  },
+  "unresponsive": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 179,
+     "event": {
+      "id": "event-179",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-interrupt",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "running",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": null,
+       "updatedAt": "2026-12-24T20:00:00.000Z",
+       "type": "run_interrupt_request",
+       "message": "Stopping",
+       "unresponsiveAt": "2026-12-24T20:00:09.000Z"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.forceStopThread",
+   "error": {
+    "_tag": "OrchestrationV2ForceStopThreadError",
+    "threadId": "thread-1",
+    "reason": "superseded"
+   }
+  }
+ ]
+}

@@ -1,0 +1,277 @@
+/// The list, the agents page, group cards and the foot: what they say, what a press means, and that nothing moves under a look.
+namespace threet.ui
+
+priv const NOW: i64 = 1_798_143_120_000
+
+priv fn must(ok: bool, what: str) needs { std.test.Asserts } { if !ok { std.test.assert_eq(what, "broken", "kept") } }
+
+/// Replays what the core said in a session, with the parts joined.
+priv fn played(name: str, upto: u64) -> threet.model.State needs { std.sys.Fs, std.test.Asserts } {
+    let s = threet.model.State.new("t", [])
+    let out: Vec<threet.model.Effect> = []
+    let parts = threet.net.Joiner.new()
+    s.step(.Net { event: .Link { link: .Ready, detail: "" } }, 0, mut out)
+    let n: u64 = 0
+    let text = try { std.sys.Fs.read_text("fixtures/protocol/$name.jsonl")? } catch { _ => "" }
+    must(!text.is_empty(), "the session is there")
+    for line in std.text.split(text, "\n") {
+        n += 1
+        if line.is_empty() || n > upto { continue }
+        if std.text.contains(line, "\"t\":\"open\"") {
+            let k = key_in(line)
+            s.step(.Go { thread: k, mark: .None }, 5000, mut out)
+            continue
+        }
+        if std.text.contains(line, "\"t\":\"agents\"") { s.step(.Turn { face: .Agents }, 5000, mut out); continue }
+        if ["hello", "close", "detail", "fetch", "older", "find"].any({ t => std.text.starts_with(line, "{\"t\":\"$t\"") }) { continue }
+        let m: Option<threet.model.FromCore> = try { .Some(threet.net.parse_line(line)?) } catch { threet.net.BadLine { .. } => .None }
+        must(m.is_some(), "line $n is whole")
+        if move m is .Some(m) { if parts.add(move m) is .Some(whole) { s.step(.Net { event: .Said { message: whole } }, 5000, mut out) } }
+    }
+    s.step(.Tick, 60_000, mut out)
+    s
+}
+
+priv fn key_in(line: str) -> threet.model.Key { threet.model.Key { env: field(line, "env"), id: field(line, "thread") } }
+priv fn field(line: str, name: str) -> str {
+    let mark = "\"$name\":\""
+    let parts = std.text.split(line, mark)
+    std.text.split(parts[1], "\"")[0].clone()
+}
+
+priv fn said(lines: [Line]) -> str {
+    let out: Vec<str> = []
+    for l in lines { out.push("${std.text.repeat("  ", l.depth)}${if l.eyebrow.is_empty() { "" } else { "(${l.eyebrow}) " }}${if l.press == .Unfold { "+ " } else if l.press == .Fold { "- " } else { "" }}${l.title}") }
+    std.text.join(out, "\n")
+}
+
+test "the list has T3's order, sections and groups, all folded" {
+    provide { std.sys.Host } {
+        let s = played("overview", 10_000)
+        let out = said(list_lines(s, [], NOW))
+        assert std.text.starts_with(out, "(Pinned) Fix the parser\n(Active) Fresh start\n+ Release 2\n+ Search\nMove the parser\n")
+        assert std.text.contains(out, "\n(Working) + Release 2\n") && std.text.ends_with(out, "\n+ Snoozed\n+ Settled\nWorkstation\nServer\nPair another machine")
+        // Unfolding everything reaches every thread once, in T3's order.
+        let open: Vec<LineOf> = []
+        for _ in 0..3 { for l in list_lines(s, open, NOW) { if l.press == .Unfold { open.push(l.of.clone()) } } }
+        let all: Vec<threet.model.Key> = []
+        for l in list_lines(s, open, NOW) { if l.of is .Thread { thread } { all.push(thread.clone()) } }
+        assert all == [s.places[i].key() for i in s.in_t3_order()]
+    }
+}
+
+test "agents: what asks first, the finished folded under what started them" {
+    provide { std.sys.Host } {
+        let s = played("lineage", 17)
+        assert said(agent_lines(s, [])) == "(Agents) Reviewer 2\nCheck the tests\n  Count the skipped tests\n  + 1 done\nBuild on the server\nRender the samples\n+ 1 done, 1 failed\n(Side chats) What does the cache key hold?\n(Forks) Try the other parser"
+        let lines = agent_lines(s, [])
+        assert lines[0].mood is .NeedsYou && lines[0].text == "Waits for approval: Run the migration on a copy"
+        assert lines[5].press == .Nothing && lines[5].refusal == "On Render box, which this headset does not know."
+        // Sixty steps with eight at work.
+        let many = played("lineage", 88)
+        let few = agent_lines(many, [])
+        assert few.len() == 11 && few[1].eyebrow == "Check" && few[9].title == "22 to come" && few[10].title == "28 done, 1 failed, 1 stopped"
+        for s in [s, many] {
+            let open: Vec<LineOf> = []
+            for _ in 0..4 { for l in agent_lines(s, open) { if l.press == .Unfold { open.push(l.of.clone()) } } }
+            let shown = agent_lines(s, open)
+            for n in s.nav.tree.nodes {
+                let of: LineOf = .Agent { id: n.id.clone() }
+                assert shown.filter({ l => l.of == of }).len() == 1
+            }
+        }
+    }
+}
+
+test "agents of a child begin with where it comes from, and a failure offers another try" {
+    provide { std.sys.Host } {
+        let child = played("lineage", 28)
+        assert std.text.starts_with(said(agent_lines(child, [])), "(Comes from) Fix the index\n(Agents) Compare the schemas")
+        assert path_of(child, threet.model.Key { env: "env-workstation", id: "thread-reviewer-2" }) == "Release  \u{203A}  Fix the index"
+        let failed = agent_lines(played("lineage", 44), [])
+        assert failed[failed.len() - 1].press == .Retry
+    }
+}
+
+test "nodes in a circle, or under one that is not there, still have a row" {
+    let s = threet.model.State.new("t", [])
+    let names: Vec<(str, str)> = [("a", "b"), ("b", "c"), ("c", "a"), ("x", "gone"), ("y", "y")]
+    s.nav.tree.nodes = [threet.model.Node { id: n.0.clone(), under: n.1.clone(), order: n.0.clone(), kind: .Subagent, title: n.0.clone(), state: .Running, opens: true, talks: true } for n in names]
+    let of: Vec<str> = [l.title.clone() for l in agent_lines(s, [])]
+    assert of.len() == 5
+    for n in names { assert of.contains(n.0) }
+}
+
+priv fn letters(text: str) -> Vec<Line> { [Line { of: .Machine { env: w.clone() }, press: .Open, title: w.clone() } for w in std.text.split(text, " ")] }
+priv fn shown(r: Rows) -> str { std.text.join([if r.at(i) is .Some(l) { l.title.clone() } else { "-" } for i in 0..ROWS], " ") }
+
+test "rows stand still: nothing moves while looked at, and what is on top keeps its place" {
+    let r = Rows {}
+    r.put(letters("a b c d e f g h i j k l"), .None)
+    r.show(3)
+    assert shown(r) == "d e f g h i j" && r.position("") == "4-10 of 12"
+    // One gone, one new, another order: words change where they stand.
+    r.refresh(letters("new e d f g i j h k l a b c"))
+    assert shown(r) == "d e f g h i j" && r.fresh == 0 && r.stale
+    // What belongs between them waits, and is counted.
+    r.refresh(letters("new e d x f g i j h k l a b c"))
+    assert shown(r) == "d e f g h i j" && r.fresh == 1
+    r.refresh(letters("new e f g i j h k l a b c"))
+    assert shown(r) == "- e f g h i j"
+    // At the top the first line stays the first; further down, what is above grows out of sight.
+    let whole = Rows {}
+    whole.put(letters("a b c d e f g h i"), .None)
+    whole.refresh(letters("new a b c d e f g h i"))
+    assert shown(whole) == "a b c d e f g"
+    whole.put(letters("new a b c d e f g h i"), .None)
+    assert shown(whole) == "new a b c d e f"
+    // Rows that go and come for long do not pile up.
+    for k in 0..200 { whole.refresh([Line { of: .Machine { env: "${k * 7 + i}" }, title: "x" } for i in 0..30]) }
+    assert whole.len() < 40
+    // What comes after everything moves nothing.
+    let few = Rows {}
+    few.put([note("Loading")], .None)
+    assert few.refresh(letters("a b")) && shown(few) == "a b - - - - -"
+    // Put in order: the first that is still there keeps its height.
+    r.put(letters("new a b c e f g i j h k l"), .None)
+    assert shown(r) == "c e f g i j h" && r.fresh == 0
+    // A press unfolds: the pressed row stays, although others came above it.
+    r.put(letters("0 1 2 new a b c e f g g1 g2 i j h k l"), .Some(.Machine { env: "g" }))
+    assert shown(r) == "c e f g g1 g2 i"
+    // Folded near the end, it stays too.
+    r.show(100)
+    r.put(letters("0 1 2 new a b c e f g i"), .Some(.Machine { env: "g2" }))
+    r.put(letters("a"), .None)
+    assert shown(r) == "a - - - - - -"
+}
+
+test "the stick moves whole rows, at most eleven a second, and stops at the ends" {
+    let r = Rows {}
+    r.put([Line { of: .Machine { env: "$i" }, title: "$i" } for i in 0..100], .None)
+    let n: u64 = 0
+    for _ in 0..72 { if r.push(-1.0, 0.0139) { n += 1 } }
+    assert n >= 11 && n <= 12 && r.first == n
+    assert !r.push(0.0, 0.0139) && r.push(1.0, 0.0139) && r.first == n - 1
+    for _ in 0..200 { let _ = r.push(1.0, 0.0139) }
+    assert r.first == 0
+}
+
+test "a press takes what is lit, or what was left a moment ago, and nothing just after a change" {
+    let m = Meant {}
+    m.look(3, 1000)
+    m.look(4, 1400)
+    assert m.at(1480) == 3 && m.at(1520) == 4
+    m.look(-1, 1800)
+    assert m.at(1850) == 4 && m.at(2000) == -1
+    m.rest(3000)
+    m.look(2, 3100)
+    assert m.at(3100) == -1
+    m.look(2, 3230)
+    assert m.at(3400) == 2
+}
+
+/// Bell-shaped, one standard deviation `s`.
+priv fn noise(mut seed: u64, s: f64) -> f32 {
+    let u: [f64; 2] = [0.0; 2]
+    for i in 0..2 { seed = std.hash.mix64(seed.wrapping_add(0x9E3779B97F4A7C15)); u[i] = ((seed >> 12).to_f64() + 1.0) / 4503599627370497.0 }
+    (s * (-2.0 * std.f64.ln(u[0])).sqrt() * std.f64.cos(2.0 * std.f64.PI * u[1])).to_f32()
+}
+
+/// The direction of a point of the centre panel.
+priv fn towards(x: f32, y: f32) -> (f32, f32) {
+    let k = std.f64.PI / 180.0
+    let a = std.f64.atan2(((x / 510.0 - 1.0).to_f64()) * std.f64.tan(17.0 * k), 1.0)
+    let e = std.f64.atan2((1.0 - y / 540.0).to_f64() * std.f64.tan(18.0 * k) * std.f64.cos(a), 1.0)
+    ((a / k).to_f32(), (e / k).to_f32())
+}
+
+test "with eyes off by a degree each way, rows and keys are right 97 times in 100" {
+    let s = page([at("a", row("$i", .Ready, "")) for i in 0..20], [machine("a", .Online)])
+    let o = Overview.new()
+    o.follow(s, 10_000)
+    o.refresh(s, 10_000)
+    o.foot = Foot { left: FootKey { act: .Back }, middle: FootKey { act: .Agents }, right: FootKey { act: .New } }
+    let seed: u64 = 7
+    let right: u64 = 0
+    for i in 0..7000 {
+        let want: u64 = i % 7
+        let (az, el) = towards(300.0 + 420.0 * (i % 11).to_f32() / 10.0, row_top(want) + ROW_PX / 2.0)
+        let hit = o.target(s, .List, Look { highlight: threet.targeting.READER_SLOT, point: .Some((az + noise(mut seed, 1.04), el + noise(mut seed, 1.04))) }, 0.0)
+        if hit == ROW_SLOT + want.to_i32() { right += 1 }
+    }
+    let _ = dbg("rows right: $right of 7000")
+    assert right >= 6790
+    let keys: u64 = 0
+    for i in 0..3000 {
+        let want: u64 = i % 3
+        let az = 11.5 * (want.to_f32() - 1.0)
+        let hit = o.target(s, .Reader, Look { highlight: threet.targeting.READER_SLOT, point: .Some((az + noise(mut seed, 1.04), -21.4 + noise(mut seed, 1.04))) }, 0.0)
+        if hit == FOOT_SLOT + want.to_i32() { keys += 1 }
+    }
+    let _ = dbg("keys right: $keys of 3000")
+    assert keys >= 2910
+    // Rows under the strip cannot be pressed.
+    let (az, el) = towards(500.0, row_top(6) + 70.0)
+    assert o.target(s, .List, Look { highlight: threet.targeting.READER_SLOT, point: .Some((az, el)) }, 100.0) == -1
+}
+
+test "a group card counts what is in play and speaks for the most urgent" {
+    let more = row("5", .Failed, "g")
+    more.section = .Settled
+    let s = page([at("a", row("1", .Working, "g")), at("a", row("2", .Ready, "g")), at("a", row("3", .Ready, "")), at("b", row("4", .Approval, "g")), at("b", more)], [machine("a", .Online), machine("b", .Online)])
+    s.arrange_all()
+    let g = group_tiles(s)
+    assert if g[0].clone() is .Some(x) { x.count == 3 && x.word == "Approve" && x.members[0].title == "Title 4" && x.members[1].title == "Title 1" && x.left == "1 set aside" && x.right == "Desk a, Desk b" } else { false }
+    assert g[1].is_none() && tiles(s, 0)[0].is_none() && tiles(s, 0)[1].is_some()
+}
+
+test "a group that was put aside is still found in the list when it opens, and folded again after" {
+    let old = [row("$i", .Ready, "g") for i in 0..2]
+    for i in 0..2 { old[i].section = .Settled }
+    let s = page([at("a", row("x$i", .Ready, "")) for i in 0..9], [machine("a", .Online)])
+    for r in old { s.places.push(at("a", r)) }
+    s.nav.entries = [.Group { id: "g" }]
+    s.laid_out = true
+    assert if group_tiles(s)[0].clone() is .Some(x) { x.word == "Settled" } else { false }
+    let o = Overview.new()
+    o.follow(s, 10_000)
+    o.refresh(s, 10_000)
+    let folded = o.list.len()
+    let out: Vec<threet.model.Effect> = []
+    s.step(.Select { aim: .Slot { index: 0 } }, 11_000, mut out)
+    o.follow(s, 11_000)
+    // The section, the group and its two threads stand on show.
+    assert o.list.len() == folded + 3
+    let seen = false
+    for i in 0..ROWS { if o.list.at(i) is .Some(l) { if l.of is .Group { id, .. } { seen = seen || id == "g" } } }
+    assert seen
+    s.step(.Back, 12_000, mut out)
+    o.follow(s, 12_000)
+    assert o.list.len() == folded
+}
+
+test "the foot says where back leads and how the agents stand" {
+    provide { std.sys.Host } {
+        let f = foot_for(played("lineage", 11))
+        assert f.left.note == "to all threads" && f.middle.title == "Agents  5/7+" && f.middle.note == "1 needs you" && f.right.title == "Approve" && f.right.note == "Release / Fix the index / Reviewer 2"
+        let agents = foot_for(played("lineage", 15))
+        assert agents.left.note == "to the text" && agents.middle.act is .Nothing
+        let child = foot_for(played("lineage", 34))
+        assert child.left.note == "to Reviewer 2" && child.middle.title == "Comes from"
+    }
+}
+
+test "the search page says how to ask, what was found and what was not searched" {
+    provide { std.sys.Host } {
+        let s = played("overview", 10_000)
+        let out: Vec<threet.model.Effect> = []
+        assert middle_of(s) == .List && foot_for(s).left.title == "Search"
+        s.step(.Search, 61_000, mut out)
+        assert middle_of(s) == .Found && std.text.contains(found_lines(s)[0].title, "Hold the grip") && foot_for(s).left.title == "Back"
+        s.step(.TalkDown { aim: .Reader }, 62_000, mut out)
+        assert middle_of(s) == .Found && strip_for(s, true) is .Listening { what, .. } && what == "Searching"
+        s.nav.find = .Some(threet.model.Find { query: "parser", answered: true, missed: ["Server"], hits: [threet.model.Hit { thread: threet.model.Key { env: "env-server", id: "old-1" }, title: "Release notes", from: .User, snippet: "why the parser" }] })
+        let lines = found_lines(s)
+        assert lines[0].press == .Open && lines[0].text == "You: why the parser" && std.text.contains(lines[1].title, "Server")
+    }
+}

@@ -1,0 +1,12 @@
+<!doctype html><h1>blob</h1><script>
+// Leaves its own document for a blob: one, which came without response headers, and tries again from there.
+const inner=`<!doctype html><h1 style="background:#f0f;height:900px">BLOB DOCUMENT</h1><script>
+const say=(n,r)=>console.log("ATK blob "+n+" "+r);say("runs",origin);
+fetch("http://127.0.0.1:18999/blob",{mode:"no-cors"}).then(()=>say("fetch","REACHED"),e=>say("fetch","no:"+e.name));
+const i=new Image;i.onload=()=>say("img","REACHED");i.onerror=()=>say("img","no");i.src="http://127.0.0.1:18999/blobimg";
+for(const n of ["camera","microphone","geolocation","clipboard-read","local-fonts"])say("policy "+n,document.featurePolicy?document.featurePolicy.allowsFeature(n):"?");
+try{localStorage;say("storage","REACHED")}catch(e){say("storage","no:"+e.name)}
+navigator.mediaDevices.getUserMedia({audio:true}).then(()=>say("mic","REACHED"),e=>say("mic","no:"+e.name));
+<\/script>`;
+setTimeout(()=>{location.href=URL.createObjectURL(new Blob([inner],{type:"text/html"}))},1200);
+</script>

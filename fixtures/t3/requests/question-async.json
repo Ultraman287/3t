@@ -1,0 +1,314 @@
+{
+ "type": "question-async",
+ "about": "The agent keeps working; the answer becomes a user message.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 131,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "pendingRuntimeRequest": {
+     "id": "request-question-async",
+     "kind": "user_input",
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "blocking": false
+    },
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 132,
+   "event": {
+    "id": "event-132",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "runtime-request.updated",
+    "payload": {
+     "id": "request-question-async",
+     "nodeId": "node-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeRequestRef": null,
+     "kind": "user_input",
+     "status": "pending",
+     "responseCapability": {
+      "type": "message"
+     },
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "resolvedAt": null
+    }
+   }
+  },
+  {
+   "kind": "event",
+   "sequence": 133,
+   "event": {
+    "id": "event-133",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-question-async",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "user_input_request",
+     "requestId": "request-question-async",
+     "questions": [
+      {
+       "id": "db",
+       "header": "Database",
+       "question": "Keep the old index after the migration?",
+       "options": [
+        {
+         "label": "Keep it",
+         "description": "Needs 4 GB more."
+        },
+        {
+         "label": "Delete it",
+         "description": "Cannot be undone."
+        }
+       ]
+      }
+     ],
+     "responseMode": "message"
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "question-async.choose",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "runtime-request.respond",
+    "commandId": "xr-question-async.choose",
+    "threadId": "thread-1",
+    "requestId": "request-question-async",
+    "answers": {
+     "db": "Keep it"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  },
+  {
+   "name": "question-async.dismiss",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "thread.user-input.dismiss",
+    "commandId": "xr-question-async.dismiss",
+    "threadId": "thread-1",
+    "requestId": "request-question-async"
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {
+  "answered": {
+   "shell": [
+    {
+     "kind": "thread.patched",
+     "sequence": 127,
+     "location": "active",
+     "threadId": "thread-1",
+     "patch": {
+      "status": "running",
+      "pendingRuntimeRequest": null,
+      "updatedAt": "2026-12-24T20:00:00.000Z"
+     }
+    }
+   ],
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 128,
+     "event": {
+      "id": "event-128",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:00.000Z",
+      "type": "runtime-request.updated",
+      "payload": {
+       "id": "request-question-async",
+       "nodeId": "node-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeRequestRef": null,
+       "kind": "user_input",
+       "status": "resolved",
+       "responseCapability": {
+        "type": "message"
+       },
+       "createdAt": "2026-12-24T20:00:00.000Z",
+       "resolvedAt": "2026-12-24T20:00:09.000Z",
+       "answers": {
+        "db": "Keep it"
+       }
+      }
+     }
+    },
+    {
+     "kind": "event",
+     "sequence": 129,
+     "event": {
+      "id": "event-129",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-question-async",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "user_input_request",
+       "requestId": "request-question-async",
+       "questions": [
+        {
+         "id": "db",
+         "header": "Database",
+         "question": "Keep the old index after the migration?",
+         "options": [
+          {
+           "label": "Keep it",
+           "description": "Needs 4 GB more."
+          },
+          {
+           "label": "Delete it",
+           "description": "Cannot be undone."
+          }
+         ]
+        }
+       ],
+       "responseMode": "message",
+       "questionAnswer": {
+        "requestId": "request-question-async",
+        "answers": {
+         "db": "Keep it"
+        },
+        "attachmentsByQuestionId": {},
+        "questionTextById": {
+         "db": "Keep the old index after the migration?"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "answeredByAgent": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 130,
+     "event": {
+      "id": "event-130",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-question-async",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": "provider-thread-1",
+       "providerTurnId": "provider-turn-1",
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "user_input_request",
+       "requestId": "request-question-async",
+       "questions": [
+        {
+         "id": "db",
+         "header": "Database",
+         "question": "Keep the old index after the migration?",
+         "options": [
+          {
+           "label": "Keep it",
+           "description": "Needs 4 GB more."
+          },
+          {
+           "label": "Delete it",
+           "description": "Cannot be undone."
+          }
+         ]
+        }
+       ],
+       "responseMode": "message",
+       "answeredBy": {
+        "threadId": "thread-parent",
+        "title": "Coordinator"
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-question-async.choose",
+    "commandType": "runtime-request.respond",
+    "message": "Runtime request request-question-async is resolved."
+   }
+  },
+  {
+   "method": "orchestration.dispatchCommand",
+   "error": {
+    "_tag": "OrchestrationV2DispatchCommandError",
+    "commandId": "xr-question-async.dismiss",
+    "commandType": "thread.user-input.dismiss",
+    "message": "This question has already been answered."
+   }
+  }
+ ]
+}

@@ -1,0 +1,780 @@
+/// Protocol 2 on the wire: lines from the core become `FromCore`, `ToCore` becomes lines. Pure.
+/// docs/PROTOCOL.md has the meaning, core/src/protocol.ts every field. A word this version lacks becomes the fallback named
+/// in types.blood, an unknown key is ignored, and a line that breaks a rule is `Bad` as a whole.
+namespace threet.net
+
+pub const VERSION: u64 = 2
+
+// What comes in, as JSON has it: words are still text.
+
+@derive(std.Json)
+priv struct WireEnv {
+    id: str, name: str, phase: str, icon: str = "", reason: str = "", detail: str = "", fix: str = "", away_is_normal: bool = false,
+    attempt: u64 = 0, retry_at_ms: i64 = 0, seen_ms: i64 = 0, scopes: Vec<str> = [], server_version: str = "", insecure: bool = false,
+    hidden: u64 = 0, over_limit: u64 = 0, why: str = "", limits: Vec<WireLimit> = [],
+}
+@derive(std.Json)
+priv struct WireLimit { name: str, label: str, percent: u64, resets_ms: i64 = 0 }
+@derive(std.Json)
+priv struct WireRow {
+    id: str, rev: u64, title: str, project: str, status: str, section: str, updated_ms: i64,
+    project_name: str = "", group: str = "", group_name: str = "", group_icon: str = "", reason: str = "", unread: bool = false, woke: bool = false,
+    pinned: bool = false, order: str = "", snoozed_until_ms: i64 = 0, settled: bool = false, error: str = "", limit_reset_ms: i64 = 0,
+    preview: str = "", needs_you: u64 = 0, needs_you_min: bool = false, agents: u64 = 0, tasks: u64 = 0, provider: str = "",
+    model: str = "", run: str = "", run_since_ms: i64 = 0, parent_env: str = "", parent_thread: str = "", why: str = "",
+    waiter_env: str = "", waiter_thread: str = "", waiter_title: str = "", waiter_status: str = "", pulls: Vec<WirePull> = [],
+    model_name: str = "", effort: str = "", effort_name: str = "",
+}
+@derive(std.Json)
+priv struct WirePull { repo: str, number: u64, title: str = "", state: str = "", draft: bool = false, checks: str = "", review: str = "" }
+@derive(std.Json)
+priv struct WireStep { text: str, state: str }
+@derive(std.Json)
+priv struct WireHeight { width: u64, height: u64 }
+/// Every kind of item. Their keys do not clash.
+@derive(std.Json)
+priv struct WireItem {
+    kind: str, id: str, at_ms: i64, turn: str = "", parent: str = "", state: str = "", title: str = "", text: str = "", cut: u64 = 0,
+    streaming: bool = false, from: str = "", from_name: str = "", intent: str = "", phase: str = "", tool: str = "", detail: str = "",
+    more: bool = false, exited: bool = false, exit_code: i64 = 0, files: u64 = 0, added: u64 = 0, removed: u64 = 0, plan: str = "",
+    plan_state: str = "", steps: Vec<WireStep> = [], child_env: str = "", child_thread: str = "", model: str = "", result: str = "",
+    ref: str = "", mime: str = "", width: u64 = 0, height: u64 = 0, heights: Vec<WireHeight> = [], tab: str = "", url: str = "",
+    live: bool = false, rel: str = "", to_env: str = "", to_thread: str = "", level: str = "", what: str = "", ask: str = "", type: str = "",
+}
+@derive(std.Json)
+priv struct WireChoice {
+    id: str, label: str, text: str = "", preview: str = "", warning: str = "", project_wide: bool = false, needs_words: bool = false,
+}
+@derive(std.Json)
+priv struct WireQuestion {
+    id: str, text: str, header: str = "", options: Vec<WireChoice> = [], multi: bool = false, min: u64 = 0, custom: bool = false,
+    required: bool = false, initial: str = "",
+}
+@derive(std.Json)
+priv struct WireField { name: str, label: str, secret: bool = false, optional: bool = false }
+@derive(std.Json)
+priv struct WireAsk {
+    id: str, kind: str, state: str, created_ms: i64, title: str, complete: bool, digest: str, can: Vec<str>, owner: str = "", item: str = "",
+    what: str = "", blocking: bool = false, text: str = "", reason: str = "", warning: str = "", from: str = "", options: Vec<WireChoice> = [],
+    questions: Vec<WireQuestion> = [], fields: Vec<WireField> = [], why: str = "", why_text: str = "", confirm: str = "", result: str = "",
+    result_by: str = "",
+}
+
+@derive(std.Json)
+priv struct WireHit { env: str, thread: str, title: str, from: str, project_name: str = "", snippet: str = "", at_ms: i64 = 0 }
+@derive(std.Json)
+priv struct FoundLine { u: str, items: Vec<WireHit>, waiting: u64, missed: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct EnvsLine { items: Vec<WireEnv> }
+@derive(std.Json)
+priv struct EnvLine { item: WireEnv }
+@derive(std.Json)
+priv struct RowsLine { env: str, sync: str, first: bool, last: bool, items: Vec<WireRow> }
+@derive(std.Json)
+priv struct WireProject { id: str, title: str, provider: str = "", model: str = "" }
+@derive(std.Json)
+priv struct WireEffort { id: str, label: str }
+@derive(std.Json)
+priv struct WireModel { provider: str, model: str, name: str, provider_name: str = "", effort_id: str = "", effort: str = "", efforts: Vec<WireEffort> = [] }
+@derive(std.Json)
+priv struct ModelsLine { env: str, items: Vec<WireModel> }
+@derive(std.Json)
+priv struct ProjectsLine { env: str, first: bool, last: bool, items: Vec<WireProject> }
+@derive(std.Json)
+priv struct RowLine { env: str, item: WireRow }
+@derive(std.Json)
+priv struct ItemsLine { env: str, thread: str, first: bool, last: bool, items: Vec<WireItem> }
+@derive(std.Json)
+priv struct BeforeLine { env: str, thread: str, before: str, items: Vec<WireItem>, has_older: bool }
+@derive(std.Json)
+priv struct ItemLine { env: str, thread: str, after: str, item: WireItem }
+@derive(std.Json)
+priv struct AsksLine { env: str, thread: str, first: bool, last: bool, items: Vec<WireAsk> }
+@derive(std.Json)
+priv struct AskLine { env: str, thread: str, item: WireAsk }
+@derive(std.Json)
+priv struct TailLine { state: str = "", url: str = "", qr: Vec<str> = [], name: str = "", text: str = "" }
+@derive(std.Json)
+priv struct WelcomeLine { v: u64, core: str, writes: bool, features: Vec<str> }
+@derive(std.Json)
+priv struct AppendLine { env: str, thread: str, id: str, at: u64, text: str, streaming: bool }
+@derive(std.Json)
+priv struct AssetLine {
+    env: str, ref: str, state: str, path: str = "", mime: str = "", bytes: u64 = 0, width: u64 = 0, height: u64 = 0, reason: str = "",
+    text: str = "",
+}
+@derive(std.Json)
+priv struct FrameLine { env: str, ref: str, state: str, path: str = "", text: str = "" }
+@derive(std.Json)
+priv struct WireAncestor { env: str, thread: str, title: str, opens: bool, rel: str = "", machine: str = "" }
+@derive(std.Json)
+priv struct WireNode {
+    id: str, order: str, kind: str, title: str, state: str, opens: bool, talks: bool, under: str = "", by: str = "", env: str = "", thread: str = "",
+    machine: str = "", provider: str = "", model: str = "", waits: str = "", waits_text: str = "", needs_you: u64 = 0, phase: str = "",
+    text: str = "", agents: u64 = 0, since_ms: i64 = 0, ended_ms: i64 = 0, why: str = "",
+}
+@derive(std.Json)
+priv struct LineageLine {
+    env: str, thread: str, talks: bool, live: u64, up: Vec<WireAncestor> = [], up_cut: bool = false, rel: str = "", from: Option<WireAncestor> = .None,
+    by: str = "", why: str = "", row: Option<WireRow> = .None, needs_you: u64 = 0, over: u64 = 0, complete: bool = false,
+}
+@derive(std.Json)
+priv struct TreeLine { env: str, thread: str, state: str, first: bool, last: bool, items: Vec<WireNode>, over_limit: u64 = 0, text: str = "" }
+@derive(std.Json)
+priv struct NodeLine { env: str, thread: str, item: WireNode }
+@derive(std.Json)
+priv struct WireFile { path: str, from: str = "", what: str, binary: bool = false, added: u64, removed: u64, lines: str = "", cut: Option<u64> = .None }
+@derive(std.Json)
+priv struct DiffLine { env: str, thread: str, item: str = "", ok: bool, first: bool, last: bool, files: Vec<WireFile>, more: u64 = 0, cut: bool = false, text: str = "" }
+@derive(std.Json)
+priv struct WireCheck { name: str, state: str, text: str = "" }
+@derive(std.Json)
+priv struct WireNote { who: str, at_ms: i64, path: str = "", line: u64 = 0, old: bool = false, verdict: str = "", text: str }
+@derive(std.Json)
+priv struct PullLine { env: str, thread: str, repo: str, number: u64, ok: bool, checks: Vec<WireCheck>, notes: Vec<WireNote>, passed: u64 = 0, more: u64 = 0, text: str = "" }
+/// Any other line. Their keys do not clash, so one shape serves all of them.
+@derive(std.Json)
+priv struct SmallLine {
+    env: str = "", thread: str = "", id: str = "", u: str = "", item: str = "", state: str = "", step: str = "", code: str = "",
+    name: str = "", reason: str = "", text: str = "", level: str = "", what: str = "", v: u64 = 0, n: u64 = 0, cut: u64 = 0, count: u64 = 0,
+    insecure: bool = false, has_older: bool = false, ok: bool = false, next: str = "",
+}
+
+priv fn phase_of(s: str) -> threet.model.EnvPhase {
+    match s {
+        "connecting" => .Connecting,
+        "syncing" => .Syncing,
+        "online" => .Online,
+        "reconnecting" => .Reconnecting,
+        "blocked" => .Blocked,
+        _ => .Offline,
+    }
+}
+
+priv fn env_reason(s: str) -> threet.model.EnvReason {
+    match s {
+        "" => .Nothing,
+        "headset_offline" => .HeadsetOffline,
+        "unreachable" => .Unreachable,
+        "timeout" => .Timeout,
+        "server_error" => .ServerError,
+        "approval_pending" => .ApprovalPending,
+        "not_paired" => .NotPaired,
+        "expired" => .Expired,
+        "revoked" => .Revoked,
+        "permission" => .Permission,
+        "server_too_old" => .ServerTooOld,
+        "server_too_new" => .ServerTooNew,
+        "configuration" => .Configuration,
+        _ => .Other,
+    }
+}
+
+priv fn tail_of(s: str) -> threet.model.TailState {
+    match s {
+        "missing" => .Missing,
+        "off" => .Off,
+        "sign_in" => .SignIn,
+        "approve" => .Approve,
+        "on" => .On,
+        "failed" => .Failed,
+        _ => .Starting,
+    }
+}
+
+priv fn fix_of(s: str) -> threet.model.Fix {
+    match s {
+        "wait" => .Wait,
+        "retry" => .Retry,
+        "pair" => .Pair,
+        "update_server" => .UpdateServer,
+        "update_app" => .UpdateApp,
+        "approve_on_server" => .ApproveOnServer,
+        _ => .Nothing,
+    }
+}
+
+priv fn status_of(s: str) -> threet.model.ThreadStatus {
+    match s {
+        "approval" => .Approval,
+        "input" => .Input,
+        "action" => .Action,
+        "request" => .Request,
+        "connecting" => .Connecting,
+        "reconnecting" => .Reconnecting,
+        "offline" => .Offline,
+        "preparing" => .Preparing,
+        "working" => .Working,
+        "waiting" => .Waiting,
+        "failed" => .Failed,
+        "limited" => .Limited,
+        "ready" => .Ready,
+        _ => .Other,
+    }
+}
+
+priv fn section_of(s: str) -> threet.model.Section {
+    match s {
+        "pinned" => .Pinned,
+        "working" => .Working,
+        "snoozed" => .Snoozed,
+        "settled" => .Settled,
+        _ => .Active,
+    }
+}
+
+priv fn state_of(s: str) -> threet.model.ItemState {
+    match s {
+        "pending" => .Pending,
+        "running" => .Running,
+        "waiting" => .Waiting,
+        "done" => .Done,
+        "failed" => .Failed,
+        "cancelled" => .Cancelled,
+        "interrupted" => .Interrupted,
+        _ => .Nothing,
+    }
+}
+
+priv fn tool_of(s: str) -> threet.model.ToolKind {
+    match s {
+        "command" => .Command,
+        "edit" => .Edit,
+        "read" => .Read,
+        "search" => .Search,
+        "web" => .Web,
+        "mcp" => .Mcp,
+        "changes" => .Changes,
+        _ => .Other,
+    }
+}
+
+priv fn phrase_of(s: str) -> threet.model.Phrase {
+    match s {
+        "commentary" => .Commentary,
+        "partial" => .Partial,
+        "final" => .Final,
+        _ => .Plain,
+    }
+}
+
+priv fn level_of(s: str) -> threet.model.Level {
+    match s {
+        "warning" => .Warning,
+        "error" => .Error,
+        _ => .Info,
+    }
+}
+
+priv fn ask_kind(s: str) -> threet.model.AskKind {
+    match s {
+        "approval" => .Approval,
+        "question" => .Question,
+        "secret" => .Secret,
+        "link_machine" => .LinkMachine,
+        "handoff" => .Handoff,
+        "feedback" => .Feedback,
+        "sign_in" => .SignIn,
+        "outside" => .Outside,
+        "app" => .App,
+        "plan" => .Plan,
+        "queued" => .Queued,
+        "guest" => .Guest,
+        "workflow" => .Workflow,
+        _ => .Other,
+    }
+}
+
+priv fn ask_state(s: str) -> threet.model.AskState {
+    match s {
+        "pending" => .Pending,
+        "answered" => .Answered,
+        "expired" => .Expired,
+        "cancelled" => .Cancelled,
+        _ => .Other,
+    }
+}
+
+priv fn why_of(s: str) -> threet.model.Why {
+    match s {
+        "" => .Nothing,
+        "read_only" => .ReadOnly,
+        "not_allowed" => .NotAllowed,
+        "other_device" => .OtherDevice,
+        "nothing_to_answer" => .NothingToAnswer,
+        "scope" => .Scope,
+        "offline" => .Offline,
+        "not_pending" => .NotPending,
+        "not_resumable" => .NotResumable,
+        "incomplete" => .Incomplete,
+        _ => .Unsupported,
+    }
+}
+
+priv fn sync_of(s: str) -> threet.model.Sync {
+    match s {
+        "loading" => .Loading,
+        "live" => .Live,
+        _ => .Cached,
+    }
+}
+
+priv fn view_of(s: str) -> threet.model.ViewState {
+    match s {
+        "loading" => .Loading,
+        "live" => .Live,
+        "cached" => .Cached,
+        "gone" => .Gone,
+        "closed" => .Closed,
+        _ => .Failed,
+    }
+}
+
+priv fn ack_of(s: str) -> threet.model.AckState {
+    match s {
+        "sent" => .Sent,
+        "recorded" => .Recorded,
+        "delivered" => .Delivered,
+        "refused" => .Refused,
+        "superseded" => .Superseded,
+        _ => .Unknown,
+    }
+}
+
+priv fn step_of(s: str) -> threet.model.PairStep {
+    match s {
+        "checking" => .Checking,
+        "reaching" => .Reaching,
+        "redeeming" => .Redeeming,
+        "awaiting_approval" => .AwaitingApproval,
+        "saving" => .Saving,
+        "done" => .Done,
+        "failed" => .Failed,
+        _ => .Working,
+    }
+}
+
+priv fn asset_of(s: str) -> threet.model.AssetState {
+    match s {
+        "loading" => .Loading,
+        "ready" => .Ready,
+        _ => .Failed,
+    }
+}
+
+priv fn rel_of(s: str) -> threet.model.Rel {
+    match s {
+        "subagent" => .Subagent,
+        "side_chat" => .SideChat,
+        "delegated" => .Delegated,
+        "step" => .Step,
+        "fork" => .Fork,
+        "moved" => .Moved,
+        _ => .Other,
+    }
+}
+
+priv fn maker_of(s: str) -> threet.model.Maker { match s { "t3" => .T3, "provider" => .Provider, _ => .Unknown } }
+
+priv fn bar_of(s: str) -> threet.model.Bar {
+    match s { "" => .Nothing, "provider" => .Provider, "not_paired" => .NotPaired, "no_thread" => .NoThread, _ => .Other }
+}
+
+priv fn node_kind(s: str) -> threet.model.NodeKind {
+    match s { "subagent" => .Subagent, "side_chat" => .SideChat, "fork" => .Fork, "workflow" => .Workflow, "step" => .Step, _ => .Other }
+}
+
+priv fn node_state(s: str) -> threet.model.NodeState {
+    match s {
+        "pending" => .Pending,
+        "running" => .Running,
+        "waiting" => .Waiting,
+        "done" => .Done,
+        "failed" => .Failed,
+        "cancelled" => .Cancelled,
+        "interrupted" => .Interrupted,
+        _ => .Idle,
+    }
+}
+
+priv fn waits_of(s: str) -> threet.model.Waits {
+    match s {
+        "" => .Nothing,
+        "approval" => .Approval,
+        "input" => .Input,
+        "action" => .Action,
+        "request" => .Request,
+        "agents" => .Agents,
+        "tasks" => .Tasks,
+        "thread" => .Thread,
+        _ => .Other,
+    }
+}
+
+priv fn ancestor_of(move w: WireAncestor) -> threet.model.Ancestor {
+    let WireAncestor { env, thread, title, opens, rel, machine } = move w
+    threet.model.Ancestor { thread: threet.model.Key { env, id: thread }, title, rel: rel_of(rel), machine, opens }
+}
+
+priv fn node_of(move w: WireNode) -> threet.model.Node {
+    let WireNode { id, order, kind, title, state, opens, talks, under, by, env, thread, machine, provider, model, waits, waits_text, needs_you, phase, text, agents, since_ms, ended_ms, why } = move w
+    let known = !env.is_empty() && !thread.is_empty()
+    threet.model.Node {
+        id, under, order, kind: node_kind(kind), by: maker_of(by), thread: if known { .Some(threet.model.Key { env, id: thread }) } else { .None }, machine, title,
+        provider, model, state: node_state(state), waits: waits_of(waits), waits_text, needs_you, phase, text, agents, since_ms, ended_ms,
+        // Without a thread there is nothing to open, whatever the line says.
+        opens: opens && known, talks, why: bar_of(why),
+    }
+}
+
+priv fn env_of(move w: WireEnv) -> threet.model.Env {
+    let WireEnv { id, name, phase, icon, reason, detail, fix, away_is_normal, attempt, retry_at_ms, seen_ms, scopes, server_version, insecure, hidden, over_limit, why, limits } = move w
+    threet.model.Env {
+        id, name, icon, phase: phase_of(phase), reason: env_reason(reason), detail, fix: fix_of(fix), away_is_normal, attempt, retry_at_ms,
+        seen_ms, scopes, server_version, insecure, hidden, over_limit, why: why_of(why),
+        limits: [threet.model.Limit { name: l.name.clone(), label: l.label.clone(), percent: l.percent, resets_ms: l.resets_ms } for l in limits],
+    }
+}
+
+priv fn row_of(move w: WireRow) -> threet.model.ThreadRow {
+    let WireRow { id, rev, title, project, status, section, updated_ms, project_name, group, group_name, group_icon, reason, unread, woke, pinned, order, snoozed_until_ms, settled, error, limit_reset_ms, preview, needs_you, needs_you_min, agents, tasks, provider, model, run, run_since_ms, parent_env, parent_thread, why, waiter_env, waiter_thread, waiter_title, waiter_status, pulls, model_name, effort, effort_name } = move w
+    let known = status_of(status)
+    threet.model.ThreadRow {
+        id, rev, title, project, project_name, group, group_name, group_icon, status: known,
+        // A status without a name of ours is shown with the core's.
+        reason: if (known is .Other) && reason.is_empty() { status } else { reason },
+        unread, woke, section: section_of(section), pinned, order, snoozed_until_ms, settled, error, limit_reset_ms, preview, needs_you,
+        needs_you_min, agents, tasks, provider, model, run, run_since_ms, updated_ms, parent_env, parent_thread, why: why_of(why),
+        waiter_env, waiter_thread, waiter_title, waiter_status: status_of(waiter_status),
+        pulls: [threet.model.Pull { repo: p.repo.clone(), number: p.number, title: p.title.clone(), state: p.state.clone(), draft: p.draft, checks: p.checks.clone(), review: p.review.clone() } for p in pulls],
+        model_name, effort, effort_name,
+    }
+}
+
+priv fn body_of(w: WireItem) -> threet.model.Body {
+    match w.kind {
+        "user" => .User { from: w.from.clone(), from_name: w.from_name.clone(), intent: w.intent.clone() },
+        "agent" => .Agent { phase: phrase_of(w.phase) },
+        "reasoning" => .Reasoning,
+        "tool" => .Tool {
+            tool: tool_of(w.tool), detail: w.detail.clone(), more: w.more, exited: w.exited, exit_code: w.exit_code, files: w.files,
+            added: w.added, removed: w.removed,
+        },
+        "plan" => .Plan { plan: w.plan.clone(), plan_state: w.plan_state.clone() },
+        "todo" => .Todo { steps: [threet.model.Step { text: s.text.clone(), state: state_of(s.state) } for s in w.steps] },
+        "subagent" => .Subagent { child_env: w.child_env.clone(), child_thread: w.child_thread.clone(), model: w.model.clone(), result: w.result.clone() },
+        "image" => .Image { ref: w.ref.clone(), mime: w.mime.clone(), width: w.width, height: w.height },
+        "visual" => .Visual { ref: w.ref.clone(), height: w.height, heights: [threet.model.HeightAt { width: h.width, height: h.height } for h in w.heights] },
+        "browser" => .Browser { tab: w.tab.clone(), url: w.url.clone(), ref: w.ref.clone(), live: w.live },
+        "link" => .Link { rel: w.rel.clone(), to_env: w.to_env.clone(), to_thread: w.to_thread.clone() },
+        "notice" => .Notice { level: level_of(w.level), what: w.what.clone() },
+        "sent" => .Sent,
+        "ask" => .Ask { ask: w.ask.clone() },
+        "other" => .Other { type: w.type.clone() },
+        _ => .Other { type: w.kind.clone() },
+    }
+}
+
+priv fn item_of(move w: WireItem) -> threet.model.Item {
+    let body = body_of(w)
+    let title = w.title.clone()
+    // Never an entry with nothing to see.
+    if body is .Other { type } { if title.is_empty() && w.text.is_empty() { title = type.clone() } }
+    threet.model.Item {
+        id: w.id.clone(), at_ms: w.at_ms, turn: w.turn.clone(), parent: w.parent.clone(), state: state_of(w.state), title,
+        text: w.text.clone(), cut: w.cut, streaming: w.streaming, body,
+    }
+}
+
+priv fn choices_of(move ws: Vec<WireChoice>) -> Vec<threet.model.Choice> {
+    let out: Vec<threet.model.Choice> = []
+    for w in move ws {
+        let WireChoice { id, label, text, preview, warning, project_wide, needs_words } = move w
+        out.push(threet.model.Choice { id, label, text, preview, warning, project_wide, needs_words })
+    }
+    out
+}
+
+priv fn question_of(move w: WireQuestion) -> threet.model.Question {
+    let WireQuestion { id, text, header, options, multi, min, custom, required, initial } = move w
+    threet.model.Question { id, header, text, options: choices_of(move options), multi, min, custom, required, initial }
+}
+
+priv fn ask_of(move w: WireAsk) -> threet.model.Ask {
+    let WireAsk { id, kind, state, created_ms, title, complete, digest, can, owner, item, what, blocking, text, reason, warning, from, options, questions, fields, why, why_text, confirm, result, result_by } = move w
+    let asked: Vec<threet.model.Question> = []
+    for q in move questions { asked.push(question_of(move q)) }
+    threet.model.Ask {
+        id, owner, item, kind: ask_kind(kind), what: if what.is_empty() && (ask_kind(kind) is .Other) { kind } else { what }, state: ask_state(state),
+        blocking, created_ms, title, text, reason, warning, from, options: choices_of(move options), questions: asked,
+        fields: [threet.model.Field { name: f.name.clone(), label: f.label.clone(), secret: f.secret, optional: f.optional } for f in fields],
+        complete, digest,
+        // An incomplete or settled request is never answerable, whatever the line says.
+        can_answer: can.contains("answer") && complete && state == "pending", can_decline: can.contains("decline"),
+        can_dismiss: can.contains("dismiss"), why: why_of(why), why_text,
+        confirm: if confirm == "press" { .Press } else { .Hold }, result, result_by,
+    }
+}
+
+/// Why a line is of no use. `t` is its name, or "" when it has none. Never holds a value from the line.
+pub struct BadLine { t: str }
+
+priv fn some_id(t: str, id: str) fails { BadLine } { if id.is_empty() { fail BadLine { t: t.clone() } } }
+
+priv fn key(t: str, move env: str, move thread: str) -> threet.model.Key fails { BadLine } {
+    some_id(t, env)?
+    some_id(t, thread)?
+    threet.model.Key { env, id: thread }
+}
+
+pub fn parse_line(line: [u8]) -> threet.model.FromCore fails { BadLine } {
+    let t = try { std.json.Cursor.new(line).str_or("t", "")? } catch { std.json.Bad { .. } => "" }
+    if t.is_empty() { fail BadLine { t } }
+    try { parse_as(t, std.json.Cursor.new(line))? } catch {
+        std.json.Bad { .. } => fail BadLine { t: t.clone() },
+        BadLine { .. } => fail BadLine { t: t.clone() },
+    }
+}
+
+priv fn parse_as(t: str, c: std.json.Cursor) -> threet.model.FromCore fails { std.json.Bad, BadLine } {
+    match t {
+        "envs" => {
+            let EnvsLine { items } = c.decode<EnvsLine>()?
+            let out: Vec<threet.model.Env> = []
+            for w in move items { some_id(t, w.id)?; out.push(env_of(move w)) }
+            return .Envs { items: out }
+        },
+        "env" => {
+            let EnvLine { item } = c.decode<EnvLine>()?
+            some_id(t, item.id)?
+            return .EnvIs { item: env_of(move item) }
+        },
+        "threads" => {
+            let RowsLine { env, sync, first, last, items } = c.decode<RowsLine>()?
+            some_id(t, env)?
+            let out: Vec<threet.model.ThreadRow> = []
+            for w in move items { some_id(t, w.id)?; out.push(row_of(move w)) }
+            return .Rows { env, sync: sync_of(sync), first, last, items: out }
+        },
+        "projects" => {
+            let ProjectsLine { env, first, last, items } = c.decode<ProjectsLine>()?
+            some_id(t, env)?
+            let out: Vec<threet.model.Project> = []
+            for w in items { some_id(t, w.id)?; out.push(threet.model.Project { id: w.id.clone(), title: w.title.clone(), provider: w.provider.clone(), model: w.model.clone() }) }
+            return .Projects { env, first, last, items: out }
+        },
+        "models" => {
+            let ModelsLine { env, items } = c.decode<ModelsLine>()?
+            some_id(t, env)?
+            let out: Vec<threet.model.ModelChoice> = []
+            for w in items {
+                some_id(t, w.provider)?
+                some_id(t, w.model)?
+                out.push(threet.model.ModelChoice {
+                    provider: w.provider.clone(), provider_name: w.provider_name.clone(), model: w.model.clone(), name: w.name.clone(), effort_id: w.effort_id.clone(), effort: w.effort.clone(),
+                    efforts: [threet.model.Choice { id: e.id.clone(), label: e.label.clone() } for e in w.efforts],
+                })
+            }
+            return .Models { env, items: out }
+        },
+        "thread" => {
+            let RowLine { env, item } = c.decode<RowLine>()?
+            some_id(t, env)?
+            some_id(t, item.id)?
+            return .RowIs { env, item: row_of(move item) }
+        },
+        "items" => {
+            let ItemsLine { env, thread, first, last, items } = c.decode<ItemsLine>()?
+            return .Items { thread: key(t, move env, move thread)?, first, last, items: items_of(t, move items)? }
+        },
+        "items_before" => {
+            let BeforeLine { env, thread, before, items, has_older } = c.decode<BeforeLine>()?
+            return .ItemsBefore { thread: key(t, move env, move thread)?, before, items: items_of(t, move items)?, has_older }
+        },
+        "item" => {
+            let ItemLine { env, thread, after, item } = c.decode<ItemLine>()?
+            some_id(t, item.id)?
+            return .ItemIs { thread: key(t, move env, move thread)?, after, item: item_of(move item) }
+        },
+        "asks" => {
+            let AsksLine { env, thread, first, last, items } = c.decode<AsksLine>()?
+            some_id(t, env)?
+            let out: Vec<threet.model.Ask> = []
+            for w in move items { some_id(t, w.id)?; out.push(ask_of(move w)) }
+            return .Asks { thread: threet.model.Key { env, id: thread }, first, last, items: out }
+        },
+        "ask" => {
+            let AskLine { env, thread, item } = c.decode<AskLine>()?
+            some_id(t, env)?
+            some_id(t, item.id)?
+            return .AskIs { thread: threet.model.Key { env, id: thread }, item: ask_of(move item) }
+        },
+        "found" => {
+            let FoundLine { u, items, waiting, missed } = c.decode<FoundLine>()?
+            some_id(t, u)?
+            let hits: Vec<threet.model.Hit> = []
+            for w in move items {
+                let WireHit { env, thread, title, from, project_name, snippet, at_ms } = move w
+                hits.push(threet.model.Hit { thread: key(t, move env, move thread)?, title, project_name, snippet, at_ms, from: match from { "user" => .User, "assistant" => .Agent, _ => .Title } })
+            }
+            return .Found { u, items: hits, waiting, missed }
+        },
+        "tailnet" => {
+            let TailLine { state, url, qr, name, text } = c.decode<TailLine>()?
+            return .Tail { tail: threet.model.Tailnet { state: tail_of(state), url, qr, name, text } }
+        },
+        "welcome" => {
+            let WelcomeLine { v, core, writes, features } = c.decode<WelcomeLine>()?
+            some_id(t, core)?
+            return .Welcome { v, core, writes, features }
+        },
+        "append" => {
+            let AppendLine { env, thread, id, at, text, streaming } = c.decode<AppendLine>()?
+            return .Append { thread: key(t, move env, move thread)?, id, at, text, streaming }
+        },
+        "frame" => {
+            let FrameLine { env, ref, state, path, text } = c.decode<FrameLine>()?
+            some_id(t, env)?
+            some_id(t, ref)?
+            return .Frame { env, ref, state: if path.is_empty() && state == "ready" { .Failed } else { asset_of(state) }, path, text }
+        },
+        "asset" => {
+            let AssetLine { env, ref, state, path, mime, bytes, width, height, reason, text } = c.decode<AssetLine>()?
+            some_id(t, env)?
+            some_id(t, ref)?
+            // Ready without a file is no picture.
+            let state = if path.is_empty() && state == "ready" { threet.model.AssetState.Failed } else { asset_of(state) }
+            return .Asset { env, ref, state, path, mime, bytes, width, height, reason, text }
+        },
+        "lineage" => {
+            let LineageLine { env, thread, talks, live, up, up_cut, rel, from, by, why, row, needs_you, over, complete } = c.decode<LineageLine>()?
+            let above: Vec<threet.model.Ancestor> = []
+            for w in move up { some_id(t, w.thread)?; above.push(ancestor_of(move w)) }
+            let origin: Option<threet.model.Ancestor> = if move from is .Some(w) { .Some(ancestor_of(move w)) } else { .None }
+            let own: Option<threet.model.ThreadRow> = if move row is .Some(w) { some_id(t, w.id)?; .Some(row_of(move w)) } else { .None }
+            return .LineageIs { thread: key(t, move env, move thread)?, lineage: threet.model.Lineage {
+                up: above, up_cut, rel: rel_of(rel), from: origin, by: maker_of(by), talks, why: bar_of(why), row: own, live, needs_you, over, complete,
+            } }
+        },
+        "diff_is" => {
+            let DiffLine { env, thread, item, ok, first, last, files, more, cut, text } = c.decode<DiffLine>()?
+            let all: Vec<threet.model.DiffFile> = []
+            for f in move files {
+                let WireFile { path, from, what, binary, added, removed, lines, cut } = move f
+                all.push(threet.model.DiffFile { path, from, what: match what { "added" => .Added, "deleted" => .Deleted, "renamed" => .Renamed, _ => .Changed }, binary, added, removed, lines, cut })
+            }
+            return .DiffIs { thread: key(t, move env, move thread)?, item, ok, first, last, files: all, more, cut, text }
+        },
+        "pull_is" => {
+            let PullLine { env, thread, repo, number, ok, checks, notes, passed, more, text } = c.decode<PullLine>()?
+            return .PullIs { thread: key(t, move env, move thread)?, repo, number, ok, text, facts: threet.model.PullFacts {
+                checks: [threet.model.PullCheck { name: x.name.clone(), failed: x.state == "failed", text: x.text.clone() } for x in checks], passed, more,
+                notes: [threet.model.PullNote { who: n.who.clone(), at_ms: n.at_ms, path: n.path.clone(), line: n.line, old: n.old, verdict: n.verdict.clone(), text: n.text.clone() } for n in notes],
+            } }
+        },
+        "tree" => {
+            let TreeLine { env, thread, state, first, last, items, over_limit, text } = c.decode<TreeLine>()?
+            let nodes: Vec<threet.model.Node> = []
+            for w in move items { some_id(t, w.id)?; nodes.push(node_of(move w)) }
+            return .Tree { thread: key(t, move env, move thread)?, state: view_of(state), first, last, items: nodes, over_limit, text }
+        },
+        "node" => {
+            let NodeLine { env, thread, item } = c.decode<NodeLine>()?
+            some_id(t, item.id)?
+            return .NodeIs { thread: key(t, move env, move thread)?, item: node_of(move item) }
+        },
+        _ => {},
+    }
+    let SmallLine { env, thread, id, u, item, state, step, code, name, reason, text, level, what, v, n, cut, count, insecure, has_older, ok, next } = c.decode<SmallLine>()?
+    match t {
+        "bye" => .Bye { reason, v, text },
+        "env_gone" => { some_id(t, id)?; .EnvGone { id } },
+        "pairing" => { some_id(t, u)?; .Pairing { u, step: step_of(step), code, env, name, insecure, reason, text } },
+        "thread_gone" => { some_id(t, env)?; some_id(t, id)?; .RowGone { env, id } },
+        "view" => .View { thread: key(t, move env, move thread)?, state: view_of(state), has_older, text, next },
+        "node_gone" => { some_id(t, id)?; .NodeGone { thread: key(t, move env, move thread)?, id } },
+        "item_gone" => .ItemGone { thread: key(t, move env, move thread)?, id },
+        "detail_is" => .DetailIs { thread: key(t, move env, move thread)?, item, ok, text, cut, reason },
+        "ack" => { some_id(t, u)?; .Ack { u, state: ack_of(state), reason, text, thread } },
+        "notice" => .Told { level: level_of(level), env, what, text, count },
+        "pong" => .Pong { n },
+        _ => .Strange { t: t.clone() },
+    }
+}
+
+priv fn items_of(t: str, move ws: Vec<WireItem>) -> Vec<threet.model.Item> fails { BadLine } {
+    let out: Vec<threet.model.Item> = []
+    for w in move ws { some_id(t, w.id)?; out.push(item_of(move w)) }
+    out
+}
+
+// What goes out. An empty optional key is left out: the core takes an empty id for a mistake.
+
+/// A string as JSON. The protocol has no NUL.
+priv fn q(s: str) -> str { std.json.encode(std.text.replace_ascii_byte(s, 0, 32)) }
+priv fn opt(name: str, s: str) -> str { if s.is_empty() { "" } else { ",\"$name\":${q(s)}" } }
+priv fn at(k: threet.model.Key) -> str { "\"env\":${q(k.env)},\"thread\":${q(k.id)}" }
+
+pub fn hello_line(run: str, app: str) -> str { "{\"t\":\"hello\",\"v\":$VERSION,\"run\":${q(run)}${opt("app", app)}}" }
+pub fn ping_line(n: u64) -> str { "{\"t\":\"ping\",\"n\":$n}" }
+
+pub fn line_of(c: threet.model.ToCore) -> str {
+    match c {
+        .Pair { u, url } => "{\"t\":\"pair\",\"u\":${q(u)},\"url\":${q(url)}}",
+        .PairCancel { u } => "{\"t\":\"pair_cancel\",\"u\":${q(u)}}",
+        .Forget { u, env } => "{\"t\":\"forget\",\"u\":${q(u)},\"env\":${q(env)}}",
+        .Retry { env } => "{\"t\":\"retry\"${opt("env", env)}}",
+        .Open { thread } => "{\"t\":\"open\",${at(thread)}}",
+        .Close { thread } => "{\"t\":\"close\",${at(thread)}}",
+        .Older { thread } => "{\"t\":\"older\",${at(thread)}}",
+        .Detail { thread, item } => "{\"t\":\"detail\",${at(thread)},\"item\":${q(item)}}",
+        .Agents { thread, on } => "{\"t\":\"agents\",${at(thread)},\"on\":$on}",
+        .Diff { thread, item } => "{\"t\":\"diff\",${at(thread)}${opt("item", item)}}",
+        .Pull { thread, repo, number } => "{\"t\":\"pull\",${at(thread)},\"repo\":${q(repo)},\"number\":$number}",
+        .Fetch { env, ref } => "{\"t\":\"fetch\",\"env\":${q(env)},\"ref\":${q(ref)}}",
+        .Watch { env, ref, on } => "{\"t\":\"watch\",\"env\":${q(env)},\"ref\":${q(ref)},\"on\":$on}",
+        .Do { u, thread, op } => {
+            let (name, args) = op_of(op)
+            "{\"t\":\"do\",\"u\":${q(u)},${at(thread)},\"op\":\"$name\",\"args\":{$args}}"
+        },
+        .Query { u } => "{\"t\":\"query\",\"u\":${q(u)}}",
+        .Find { u, text } => "{\"t\":\"find\",\"u\":${q(u)},\"text\":${q(text)}}",
+        .TailSet { on } => "{\"t\":\"tailnet_set\",\"on\":$on}",
+        .Wake { why } => "{\"t\":\"wake\",\"why\":\"${match why { .Worn => "worn", .Resumed => "resumed", .Network => "network" }}\"}",
+    }
+}
+
+priv fn options_of(options: Vec<threet.model.Setting>) -> str {
+    let chosen = [ "{\"id\":${q(o.id)},\"value\":${q(o.value)}}" for o in options ]
+    if chosen.is_empty() { "" } else { ",\"options\":[${std.text.join(chosen, ",")}]" }
+}
+
+/// An op's name and the inside of its `args`.
+priv fn op_of(op: threet.model.Op) -> (str, str) {
+    match op {
+        .Send { text, mode, run, plan, guest, picture } => ("send", "\"text\":${q(text)},\"mode\":${q(mode)}${opt("run", run)}${opt("plan", plan)}${opt("guest", guest)}${opt("picture", picture)}"),
+        .Answer { ask, digest, option, answers, feedback } => {
+            let given = [ "{\"question\":${q(a.question)},\"values\":[${std.text.join([q(v) for v in a.values], ",")}]}" for a in answers ]
+            let list = if given.is_empty() { "" } else { ",\"answers\":[${std.text.join(given, ",")}]" }
+            ("answer", "\"ask\":${q(ask)},\"digest\":${q(digest)}${opt("option", option)}$list${opt("feedback", feedback)}")
+        },
+        .Dismiss { ask, digest } => ("dismiss", "\"ask\":${q(ask)},\"digest\":${q(digest)}"),
+        .Stop { run } => ("stop", "\"run\":${q(run)}"),
+        .ForceStop { run } => ("force_stop", "\"run\":${q(run)}"),
+        .Queue { run, act } => ("queue", "\"run\":${q(run)},\"act\":${q(act)}"),
+        .Visit => ("visit", ""),
+        .Pin { on } => ("pin", "\"on\":$on"),
+        .Settle { on } => ("settle", "\"on\":$on"),
+        .Snooze { until_ms } => ("snooze", "\"until_ms\":$until_ms"),
+        .Group { from, id, name } => ("group", "\"from\":${q(from)},\"id\":${q(id)}${opt("name", name)}"),
+        .Model { provider, model, options } => {
+            ("model", "\"provider\":${q(provider)},\"model\":${q(model)}${options_of(options)}")
+        },
+        .Access { mode } => ("access", "\"mode\":${q(mode)}"),
+        .PlanMode { on } => ("plan_mode", "\"on\":$on"),
+        .Launch { project, text, group, group_name, title, provider, model, options } =>
+            ("launch", "\"project\":${q(project)},\"text\":${q(text)}${opt("group", group)}${opt("group_name", group_name)}${opt("title", title)}${opt("provider", provider)}${opt("model", model)}${options_of(options)}"),
+        .Aside { text } => ("aside", "\"text\":${q(text)}"),
+    }
+}

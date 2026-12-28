@@ -1,0 +1,148 @@
+/// Attacks on the reducer. tests/acting/run.sh puts this beside model_tests.blood and sheet_tests.blood, whose helpers it uses.
+namespace threet.model
+
+priv fn says(what: str, got: str, want: str) needs { std.test.Asserts } {
+    if got == want { return }
+    let _ = dbg("$what: got \"$got\", want \"$want\"")
+    std.test.assert_eq(what, got, want)
+}
+
+/// t0 is open and words for it are under review, at time 3000.
+priv fn reviewing(mut out: Vec<Effect>) -> State {
+    let s = ready(8, ["t0"])
+    s.step(.Select { aim: .Slot { index: 0 } }, 500, mut out)
+    let _ = dictate(mut s, .Slot { index: 0 }, "drop the table", 1000, mut out)
+    s
+}
+
+// words.blood, `select_words`: only a card that was clearly read stops the words. The strip says "Look here to send".
+test "ACTING a press between two cards does not send the words on show" {
+    let out: Vec<Effect> = []
+    let s = reviewing(mut out)
+    s.step(.Select { aim: .Ambiguous }, 5000, mut out)
+    says("sends", "${sends(out)}", "0")
+}
+
+test "ACTING a press while the eyes are not seen does not send the words on show" {
+    let out: Vec<Effect> = []
+    let s = reviewing(mut out)
+    s.step(.Select { aim: .Nothing }, 5000, mut out)
+    says("sends", "${sends(out)}", "0")
+}
+
+// The same card, a moment later: the press that was refused as "elsewhere" is a send once its thread is deleted.
+test "ACTING a press on a card that vanishes does not send the words on show" {
+    let out: Vec<Effect> = []
+    let s = reviewing(mut out)
+    s.step(gone("t2"), 4990, mut out)
+    s.step(.Select { aim: .Slot { index: 2 } }, 5000, mut out)
+    says("sends", "${sends(out)}", "0")
+}
+
+// Attacks that ought to hold
+
+priv struct Rolls { seed: u64 }
+priv fn Rolls.of(mut r: Rolls, n: u64) -> u64 { r.seed = std.hash.mix64(r.seed.wrapping_add(0x9E3779B97F4A7C15)); (r.seed >> 20) % n }
+
+/// Threads "same" on machines e and f, one of them open with a request.
+priv fn twins(open: str) -> State {
+    let s = acting(1)
+    let out: Vec<Effect> = []
+    s.step(core_says(.Envs { items: [machine("e", .Online), machine("f", .Online)] }), 0, mut out)
+    for env in ["e", "f"] { s.step(list(env, .Live, [row("same", 1000)]), 0, mut out) }
+    s.step(.Go { thread: on(open, "same"), mark: .None }, 1000, mut out)
+    s.step(core_says(.View { thread: on(open, "same"), state: .Live, has_older: false, text: "" }), 1000, mut out)
+    s.step(core_says(.Asks { thread: on(open, "same"), first: true, last: true, items: [approval("a", "d")] }), 1000, mut out)
+    s
+}
+
+test "ACTING machines with equal ids: an answer goes to the one that is open, and the other's news changes nothing" {
+    for open in ["e", "f"] {
+        let s = twins(open)
+        let other = if open == "e" { "f" } else { "e" }
+        let out: Vec<Effect> = []
+        s.step(.Select { aim: .Reader }, 2000, mut out)
+        s.step(core_says(.Asks { thread: on(other, "same"), first: true, last: true, items: [] }), 2100, mut out)
+        let _ = press(mut s, .Choice { index: 0 }, 3000)
+        s.step(core_says(.RowGone { env: other, id: "same" }), 3500, mut out)
+        says("answer", did(hold(mut s, 4000)), "$open/same answer a d [decline]  ()")
+    }
+}
+
+/// What the wearer has before them, as text. An act must be about this, unchanged for `DEAD_MS`, when it is made.
+priv fn before_them(s: State) -> str {
+    let open = if s.open is .Some(o) { "${o.env}/${o.id}" } else { "" }
+    let words = if s.live() is .Some(u) { if u.target is .Some(t) { "${t.env}/${t.id}: ${u.text}" } else { "?" } } else { "" }
+    let bar = match s.bar() { .Ready { label, .. } => label.clone(), _ => "" }
+    "$open|$words|${s.sheet.is_some()}|$bar"
+}
+
+// Requests are answered elsewhere, replaced, or change; runs end and start; threads vanish; the core restarts. The person
+// presses at random. Every answer and stop must name a request or run that is there now, and follow a whole hold.
+test "ACTING random lives of a request: every act is about what is there, once, after a whole hold" {
+    let acts: u64 = 0
+    for life in 0..400 {
+        let r = Rolls { seed: life * 7919 + 3 }
+        let n: u64 = 0
+        let s = reading([approval("a0", "d0")], if life % 2 == 0 { "run0" } else { "" })
+        let ask = "a0"; let dig = "d0"; let run = if life % 2 == 0 { "run0" } else { "" }
+        let now: i64 = 10_000
+        let down_at: i64 = -1
+        let answered: Vec<str> = []
+        for _ in 0..120 {
+            now += (r.of(500) + 1).to_i64()
+            let out: Vec<Effect> = []
+            // Mostly the way a person goes about it; now and then something changes.
+            match if r.of(5) > 0 { [0u64, 1, 3, 3, 7, 8, 15, 15][r.of(8)] } else { r.of(16) } {
+                0 => { s.step(.Select { aim: .Reader }, now, mut out) },
+                1 | 2 => { s.step(.Select { aim: .Choice { index: r.of(4) } }, now, mut out) },
+                3 | 4 | 5 | 6 => { if down_at < 0 { s.step(.Select { aim: .Bar }, now, mut out); down_at = now } },
+                7 => { s.step(.SelectUp, now, mut out); down_at = -1 },
+                8 => { s.step(.SheetExtent { max: 0.0 }, now, mut out) },
+                9 => { n += 1; ask = "a$n"; dig = "d$n"; s.step(asked([approval(ask, dig)]), now, mut out) },
+                10 => { n += 1; dig = "d$n"; s.step(asked([approval(ask, dig)]), now, mut out) },
+                11 => { if r.of(3) == 0 { ask = ""; s.step(asked([]), now, mut out) } },
+                12 => { n += 1; run = if r.of(2) == 0 { "" } else { "run$n" }; s.step(one(ThreadRow { run: run.clone(), ..row("t0", 1000) }), now, mut out) },
+                13 => { s.step(.Back, now, mut out) },
+                14 => { s.step(.Select { aim: .Slot { index: 0 } }, now, mut out) },
+                _ => { s.step(.Tick, now, mut out) },
+            }
+            s.step(.Tick, now, mut out)
+            for e in out { if e is .Core { command: .Do { op, thread, .. } } {
+                acts += 1
+                says("thread", thread.id, "t0")
+                if !(down_at >= 0 && now - down_at >= HOLD_MS) { says("life $life: held", "no", "yes") }
+                match op {
+                    .Answer { ask: a, digest: d, .. } => {
+                        says("life $life: request", "$a $d", "$ask $dig")
+                        says("life $life: first answer", "${answered.contains("$a $d")}", "false")
+                        answered.push("$a $d")
+                    },
+                    .Stop { run: x } => { says("life $life: run", x, run) },
+                    _ => {},
+                }
+            } }
+        }
+    }
+    let _ = dbg("acts made: $acts")
+    assert acts > 50
+}
+
+// A held trigger on the bar while the person's words, the sheet or the thread change in between must end the hold.
+test "ACTING nothing that changes what is on show lets a hold go on" {
+    let changes: Vec<Event> = [.Back, .Cancel, .Next, .Select { aim: .Slot { index: 1 } }, .Go { thread: key("t1"), mark: .None },
+        down(), gone("t0"), asked([]), asked([approval("a", "other")]), asked([approval("b", "d1")]), .TalkDown { aim: .Reader }]
+    for i in 0..changes.len() {
+        let s = reading([approval("a", "d1")], "")
+        let _ = press(mut s, .Reader, 2000)
+        let _ = press(mut s, .Choice { index: 0 }, 3000)
+        let out: Vec<Effect> = []
+        s.step(.Select { aim: .Bar }, 4000, mut out)
+        says("change $i began as a hold", "${if s.sheet is .Some(h) { h.holding_ms.is_some() } else { false }}", "true")
+        let was = before_them(s)
+        s.step(changes[i].clone(), 4300, mut out)
+        let same = before_them(s) == was
+        s.step(.Tick, 4000 + HOLD_MS, mut out)
+        if !same { says("change $i", did(out), "") }
+    }
+}

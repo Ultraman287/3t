@@ -1,0 +1,89 @@
+/// Code as it is said, written as it is meant: "session dot t s" is session.ts, "core slash source" core/source, "dash dash
+/// force" --force. Only where the words around it cannot mean anything else. Pure.
+namespace threet.speech
+
+/// Where the punctuation at the end of a word begins.
+fn stem_len(w: str) -> u64 { let n = w.len(); while n > 0 && is_stop(w.byte(n - 1)) { n -= 1 }; n }
+fn stem(w: str) -> str { w[0..stem_len(w)].clone() }
+fn bare(w: str) -> str { std.text.ascii_lower_str(stem(w)) }
+fn tail(w: str) -> str { w[stem_len(w)..w.len()].clone() }
+
+pub fn spoken(text: str) -> str {
+    let w = std.text.split_whitespace(text)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let last = out.len()
+        // The word before, if nothing ends there.
+        let before = if last > 0 && tail(out[last - 1]).is_empty() { bare(out[last - 1]) } else { "" }
+        let said = w[i].clone()
+        let next = if i + 1 < w.len() && tail(said).is_empty() { bare(w[i + 1]) } else { "" }
+        match bare(said) {
+            "dot" if !next.is_empty() => {
+                if spelled(w, i + 1) is .Some((ext, n)) {
+                    let end = tail(w[i + n])
+                    i += 1 + n
+                    if ext == "env" || before.is_empty() || is_small(before) { out.push(".$ext$end") } else { out[last - 1] = "${out[last - 1]}.$ext$end" }
+                    continue
+                }
+            }
+            "slash" if !before.is_empty() && !next.is_empty() && !is_small(before) && !is_small(next) && !is_who(before) && next != "command" && next != "commands" => {
+                out[last - 1] = "${if before == "forward" && last > 1 { "" } else { out[last - 1].clone() }}/${w[i + 1]}"
+                i += 2
+                continue
+            }
+            "underscore" if !before.is_empty() && !next.is_empty() && !is_small(before) => {
+                out[last - 1] = "${out[last - 1]}_${w[i + 1]}"
+                i += 2
+                continue
+            }
+            "dash" | "hyphen" | "double" if !next.is_empty() => {
+                let two = (next == "dash" || next == "hyphen") && i + 2 < w.len()
+                if two { out.push("--${w[i + 2]}"); i += 3; continue }
+                if bare(said) == "double" { }
+                else if next.len() == 1 && next != "a" { out.push("-${w[i + 1]}"); i += 2; continue }
+                else if !before.is_empty() && !is_small(before) && !is_small(next) && !is_who(before) { out[last - 1] = "${out[last - 1]}-${w[i + 1]}"; i += 2; continue }
+            }
+            "point" if digits_of(before) is .Some(_) && digits_of(next) is .Some(_) => {
+                out[last - 1] = "${digits_of(before) ?? ""}.${digits_of(next) ?? ""}${tail(w[i + 1])}"
+                i += 2
+                continue
+            }
+            _ => {}
+        }
+        // "dash-dash", as one word.
+        if (bare(said) == "dash-dash" || bare(said) == "--") && !next.is_empty() { out.push("--${w[i + 1]}"); i += 2; continue }
+        out.push(said)
+        i += 1
+    }
+    std.text.join(out, " ")
+}
+
+/// An extension from here on: as a word, or letter by letter. With how many words it took.
+priv fn spelled(w: Vec<str>, from: u64) -> Option<(str, u64)> {
+    let letters = ""
+    let best: Option<(str, u64)> = .None
+    for n in 1..5 {
+        if from + n > w.len() { break }
+        let x = bare(w[from + n - 1])
+        let said = match x { "pie" | "pi" => "py", "jason" => "json", "yamel" => "yaml", _ => x.clone() }
+        if n == 1 && is_extension(said) && !(said is "c" | "h" | "log" | "lock" | "go") { best = .Some((said, 1)) }
+        if x.len() != 1 { break }
+        letters.push(x)
+        if n > 1 && is_extension(letters) { best = .Some((letters.clone(), n)) }
+        if !tail(w[from + n - 1]).is_empty() { break }
+    }
+    best
+}
+
+/// "3", "3.9" and "three" as digits.
+priv fn digits_of(w: str) -> Option<str> {
+    if !w.is_empty() && is_digit(w.byte(0)) && is_digit(w.byte(w.len() - 1)) { return .Some(w.clone()) }
+    let names = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+    if names.find_index({ n => n == w }) is .Some(i) { .Some("$i") } else { .None }
+}
+
+/// Words that never stand in a name next to a sign: "the dot on the map", "dash to the store".
+fn is_small(w: str) -> bool { among(" a an the this that to of on in at is it its or and for from by with as off out our your their my his her ", w) }
+/// After these it is something that is done: "we slash costs".
+priv fn is_who(w: str) -> bool { among(" i we you they he she will would can could should must please let's not don't quick just ", w) }

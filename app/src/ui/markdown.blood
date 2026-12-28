@@ -1,0 +1,398 @@
+/// Light Markdown: enough to read an agent's answer, nothing that needs inline styles.
+/// Text becomes a list of blocks; each is measured once and drawn alone, so long answers scroll cheaply.
+namespace threet.ui
+
+@derive(Copy, Eq)
+pub enum BlockKind {
+    Para,
+    /// The next part of a long paragraph. Cut so that no single block takes long to lay out.
+    More,
+    Heading,
+    /// `depth` is the nesting level; `mark` the bullet or number.
+    Item,
+    Quote,
+    /// A run of code lines. Long code is cut into several, of which only the outer ones have rounded ends.
+    Code { first: bool, last: bool },
+    /// One table row, cells separated by U+001F.
+    Row { header: bool },
+    Rule,
+    // What the reader makes itself, never Markdown. See pieces.blood.
+    /// A large line: what a request is about.
+    Lead,
+    /// A small bold line.
+    Label,
+    /// Small text that explains.
+    Quiet,
+    /// A step of a to-do list.
+    Step { tick: Tick },
+    /// A choice an agent offers; `mark` explains it.
+    Choice,
+    /// The place of a picture or page; `mark` says what and how large, `depth` is its height in pixels.
+    Frame,
+    /// Why this cannot be answered here; `mark` is the reason.
+    Elsewhere,
+    /// Things to press, side by side or one row; `text`, `mark` and `keys` hold their labels and names. See draw_keys.
+    Keys { row: bool },
+}
+
+@derive(Copy, Eq)
+pub enum Tick { Open, Active, Done, Failed, Dropped }
+
+@derive(Copy, Eq)
+pub enum Tone { Ink, Soft, Faint, Accent, Good, Bad }
+
+pub struct Block { kind: BlockKind, text: str, mark: str = "", keys: str = "", depth: u32 = 0, tone: Tone = .Ink, height: f32 = -1.0, tongue: Tongue = .Quiet, inside: bool = false, card: Option<(str, Exhibit)> = .None }
+
+/// Bytes of one paragraph per block.
+priv const PARA_RUN: u64 = 1500
+/// Columns shown of a table; more would be too narrow to read.
+priv const COLUMNS: u64 = 12
+
+/// Code lines per block.
+priv const CODE_RUN: u64 = 10
+
+/// `keep_breaks` keeps single line breaks, as people type them; agents wrap their source, so theirs become spaces.
+pub fn parse_markdown(source: str, keep_breaks: bool) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let para = ""
+    let code = ""
+    let code_lines: u64 = 0
+    let code_first = true
+    let in_code = false
+    let tongue: Tongue = .Quiet
+    let inside = false
+    let table = false
+    let at: u64 = 0
+    while at < source.len() {
+        let end = std.text.find_byte_from(source, at) { b => b == 10 } ?? source.len()
+        let line: view str = std.text.trim_end_view(source[at..end])
+        at = end + 1
+        let body: view str = std.text.trim_start_view(line)
+        if in_code {
+            if std.text.starts_with(body, "```") {
+                push_code(mut out, move code, code_first, true, tongue, mut inside)
+                code = ""
+                in_code = false
+            } else {
+                if code_lines == CODE_RUN {
+                    push_code(mut out, move code, code_first, false, tongue, mut inside)
+                    code = ""
+                    code_lines = 0
+                    code_first = false
+                }
+                if code_lines > 0 { code.push("\n") }
+                code.push(line)
+                code_lines += 1
+            }
+            continue
+        }
+        let indent = line.len() - body.len()
+        if std.text.starts_with(body, "```") {
+            flush(mut out, mut para)
+            in_code = true
+            tongue = tongue_of(first_word(body[3..]))
+            inside = false
+            code_first = true
+            code_lines = 0
+            table = false
+        } else if body.is_empty() {
+            flush(mut out, mut para)
+            table = false
+        } else if std.text.starts_with(body, "|") {
+            flush(mut out, mut para)
+            if is_table_line(body) {
+                // The dashes under the header row carry no text.
+            } else {
+                out.push(Block { kind: .Row { header: !table }, text: cells(body) })
+                table = true
+            }
+        } else if heading_level(body) is .Some(n) {
+            flush(mut out, mut para)
+            out.push(Block { kind: .Heading, text: plain(body[n..]), depth: n.to_u32() })
+        } else if is_rule(body) {
+            flush(mut out, mut para)
+            out.push(Block { kind: .Rule, text: "" })
+        } else if std.text.starts_with(body, ">") {
+            flush(mut out, mut para)
+            out.push(Block { kind: .Quote, text: plain(body[1..]) })
+        } else if item_mark(body) is .Some(n) {
+            flush(mut out, mut para)
+            let raw: view str = std.text.trim_view(body[0..n])
+            let mark = if raw.len() == 1 { "\u{2022}" } else { raw.to_owned() }
+            out.push(Block { kind: .Item, text: plain(body[n..]), mark: move mark, depth: std.num.min(indent / 2, 3).to_u32() })
+        } else {
+            // An indented line under a bullet belongs to it.
+            let joined = false
+            if indent >= 2 && para.is_empty() && out.len() > 0 {
+                let last = out.len() - 1
+                if out[last].kind is .Item {
+                    let more = plain(body)
+                    out[last].text.push(" ")
+                    out[last].text.push(more)
+                    joined = true
+                }
+            }
+            if !joined {
+                if !para.is_empty() { para.push(if keep_breaks { "\n" } else { " " }) }
+                para.push(body)
+            }
+        }
+    }
+    if in_code { push_code(mut out, move code, code_first, true, tongue, mut inside) }
+    flush(mut out, mut para)
+    out
+}
+
+/// Text that must be read exactly as it is, such as a command, with the invisible characters named.
+pub fn push_exact(mut out: Vec<Block>, text: str) {
+    let lines = std.text.split(show_hidden(text), "\n")
+    let from: u64 = 0
+    let inside = false
+    while from < lines.len() {
+        let to = std.num.min(from + CODE_RUN, lines.len())
+        push_code(mut out, std.text.join([l.clone() for l in lines[from..to]], "\n"), from == 0, to == lines.len(), .Quiet, mut inside)
+        from = to
+    }
+}
+
+priv fn push_code(mut out: Vec<Block>, move code: str, first: bool, last: bool, tongue: Tongue, mut inside: bool) {
+    let began = inside
+    inside = is_inside(code, tongue, inside)
+    // Tabs would jump to tab stops made for paper.
+    out.push(Block { kind: .Code { first, last }, text: std.text.replace(code, "\t", "    "), tongue, inside: began })
+}
+
+priv fn first_word(s: view str) -> str { let t: view str = std.text.trim_view(s); t[0..(std.text.find_byte_from(t, 0) { b => b == 32 || b == 44 || b == 123 } ?? t.len())] }
+
+priv fn flush(mut out: Vec<Block>, mut para: str) {
+    if para.is_empty() { return }
+    // A paragraph that is bold from end to end is a heading in all but name.
+    let bold = para.len() > 4 && para.len() < 90 && std.text.starts_with(para, "**") && std.text.ends_with(para, "**") && std.text.count(para, "**") == 2
+    if bold { out.push(Block { kind: .Heading, text: plain(para), depth: 3 }) }
+    else { push_para(mut out, plain(para)) }
+    para.clear()
+}
+
+priv fn push_para(mut out: Vec<Block>, text: str) {
+    let b: [u8] = text
+    let from: u64 = 0
+    let kind: BlockKind = .Para
+    while b.len - from > PARA_RUN + PARA_RUN / 2 {
+        // At the last space of the run, else between two characters.
+        let end = from + PARA_RUN
+        while end > from + PARA_RUN / 2 && b[end] != 32 && b[end] != 10 { end -= 1 }
+        let next = end + 1
+        if b[end] != 32 && b[end] != 10 {
+            end = from + PARA_RUN
+            while b[end] >= 128 && b[end] < 192 { end -= 1 }
+            next = end
+        }
+        out.push(Block { kind, text: text[from..end].clone() })
+        kind = .More
+        from = next
+    }
+    out.push(Block { kind, text: text[from..].clone() })
+}
+
+/// Drops the inline marks this reader cannot style: `**`, backticks, and link targets.
+pub fn plain(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(s.len())
+    let i: u64 = 0
+    let from: u64 = 0
+    // The last ] and ) looked up. Remembering them keeps this linear on text full of brackets.
+    let close: u64 = 0
+    let end: u64 = 0
+    while i < b.len {
+        let skip: u64 = 0
+        if b[i] == 96 { skip = 1 }
+        else if b[i] == 42 && i + 1 < b.len && b[i + 1] == 42 { skip = 2 }
+        else if b[i] == 91 {
+            // `[label](target)`
+            close = next_byte(b, i, close, 93)
+            if close + 1 < b.len && b[close + 1] == 40 {
+                end = next_byte(b, close, end, 41)
+                if end < b.len {
+                    out.push_str(s[from..i])
+                    out.push_str(s[i + 1..close])
+                    i = end + 1
+                    from = i
+                    continue
+                }
+            }
+        }
+        if skip > 0 {
+            out.push_str(s[from..i])
+            i += skip
+            from = i
+        } else { i += 1 }
+    }
+    out.push_str(s[from..])
+    std.text.trim(out.finish())
+}
+
+/// The first `want` after `from`, or the length. `held` is an earlier answer: still right while it lies ahead.
+priv fn next_byte(b: [u8], from: u64, held: u64, want: u8) -> u64 {
+    if held > from { return held }
+    let k = from + 1
+    while k < b.len && b[k] != want { k += 1 }
+    k
+}
+
+priv fn heading_level(s: view str) -> Option<u64> {
+    let n = std.text.find_byte_from(s, 0) { b => b != 35 } ?? s.len()
+    if n > 0 && n <= 6 && n < s.len() && s.byte(n) == 32 { .Some(n) } else { .None }
+}
+
+/// The length of a leading "- ", "* ", "+ " or "12. ".
+priv fn item_mark(s: view str) -> Option<u64> {
+    if s.len() < 3 { return .None }
+    let b = s.byte(0)
+    if (b == 45 || b == 42 || b == 43) && s.byte(1) == 32 { return .Some(2) }
+    let n = std.text.find_byte_from(s, 0) { c => c < 48 || c > 57 } ?? s.len()
+    if n > 0 && n <= 3 && n + 1 < s.len() && (s.byte(n) == 46 || s.byte(n) == 41) && s.byte(n + 1) == 32 { .Some(n + 2) } else { .None }
+}
+
+priv fn is_rule(s: view str) -> bool {
+    s.len() >= 3 && (std.text.find_byte_from(s, 0) { b => b != 45 } is .None || std.text.find_byte_from(s, 0) { b => b != 42 } is .None)
+}
+
+priv fn is_table_line(s: view str) -> bool {
+    std.text.find_byte_from(s, 0) { b => b != 124 && b != 45 && b != 58 && b != 32 } is .None
+}
+
+priv fn cells(line: view str) -> str {
+    let inner: view str = if line.len() > 1 && std.text.ends_with(line, "|") { line[1..line.len() - 1] } else { line[1..] }
+    let out = ""
+    let at: u64 = 0
+    let n: u64 = 0
+    loop {
+        let end = std.text.find_byte_from(inner, at) { b => b == 124 } ?? inner.len()
+        if at > 0 { out.push("\u{1F}") }
+        n += 1
+        if n == COLUMNS && end < inner.len() { out.push("\u{2026}"); break }
+        out.push(plain(inner[at..end]))
+        if end >= inner.len() { break }
+        at = end + 1
+    }
+    out
+}
+
+/// Type for a block's own text.
+pub fn block_type(b: Block) -> threet.tx.Type {
+    match b.kind {
+        .Heading => threet.tx.Type { size: if b.depth <= 1 { 31.0 } else if b.depth == 2 { 28.0 } else { 25.0 }, weight: 650 }
+        .Code { .. } => CODE
+        .Row { header } => threet.tx.Type { size: 22.0, weight: if header { 600 } else { 400 } }
+        _ => threet.tx.Type { size: BODY }
+    }
+}
+
+pub const BODY: f32 = 25.0
+priv const ITEM_INDENT: f32 = 34.0
+priv const CODE_PAD: f32 = 20.0
+
+/// Space above a block that follows `above`.
+pub fn gap_between(above: Block, below: Block) -> f32 {
+    match below.kind {
+        .Heading => 28.0
+        .Item => if above.kind is .Item { 8.0 } else { 12.0 }
+        .Code { first, .. } => if first { 16.0 } else { 0.0 }
+        .Row { .. } => if above.kind is .Row { .. } { 0.0 } else { 14.0 }
+        .More => 0.0
+        .Lead => if above.kind is .Label { 4.0 } else { 20.0 }
+        .Label => 24.0
+        .Quiet => 10.0
+        .Step { .. } => if above.kind is .Step { .. } { 9.0 } else { 14.0 }
+        .Keys { row } => if row { 8.0 } else { 20.0 }
+        .Choice => if above.kind is .Choice { 10.0 } else { 18.0 }
+        .Elsewhere => 24.0
+        _ => if above.kind is .Label { 8.0 } else if above.kind is .Heading { 10.0 } else { 17.0 }
+    }
+}
+
+pub fn measure_block(b: Block, w: f32) -> f32 needs { threet.tx.Raw } {
+    match b.kind {
+        .Rule => 2.0
+        .Item => threet.tx.measure(w - item_x(b), block_type(b), b.text)
+        .Quote => threet.tx.measure(w - 30.0, block_type(b), b.text)
+        .Code { first, last } => measure_code(b, w - 2.0 * CODE_PAD) + (if first { 16.0 } else { 0.0 }) + (if last { 18.0 } else { 0.0 })
+        .Row { .. } => {
+            let n = std.text.count(b.text, "\u{1F}") + 1
+            let tall: f32 = 0.0
+            for i in 0..n {
+                tall = std.num.max(tall, threet.tx.measure(cell_width(w, n), block_type(b), cell(b.text, i)))
+            }
+            tall + 20.0
+        }
+        .Lead | .Label | .Quiet | .Step { .. } | .Choice | .Frame | .Elsewhere | .Keys { .. } => measure_piece(b, w)
+        _ => threet.tx.measure(w, block_type(b), b.text)
+    }
+}
+
+/// `b.height` must be measured. `top` and `bottom` bound what is visible.
+pub fn draw_block(p: threet.tx.Panel, b: Block, x: f32, y: f32, w: f32, ink: u32, top: f32, bottom: f32) needs { threet.tx.Raw } {
+    let style = block_type(b)
+    match b.kind {
+        .Rule => p.rect(x, y, w, 2.0, 1.0, HAIRLINE)
+        .Item => {
+            let left = item_x(b)
+            let _ = p.text(x + left - ITEM_INDENT + 4.0, y, ITEM_INDENT, threet.tx.Type { size: BODY, lines: 1 }, FAINT, b.mark)
+            let _ = p.text(x + left, y, w - left, style, ink, b.text)
+        }
+        .Quote => {
+            p.rect(x + 4.0, y + 3.0, 4.0, b.height - 6.0, 2.0, HAIRLINE)
+            let _ = p.text(x + 30.0, y, w - 30.0, style, SOFT, b.text)
+        }
+        .Code { first, last } => {
+            // Corners that belong to the next block over are pushed out of the clip.
+            let r: f32 = 12.0
+            let from = if first { y } else { y - r }
+            let to = if last { y + b.height } else { y + b.height + r }
+            let clip_top = std.num.max(y, top)
+            p.clip(x, clip_top, w, std.num.min(y + b.height, bottom) - clip_top)
+            p.rect(x, from, w, to - from, r, INSET)
+            draw_code(p, b, x + CODE_PAD, if first { y + 16.0 } else { y }, w - 2.0 * CODE_PAD)
+            p.clip(0.0, top, p.w, bottom - top)
+        }
+        .Row { header } => {
+            let n = std.text.count(b.text, "\u{1F}") + 1
+            let cw = cell_width(w, n)
+            for i in 0..n {
+                let _ = p.text(x + i.to_i64().to_f32() * (cw + 20.0), y + 9.0, cw, style, if header { SOFT } else { ink }, cell(b.text, i))
+            }
+            p.rect(x, y + b.height - 2.0, w, if header { 2.0 } else { 1.0 }, 0.0, HAIRLINE)
+        }
+        .Lead | .Label | .Quiet | .Step { .. } | .Choice | .Frame | .Elsewhere | .Keys { .. } => draw_piece(p, b, x, y, w)
+        _ => { let _ = p.text(x, y, w, style, ink, b.text) }
+    }
+}
+
+/// Without colours it is wrapped at words, as what must be read exactly always is.
+priv fn measure_code(b: Block, w: f32) -> f32 needs { threet.tx.Raw } {
+    if b.tongue is .Quiet { return threet.tx.measure(w, CODE, b.text) }
+    let rows: u64 = 0
+    for l in std.text.split(b.text, "\n") { rows += coat(l, .Quiet, mut false, columns_in(w)).rows }
+    rows.to_f32() * code_row()
+}
+
+priv fn draw_code(p: threet.tx.Panel, b: Block, x: f32, from: f32, w: f32) needs { threet.tx.Raw } {
+    if b.tongue is .Quiet { let _ = p.text(x, from, w, CODE, INK, b.text); return }
+    let y = from
+    let inside = b.inside
+    for l in std.text.split(b.text, "\n") {
+        let c = coat(l, b.tongue, mut inside, columns_in(w))
+        draw_coat(p, c, x, y)
+        y += c.rows.to_f32() * code_row()
+    }
+}
+
+priv fn item_x(b: Block) -> f32 { ITEM_INDENT * (b.depth + 1).to_i32().to_f32() }
+priv fn cell_width(w: f32, n: u64) -> f32 { (w - 20.0 * (n - 1).to_i64().to_f32()) / n.to_i64().to_f32() }
+
+priv fn cell(row: str, i: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..i { at = (std.text.find_byte_from(row, at) { b => b == 31 } ?? row.len()) + 1 }
+    let end = std.text.find_byte_from(row, at) { b => b == 31 } ?? row.len()
+    row[at..end].clone()
+}

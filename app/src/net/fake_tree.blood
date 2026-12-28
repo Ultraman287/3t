@@ -1,0 +1,46 @@
+/// Agents for the scripted feed: one thread with a reviewer that has an agent of its own, one that only reads, and some that
+/// have finished. Enough to walk down and back without T3.
+namespace threet.net
+
+priv const ROOT: str = "fake-1"
+
+priv fn tree_key(id: str) -> threet.model.Key { on(DESK, id) }
+
+priv fn child(id: str, title: str, state: threet.model.NodeState, talks: bool, from_ms: i64) -> threet.model.Node {
+    threet.model.Node {
+        id: "n-$id", order: id.clone(), kind: .Subagent, by: if talks { .T3 } else { .Provider }, thread: .Some(tree_key(id)), title: title.clone(), provider: "Claude", model: if talks { "Opus" } else { "Haiku" },
+        state, since_ms: from_ms, ended_ms: if state.is_over() { from_ms + 240_000 } else { 0 }, opens: true, talks, why: if talks { .Nothing } else { .Provider },
+    }
+}
+
+/// None: a thread without agents or origin.
+priv fn fake_nodes(k: threet.model.Key, now: i64) -> Vec<threet.model.Node> {
+    if k == tree_key(ROOT) { return [
+        threet.model.Node { text: "Reading 14 files", ..child("fake-1-1", "Review the query plan", .Running, true, now - 340_000) },
+        threet.model.Node { text: "Counting rows", ..child("fake-1-2", "Measure the index", .Running, false, now - 120_000) },
+        threet.model.Node { text: "No problem found in the writer.", ..child("fake-1-3", "Read the writer", .Done, true, now - 900_000) },
+        threet.model.Node { text: "The test server did not start.", ..child("fake-1-4", "Reproduce the stall", .Failed, true, now - 880_000) },
+    ] }
+    if k == tree_key("fake-1-1") { return [child("fake-1-1-1", "Compare both plans", .Running, false, now - 60_000)] }
+    []
+}
+
+priv fn fake_lineage(k: threet.model.Key, now: i64) -> threet.model.Lineage {
+    let nodes = fake_nodes(k, now)
+    let live = nodes.filter({ n => !n.state.is_over() }).len()
+    let l = threet.model.Lineage { talks: true, live, over: nodes.len() - live, complete: true }
+    if k.env != DESK || !std.text.starts_with(k.id, "$ROOT-") { return l }
+    let top = threet.model.Ancestor { thread: tree_key(ROOT), title: "Fix indexing stall", opens: true }
+    let middle = threet.model.Ancestor { thread: tree_key("fake-1-1"), title: "Review the query plan", rel: .Subagent, opens: true }
+    let deep = k.id == "fake-1-1-1"
+    l.up = if deep { [top, middle] } else { [top] }
+    l.rel = .Subagent
+    l.talks = !deep && k.id != "fake-1-2"
+    l.by = if l.talks { .T3 } else { .Provider }
+    l.why = if l.talks { .Nothing } else { .Provider }
+    let title = if deep { "Compare both plans" } else { "" }
+    let state: threet.model.ThreadStatus = .Working
+    for n in fake_nodes(tree_key(ROOT), now) { if n.thread == .Some(k.clone()) { title = n.title.clone(); state = match n.state { .Done => .Ready, .Failed => .Failed, _ => .Working } } }
+    l.row = .Some(threet.model.ThreadRow { updated_ms: now, ..row(k.id, "Search", title, state, "") })
+    l
+}

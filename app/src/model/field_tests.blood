@@ -1,0 +1,56 @@
+namespace threet.model
+
+priv fn writable(allow: Vec<str>) -> State {
+    let s = ready(3, allow)
+    s.features.push("pictures")
+    s.features.push("watch")
+    let out: Vec<Effect> = []
+    s.step(.Select { aim: .Slot { index: 0 } }, 1000, mut out)
+    s
+}
+
+test "words for a page's field go to the page, and to no thread or draft" {
+    let s = writable(["t0"])
+    let out: Vec<Effect> = []
+    let id = "${s.session}.${s.next_utterance}"
+    s.step(.TalkField { page: "p", host: "example.com" }, 2000, mut out)
+    s.step(.TalkUp, 3000, mut out)
+    s.step(.Heard { utterance_id: id, text: "Blood language." }, 4000, mut out)
+    let typed = [e.clone() for e in out if e is .TypeInto { .. }]
+    assert typed.len() == 1 && typed[0] is .TypeInto { page, text } && page == "p" && text == "Blood language"
+    assert sends(out) == 0 && s.drafts.is_empty() && s.utterances.is_empty()
+}
+
+test "a name loses its full stop, a sentence keeps its own" {
+    std.test.assert_eq("name", field_words(" Steam Frame. "), "Steam Frame")
+    std.test.assert_eq("sentences", field_words("It works. Try it."), "It works. Try it.")
+    std.test.assert_eq("a clause", field_words("Is it, really."), "Is it, really.")
+}
+
+test "a picture waits with the thread, goes with the words, and can be left out before sending" {
+    let s = writable(["t0"])
+    let out: Vec<Effect> = []
+    s.step(.Attach { thread: key("t0"), path: "/p/1.png" }, 2000, mut out)
+    assert sends(out) == 0
+    std.test.assert_eq("waits", s.picture_for(key("t0")), "/p/1.png")
+    std.test.assert_eq("only there", s.picture_for(key("t1")), "")
+    std.test.assert_eq("its file is kept", "${s.pictures().len()}", "1")
+    let _ = dictate(mut s, .Slot { index: 0 }, "look", 3000, mut out)
+    assert s.utterances.len() == 1 && s.utterances[0].picture == "/p/1.png" && s.drafts.is_empty()
+    s.step(.Cancel, 6000, mut out)
+    assert s.utterances.len() == 1 && s.utterances[0].picture.is_empty() && s.utterances[0].text == "look"
+    assert s.pictures().is_empty() && sends(out) == 0
+}
+
+test "watching ends with the tab, and nothing is asked twice" {
+    let s = writable(["t0"])
+    let out: Vec<Effect> = []
+    s.step(.Watch { ref: "tab" }, 2000, mut out)
+    s.step(core_says(.Frame { env: "e", ref: "tab", state: .Ready, path: "/f/1.jpg", text: "" }), 2100, mut out)
+    s.step(core_says(.Frame { env: "e", ref: "other", state: .Ready, path: "/f/2.jpg", text: "" }), 2200, mut out)
+    assert s.tab is .Some(t) && t.path == "/f/1.jpg"
+    s.step(.Watch { ref: "" }, 2300, mut out)
+    assert s.tab.is_none()
+    let asked = [on for e in out if e is .Core { command: .Watch { on, .. } }]
+    assert asked.len() == 2 && asked[0] && !asked[1]
+}

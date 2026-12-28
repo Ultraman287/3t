@@ -1,0 +1,499 @@
+/// Dictated words: recorded, reviewed, sent once, and what became of them. Nothing here ever sends twice.
+namespace threet.model
+
+priv fn join_text(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a $b" }
+}
+
+/// Adds words to a thread's draft, before or after what is there.
+priv fn add_draft(mut s: State, thread: Key, project: str, text: str, first: bool) {
+    if s.draft_in(thread, project) is .Some(i) {
+        s.drafts[i].text = if first { join_text(text, s.drafts[i].text) } else { join_text(s.drafts[i].text, text) }
+    } else {
+        s.drafts.push(Draft { thread: thread.clone(), text: text.clone(), project: project.clone() })
+    }
+}
+
+/// Moves the target's draft into the utterance, so the user reviews all of what SELECT would send.
+priv fn take_draft(mut s: State, i: u64) {
+    let .Some(target) = s.utterances[i].target.clone() else { return }
+    if s.draft_in(target, s.utterances[i].goal.project()) is .Some(d) {
+        s.utterances[i].text = join_text(s.drafts[d].text, s.utterances[i].text)
+        if !s.drafts[d].picture.is_empty() { s.utterances[i].picture = s.drafts[d].picture.clone() }
+        let gone = s.drafts[d].project.clone()
+        s.drafts.retain({ x => x.thread != target || x.project != gone })
+    }
+}
+
+priv fn drop_utterance(mut s: State, i: u64) -> Utterance {
+    let u = s.utterances[i].clone()
+    s.utterances.retain({ x => x.id != u.id })
+    u
+}
+
+priv fn set_phase(mut s: State, i: u64, phase: Phase, now_ms: i64) {
+    s.utterances[i].phase = phase
+    s.utterances[i].since_ms = now_ms
+}
+
+priv fn new_utterance(mut s: State, target: Option<Key>, move goal: Goal, phase: Phase, now_ms: i64) -> str {
+    let id = "${s.session}.${s.next_utterance}"
+    s.next_utterance += 1
+    s.utterances.push(Utterance { id: id.clone(), target: target.clone(), text: "", phase, since_ms: now_ms, goal })
+    id
+}
+
+/// Review with a known target: keep the words as that thread's draft.
+priv fn shelve(mut s: State, i: u64, mut out: Vec<Effect>) {
+    let u = drop_utterance(mut s, i)
+    if u.target is .Some(t) { add_draft(mut s, t, u.goal.project(), u.text, false); add_picture(mut s, t, u.goal.project(), u.picture) }
+    out.push(.Persist)
+}
+
+/// Said to whoever wants to write to an agent of the provider's.
+priv fn only_reads_words(s: State) -> Notice {
+    let above = s.write_to()
+    .Say { title: "This one only reads", text: if above.is_empty() { "The provider made it, and takes no words for it." } else { "Write to $above." } }
+}
+
+priv fn talk_down(mut s: State, aim: Aim, now_ms: i64, mut out: Vec<Effect>) {
+    if s.is_finding() && s.live_index().is_none() { find_down(mut s, now_ms, mut out); return }
+    let before: Option<Utterance> = .None
+    let writing: Option<u64> = .None
+    if s.live_index() is .Some(i) {
+        match s.utterances[i].phase {
+            .Review => { before = .Some(s.utterances[i].clone()) },
+            .Transcribing => {
+                if !can_wait(s, i) { refuse(mut s, .Busy, now_ms, mut out); return }
+                writing = .Some(i)
+            },
+            _ => { return },
+        }
+    }
+    if s.voice.clone() is .Missing { why } { refuse(mut s, .VoiceFailed { reason: why }, now_ms, mut out); return }
+    // Said before anything is recorded, so that no words are lost.
+    if aimed_group(s, aim, now_ms).is_some() { refuse(mut s, .GroupFirst, now_ms, mut out); return }
+    if (aim is .Reader) && s.sheet.is_none() && s.open.is_some() && s.nav.face == .Agents {
+        refuse(mut s, .Say { title: "Which of them?", text: "Open an agent first, or go back to the text." }, now_ms, mut out)
+        return
+    }
+    if (aim is .Reader) && s.sheet.is_none() && s.only_reads() {
+        refuse(mut s, only_reads_words(s), now_ms, mut out)
+        return
+    }
+    let target = aimed_thread(s, aim, now_ms)
+    let goal: Goal = .Message { queue: false }
+    if writing is .Some(i) && (aim is .Words) { target = s.utterances[i].target.clone(); goal = s.utterances[i].goal.clone() }
+    if before.clone() is .Some(u) {
+        if u.target.is_none() { refuse(mut s, .WhoFor, now_ms, mut out); return }
+        if aim is .Words { target = u.target.clone(); goal = u.goal.clone() }
+    } else if s.sheet.is_some() && (aim is .Reader | .Choice { .. } | .Bar) {
+        let .Some(at) = sheet_goal(s) else { refuse(mut s, .NoWords, now_ms, mut out); return }
+        target = .Some(at.0.clone())
+        goal = at.1.clone()
+    }
+    let adds = false
+    if before.clone() is .Some(u) {
+        adds = u.target == target && u.goal.project() == goal.project()
+        // Joining what is there, it is still sent the way that was chosen for it.
+        if adds { goal = u.goal.clone() }
+        if s.live_index() is .Some(i) { shelve(mut s, i, mut out) }
+    }
+    if writing is .Some(i) { s.utterances[i].phase = .Behind }
+    let pulse: Pulse = if target.is_some() { .Confirm } else { .Ask }
+    let id = new_utterance(mut s, target, move goal, .Recording, now_ms)
+    let last = s.utterances.len() - 1
+    s.utterances[last].adds = adds
+    if (aim is .Reader | .Words) && s.sheet.is_none() && s.open.is_some() && s.utterances[last].target == s.open { s.utterances[last].about = s.about() }
+    s.notice = .None
+    out.push(.MicStart { utterance_id: id })
+    out.push(.Haptic { pulse })
+}
+
+/// Whether words that are still being written down can end as a draft by themselves, so that the next ones may be spoken.
+/// Not without a thread, nor words for a sheet: those need the person. And one at a time.
+priv fn can_wait(s: State, i: u64) -> bool {
+    s.utterances[i].target.is_some() && (s.utterances[i].goal is .Message { .. } | .Launch { .. } | .Aside) && !s.utterances.any({ u => u.phase is .Behind })
+}
+
+priv fn behind_index(s: State, id: str) -> Option<u64> { s.utterances.find_index({ u => u.id == id && (u.phase is .Behind) }) }
+
+/// Speech that came to nothing. If it was to be added to words under review, those are shown again.
+priv fn drop_speech(mut s: State, i: u64, now_ms: i64, mut out: Vec<Effect>) -> Utterance {
+    let u = drop_utterance(mut s, i)
+    if u.adds { if u.target.clone() is .Some(t) { bring_back(mut s, t, u.goal, now_ms, mut out) } }
+    u
+}
+
+priv fn talk_up(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(i) = s.live_index() else { return }
+    if !(s.utterances[i].phase is .Recording) { return }
+    if now_ms - s.utterances[i].since_ms < MIN_TALK_MS {
+        let u = drop_speech(mut s, i, now_ms, mut out)
+        out.push(.MicDrop { utterance_id: u.id.clone() })
+        refuse(mut s, .HeardNothing, now_ms, mut out)
+        return
+    }
+    set_phase(mut s, i, .Transcribing, now_ms)
+    out.push(.MicStop { utterance_id: s.utterances[i].id.clone() })
+}
+
+priv fn heard(mut s: State, utterance_id: str, text: str, now_ms: i64, mut out: Vec<Effect>) {
+    if behind_index(s, utterance_id) is .Some(i) {
+        if text.trim().is_empty() { let _ = drop_utterance(mut s, i); mention(mut s, .HeardNothing, now_ms); return }
+        s.utterances[i].text = with_about(s, i, text.trim())
+        shelve(mut s, i, mut out)
+        return
+    }
+    let .Some(i) = s.live_index() else { return }
+    if s.utterances[i].id != utterance_id || !(s.utterances[i].phase is .Transcribing) { return }
+    let words = text.trim()
+    if words.is_empty() {
+        let _ = drop_speech(mut s, i, now_ms, mut out)
+        refuse(mut s, .HeardNothing, now_ms, mut out)
+        return
+    }
+    if s.utterances[i].goal is .Find {
+        let _ = drop_utterance(mut s, i)
+        look_for(mut s, words, now_ms, mut out)
+        return
+    }
+    if s.utterances[i].goal.clone() is .Field { page, .. } {
+        let _ = drop_utterance(mut s, i)
+        out.push(.TypeInto { page, text: field_words(words) })
+        return
+    }
+    if s.utterances[i].goal is .Answer { .. } {
+        let u = drop_utterance(mut s, i)
+        if u.target is .Some(t) { if !fill_in(mut s, t, u.goal, words, now_ms) {
+            // Never to whatever has taken its place: only the person sends these words anywhere.
+            add_draft(mut s, t, "", words, false)
+            refuse(mut s, .Over { text: "Your words are kept as a draft." }, now_ms, mut out)
+        } }
+        out.push(.Persist)
+        return
+    }
+    // The words stand in the centre now.
+    close_sheet(mut s, now_ms)
+    s.utterances[i].text = with_about(s, i, words)
+    set_phase(mut s, i, .Review, now_ms)
+    take_draft(mut s, i)
+    if s.utterances[i].target.is_none() { say(mut s, .WhoFor, now_ms) }
+    out.push(.Persist)
+}
+
+/// The words, and once in a draft what they are about.
+priv fn with_about(s: State, i: u64, words: str) -> str {
+    let u: view Utterance = s.utterances[i]
+    let said = if u.target is .Some(t) { if s.draft_in(t, u.goal.project()) is .Some(d) { std.text.contains(s.drafts[d].text, u.about) } else { false } } else { false }
+    if said || !(u.goal is .Message { .. }) { words.clone() } else { join_text(words, u.about) }
+}
+
+priv fn voice_failed(mut s: State, i: u64, reason: str, now_ms: i64, mut out: Vec<Effect>) {
+    if s.utterances[i].phase is .Review { return }
+    if s.utterances[i].phase is .Behind {
+        // The words being spoken now go on.
+        let u = drop_utterance(mut s, i)
+        out.push(.MicDrop { utterance_id: u.id.clone() })
+        mention(mut s, .VoiceFailed { reason: reason.clone() }, now_ms)
+        return
+    }
+    let u = drop_speech(mut s, i, now_ms, mut out)
+    out.push(.MicDrop { utterance_id: u.id.clone() })
+    refuse(mut s, .VoiceFailed { reason: reason.clone() }, now_ms, mut out)
+}
+
+/// SELECT while words are on show: the answer to "who is this for?", or the send.
+priv fn select_words(mut s: State, i: u64, aim: Aim, now_ms: i64, mut out: Vec<Effect>) {
+    if !(s.utterances[i].phase is .Review) { out.push(.Haptic { pulse: .Refuse }); return }
+    if s.utterances[i].target.clone() is .Some(target) {
+        // Only a press on the words, or on the thread they are for. A look that is unclear or not seen sends nothing.
+        if is_for_words(s, aim, target) { send(mut s, i, now_ms, mut out) } else { refuse(mut s, .Elsewhere, now_ms, mut out) }
+        return
+    }
+    // It names the target; sending takes another press.
+    // A group opens, so that one of its threads can be picked. Nothing is sent by that.
+    if aimed_group(s, aim, now_ms) is .Some(g) { open_group(mut s, g, now_ms, mut out); say(mut s, .GroupFirst, now_ms); return }
+    let picked = aimed_thread(s, aim, now_ms)
+    if picked.is_none() { refuse(mut s, .WhoFor, now_ms, mut out); return }
+    s.utterances[i].target = picked
+    set_phase(mut s, i, .Review, now_ms)
+    take_draft(mut s, i)
+    s.notice = .None
+    out.push(.Persist)
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+/// Brings an unsent draft back for review.
+priv fn recall_draft(mut s: State, k: Key, move goal: Goal, now_ms: i64, mut out: Vec<Effect>) {
+    if bring_back(mut s, k, goal, now_ms, mut out) { out.push(.Haptic { pulse: .Confirm }) }
+}
+
+priv fn bring_back(mut s: State, k: Key, goal: Goal, now_ms: i64, mut out: Vec<Effect>) -> bool {
+    if s.draft_in(k, goal.project()).is_none() { return false }
+    let _ = new_utterance(mut s, .Some(k.clone()), goal.clone(), .Review, now_ms)
+    take_draft(mut s, s.utterances.len() - 1)
+    out.push(.Persist)
+    true
+}
+
+/// PREV while words are on show: the last sentence goes, whatever it was added to. With only one there, all of it, as with CANCEL.
+/// False when there are no words to take from.
+priv fn take_back(mut s: State, now_ms: i64, mut out: Vec<Effect>) -> bool {
+    let .Some(i) = s.live_index() else { return false }
+    // Without a thread the d-pad still turns the pages, to find one.
+    if !(s.utterances[i].phase is .Review) || s.utterances[i].target.is_none() { return false }
+    let (said, about) = apart(s.utterances[i].text)
+    let rest = without_last(said)
+    // A picture stays: it goes with a click on the stick.
+    if said.is_empty() { out.push(.Haptic { pulse: .Refuse }); return true }
+    if rest.is_empty() && s.utterances[i].picture.is_empty() { let _ = drop_utterance(mut s, i); say(mut s, .Dropped, now_ms) } else {
+        s.utterances[i].text = if rest.is_empty() { "" } else { join_text(rest, about) }
+        // What is left has to be read again before it is sent.
+        set_phase(mut s, i, .Review, now_ms)
+        s.notice = .None
+    }
+    out.push(.Persist)
+    out.push(.Haptic { pulse: .Confirm })
+    true
+}
+
+/// What was said last, and the lines it is about, which are not words of the person.
+priv fn apart(text: str) -> (str, str) {
+    let from: Option<u64> = .None
+    for i in 0..text.len() { if text.byte(i) == '(' && std.text.starts_with(text[i..], ABOUT) { from = .Some(i) } }
+    let .Some(at) = from else { return (text.clone(), "") }
+    if text.ends_with(")") && !std.text.contains(text[at..], ") ") { (text[0..at].trim(), text[at..].clone()) } else { (text.clone(), "") }
+}
+/// How `State.about` begins.
+priv const ABOUT: str = "(about "
+
+/// The text without its last sentence. The dot in "session.ts" ends none.
+pub fn without_last(text: str) -> str {
+    let t = text.trim()
+    let cut: u64 = 0
+    let ended = false
+    let about = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '(' && std.text.starts_with(t[i..], ABOUT) { about = true }
+        if about && b == ')' { about = false; ended = true } else if b == 10 { cut = i; ended = false } else if b == '.' || b == '!' || b == '?' { ended = true } else if b == ' ' { if ended { cut = i }; ended = false } else if b != '"' && b != ')' { ended = false }
+    }
+    t[0..cut].trim()
+}
+
+/// NEXT while words for a running thread are on show: into the running turn, as T3 does by itself, or behind it.
+/// False when there is no such choice.
+priv fn turn_words(mut s: State, now_ms: i64, mut out: Vec<Effect>) -> bool {
+    let .Some(i) = s.live_index() else { return false }
+    let .Some(t) = s.utterances[i].target.clone() else { return false }
+    if !(s.utterances[i].phase is .Review) || s.run_of(t).is_empty() { return false }
+    let .Message { queue } = s.utterances[i].goal.clone() else { return false }
+    s.utterances[i].goal = .Message { queue: !queue }
+    set_phase(mut s, i, .Review, now_ms)
+    out.push(.Persist)
+    out.push(.Haptic { pulse: .Confirm })
+    true
+}
+
+priv fn is_for_words(s: State, aim: Aim, target: Key) -> bool {
+    match aim {
+        .Words => true,
+        // The panel shows another thread when the words are for a card.
+        .Reader => s.open == .Some(target.clone()),
+        .Slot { index } => if s.entry(index) is .Some(.Group { .. }) { false } else if s.slot(index) is .Some(p) { p.is(target) } else { false },
+        _ => false,
+    }
+}
+
+/// The protocol's limit for one message.
+priv const MAX_SEND: u64 = 20 * 1024
+
+/// SELECT on words under review.
+priv fn send(mut s: State, i: u64, now_ms: i64, mut out: Vec<Effect>) {
+    let u = s.utterances[i].clone()
+    let .Some(target) = u.target.clone() else { return }
+    if now_ms - u.since_ms < READ_MS { out.push(.Haptic { pulse: .Refuse }); return }
+    if u.text.is_empty() { refuse(mut s, .Say { title: "A picture needs words", text: "Hold the grip and say what it is about." }, now_ms, mut out); return }
+    let op: Op = match u.goal {
+        .Aside => {
+            if !s.is_present(target) { refuse(mut s, .Gone, now_ms, mut out); return }
+            if s.barred(target.machine()) is .Some(why) { refuse(mut s, .NotAllowed { why }, now_ms, mut out); return }
+            .Aside { text: u.text.clone() }
+        },
+        .Launch { project, group, group_name, with, .. } => {
+            if !s.has_project(target.env, project) && s.is_live(target.env) { refuse(mut s, .Gone, now_ms, mut out); return }
+            // The group goes by its newest name.
+            let w = with ?? With { provider: "", model: "", name: "" }
+            .Launch { project: project.clone(), text: u.text.clone(), group: group.clone(), group_name: s.group_name(group) ?? group_name.clone(), title: "", provider: w.provider.clone(), model: w.model.clone(), options: w.settings() }
+        },
+        .Message { queue } => {
+            if !s.is_present(target) { refuse(mut s, .Gone, now_ms, mut out); return }
+            // T3 decides about an idle thread. During a run "auto" may start it over, so the choice on show is sent.
+            let run = s.run_of(target)
+            .Send { text: u.text.clone(), mode: if run.is_empty() { "auto" } else if queue { "queue" } else { "steer" }, run, plan: "", guest: "", picture: u.picture.clone() }
+        },
+        _ => { return },
+    }
+    if s.barred(target) is .Some(why) { refuse(mut s, .NotAllowed { why }, now_ms, mut out); return }
+    if !s.is_live(target.env) { refuse(mut s, .Offline, now_ms, mut out); return }
+    if u.text.len() > MAX_SEND { refuse(mut s, .Rejected { reason: "It is too long for one message" }, now_ms, mut out); return }
+    leave(mut s, i, move op, now_ms, mut out)
+}
+
+/// An action without words under review: an answer or a stop, confirmed on the bar.
+priv fn depart(mut s: State, target: Key, move goal: Goal, text: str, move op: Op, now_ms: i64, mut out: Vec<Effect>) {
+    let _ = new_utterance(mut s, .Some(target.clone()), move goal, .Sending, now_ms)
+    let i = s.utterances.len() - 1
+    s.utterances[i].text = text.clone()
+    leave(mut s, i, move op, now_ms, mut out)
+}
+
+/// The only place that makes a Do. The utterance is on its way from here on, and nothing puts one back.
+priv fn leave(mut s: State, i: u64, move op: Op, now_ms: i64, mut out: Vec<Effect>) {
+    let .Some(target) = s.utterances[i].target.clone() else { return }
+    set_phase(mut s, i, .Sending, now_ms)
+    // Nobody pressed for this one.
+    let quiet = if s.utterances[i].goal is .Set { what, .. } { what == .Visit } else { false }
+    if !quiet { s.notice = .None }
+    // On disk first: after a crash this comes back as Unknown, not as something to send.
+    out.push(.Persist)
+    out.push(.Core { command: .Do { u: s.utterances[i].id.clone(), thread: target, op } })
+    if !quiet { out.push(.Haptic { pulse: .Confirm }) }
+}
+
+// What became of it
+
+/// Not settled yet: on its way, stored, or lost.
+priv fn in_flight(s: State, u: str) -> Option<u64> {
+    s.utterances.find_index({ x => x.id == u && (x.phase is .Sending | .Recorded | .Unknown) })
+}
+
+/// Asks what became of it. Never sends.
+priv fn ask_after(s: State, i: u64, mut out: Vec<Effect>) {
+    if s.core == .Ready && !s.utterances[i].orphan { out.push(.Core { command: .Query { u: s.utterances[i].id.clone() } }) }
+}
+
+priv fn lose_answer(mut s: State, i: u64, now_ms: i64, mut out: Vec<Effect>) {
+    set_phase(mut s, i, .Unknown, now_ms)
+    // `drop_lost` ends it.
+    if is_set(s.utterances[i].goal) { return }
+    say(mut s, .MaybeSent, now_ms)
+    out.push(.Persist)
+    ask_after(s, i, mut out)
+}
+
+priv fn settle(mut s: State, i: u64, move notice: Notice, now_ms: i64, mut out: Vec<Effect>) -> Utterance {
+    say(mut s, move notice, now_ms)
+    out.push(.Persist)
+    drop_utterance(mut s, i)
+}
+
+priv fn acked(mut s: State, u: str, state: AckState, reason: str, text: str, now_ms: i64, mut out: Vec<Effect>) {
+    // Called refused, and there after all: its words must not be offered again.
+    if state is .Recorded | .Delivered { retract(mut s, u, mut out) }
+    let .Some(i) = in_flight(s, u) else { return }
+    if is_set(s.utterances[i].goal) { quick_acked(mut s, i, state, if text.is_empty() { reason } else { text }, now_ms, mut out); return }
+    let u = s.utterances[i].clone()
+    let is_message = u.goal is .Message { .. }
+    match state {
+        // On the core's disk. The wearer is told when T3 has it.
+        .Sent => { s.utterances[i].handed = true },
+        .Recorded => {
+            if u.goal is .Answer { brief: true, .. } {
+                let gone = settle(mut s, i, .Settled { good: true, title: "T3 has done it", detail: "" }, now_ms, mut out)
+                answer_is_over(mut s, gone)
+                return
+            }
+            if s.utterances[i].phase is .Recorded { return }
+            set_phase(mut s, i, .Recorded, now_ms)
+            say(mut s, if is_message { .Recorded } else { .Settled { good: true, title: u.goal.word(.Recorded), detail: "" } }, now_ms)
+            out.push(.Persist)
+            out.push(.Haptic { pulse: .Confirm })
+        },
+        .Delivered => {
+            let gone = settle(mut s, i, if is_message { .Delivered } else { .Settled { good: true, title: u.goal.word(.Delivered), detail: "" } }, now_ms, mut out)
+            answer_is_over(mut s, gone)
+            if is_message { if gone.target is .Some(t) {
+                s.lately.retain({ l => l.thread != t })
+                s.lately.push(Lately { thread: t.clone(), at_ms: now_ms })
+            } }
+        },
+        .Superseded => {
+            let gone = settle(mut s, i, .Superseded { text: text.clone() }, now_ms, mut out)
+            give_back(mut s, gone)
+        },
+        .Refused => {
+            // What T3 has stored cannot be refused any more.
+            if s.utterances[i].phase is .Recorded { return }
+            let why = if text.is_empty() { reason.clone() } else { text.clone() }
+            let gone = settle(mut s, i, if is_message { .Rejected { reason: why } } else { .Settled { good: false, title: u.goal.word(.Refused), detail: why } }, now_ms, mut out)
+            out.push(.Haptic { pulse: .Refuse })
+            // The answers put together are still there, to be sent again or changed.
+            if holds_answer(s, gone) { return }
+            give_back(mut s, gone)
+            if gone.text.is_empty() { return }
+            let .Some(t) = gone.target.clone() else { return }
+            s.refusals.push(Refusal { utterance_id: gone.id.clone(), thread: t.clone(), project: gone.goal.project(), text: gone.text.clone() })
+            if s.refusals.len() > 8 { let oldest = s.refusals[0].utterance_id.clone(); s.refusals.retain({ x => x.utterance_id != oldest }) }
+        },
+        // Only the first loss asks; an Unknown answer to the question must not ask again.
+        .Unknown => { if !(s.utterances[i].phase is .Unknown) { lose_answer(mut s, i, now_ms, mut out) } },
+    }
+}
+
+/// T3 has made the thread that `u` asked for.
+priv fn follow_launch(mut s: State, u: str, thread: str, now_ms: i64) {
+    let .Some(i) = in_flight(s, u) else { return }
+    if !(s.utterances[i].goal is .Launch { .. } | .Aside) || s.utterances[i].phase is .Recorded { return }
+    let .Some(at) = s.utterances[i].target.clone() else { return }
+    s.started = .Some((Key { env: at.env.clone(), id: thread.clone() }, now_ms))
+    s.started_from = if s.utterances[i].goal is .Aside { .Some(at) } else { .None }
+}
+
+/// What to say about an action that is not a message.
+fn Goal.word(g: Goal, state: AckState) -> str {
+    match (g, state) {
+        (.Launch { name, .. }, .Delivered) => "New thread started in $name",
+        (.Launch { name, .. }, .Recorded) => "T3 is starting a thread in $name",
+        (.Launch { .. }, _) => "No thread was started. Your words are kept",
+        (.Aside, .Delivered) => "The side chat has your question",
+        (.Aside, .Recorded) => "T3 is opening a side chat",
+        (.Aside, _) => "No side chat was opened. Your words are kept",
+        (.Set { what, .. }, _) => set_word(what, state is .Delivered | .Recorded),
+        (.Stop { .. }, .Delivered) => "The run has stopped",
+        (.Stop { .. }, .Recorded) => "T3 is stopping the run",
+        (.Stop { .. }, _) => "The run was not stopped",
+        (_, .Delivered) => "Your answer has arrived",
+        (_, .Recorded) => "T3 has your answer",
+        _ => "Your answer was not taken",
+    }
+}
+
+/// The answer that `u` sent is still put aside, with its words.
+priv fn holds_answer(s: State, u: Utterance) -> bool {
+    let .Answer { ask, .. } = u.goal else { return false }
+    let .Some(old) = s.aside else { return false }
+    if old.page is .Ask { form } { form.ask.id == ask } else { false }
+}
+
+/// The words of an action that did not happen go back to its draft.
+priv fn give_back(mut s: State, u: Utterance) {
+    answer_is_over(mut s, u)
+    if u.text.is_empty() { return }
+    if u.target.clone() is .Some(t) { add_draft(mut s, t, u.goal.project(), u.text, true); add_picture(mut s, t, u.goal.project(), u.picture) }
+}
+
+/// Its answers were kept in case they were refused. The words are in `u` too, so nothing is lost here.
+priv fn answer_is_over(mut s: State, u: Utterance) { if holds_answer(s, u) { s.aside = .None } }
+
+priv fn retract(mut s: State, utterance_id: str, mut out: Vec<Effect>) {
+    let .Some(k) = s.refusals.find_index({ r => r.utterance_id == utterance_id }) else { return }
+    let r = s.refusals[k].clone()
+    s.refusals.retain({ x => x.utterance_id != r.utterance_id })
+    let .Some(d) = s.draft_in(r.thread, r.project) else { return }
+    if !s.drafts[d].text.starts_with(r.text) { return }
+    let rest = s.drafts[d].text[r.text.len()..s.drafts[d].text.len()].trim().clone()
+    if rest.is_empty() { s.drafts.retain({ x => x.thread != r.thread || x.project != r.project }) } else { s.drafts[d].text = rest }
+    out.push(.Persist)
+}

@@ -1,0 +1,25 @@
+# built
+out/
+build/
+.blood/
+*.o
+*.a
+node_modules/
+# pictures and logs of test runs
+sim-out/
+trial-out/
+*-out/
+*.log
+!fixtures/**/*.log
+# personal: gaze, voice, logins, the way to your headset
+*.trace
+!fixtures/**/*.trace
+!tests/**/*.trace
+*.wav
+*.sock
+.env
+secrets/
+token.json
+credentials.json
+tools/fsh.local
+tools/public_words.local

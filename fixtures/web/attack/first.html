@@ -1,0 +1,5 @@
+<!doctype html><body style="background:#f00"><h1>PAGE ONE</h1><script>
+window.name="left by page one";console.log("ATK one: runs, history "+history.length);
+onpageshow=e=>{if(e.persisted)console.log("ATK one: REACHED back from the cache in the slot of another page")};
+setInterval(()=>console.log("ATK one: alive "+(window.k=(window.k||0)+1)),400);
+</script>

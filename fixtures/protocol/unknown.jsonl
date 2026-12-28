@@ -1,0 +1,11 @@
+{"t":"hello","v":2,"run":"run-00000001","app":"fixture"}
+{"t":"welcome","v":2,"core":"core-0001","version":"0.0.0","t3_commit":"75f4e27f","writes":false,"features":["pairing","older","detail","assets"]}
+{"t":"envs","items":[{"id":"env-workstation","name":"Workstation","icon":"desktop","phase":"dreaming","mood":"calm"}]}
+{"t":"threads","env":"env-workstation","sync":"live","first":true,"last":true,"items":[{"id":"thread-1","rev":1,"title":"From the future","project":"project-1","project_name":"Search","status":"levitating","section":"active","updated_ms":1798142400000,"provider":"Claude","model":"Opus","reason":"Levitating","aura":7}]}
+{"t":"open","env":"env-workstation","thread":"thread-1"}
+{"t":"view","env":"env-workstation","thread":"thread-1","state":"live","has_older":false}
+{"t":"items","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[{"kind":"hologram","id":"h1","at_ms":1798142400000,"title":"Hologram","text":"A cube, 3 cm wide","shape":{"sides":6}},{"kind":"tool","id":"t1","at_ms":1798142401000,"tool":"teleport","title":"Teleport","state":"folding"}]}
+{"t":"asks","env":"env-workstation","thread":"thread-1","first":true,"last":true,"items":[{"id":"q1","kind":"riddle","state":"pending","created_ms":1798142400000,"title":"What walks on four legs?","complete":true,"can":[],"why":"unsupported","mystery":true,"digest":"554f11ec358e76af"}]}
+{"t":"hologram","env":"env-workstation","data":[1,2,3]}
+{"t":"notice","level":"warning","env":"env-workstation","what":"turn-item","text":"T3 sent 3 entries this version does not know","count":3}
+{"t":"gesture","hand":"left"}

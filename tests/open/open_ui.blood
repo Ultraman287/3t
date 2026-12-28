@@ -1,0 +1,30 @@
+// Hostile codes, for the scan page (app/src/ui/ways.blood). run.sh ui copies this beside it.
+namespace threet.ui
+
+priv fn scanned(host: str) -> Entry {
+    let e = Entry { page: .Scan, ..Entry.new() }
+    e.saw("https://$host/pair#token=ABCDEFGHJKLM")
+    e
+}
+
+test "OPEN C4: Pair is not offered for an address whose end does not fit on the page" {
+    // The page breaks after "https://" and then has one line of about 54 letters, so what is cut off is the owner's name.
+    // Seen: "https:// desk.tail1234.ts.net.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…" for a machine under evil.example.
+    let pad = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let e = scanned("desk.tail1234.ts.net.$pad.evil.example")
+    assert !e.keys().any({ k => k.act is .Pair })
+}
+
+test "OPEN C5: the headset's own address is known in every spelling" {
+    for a in ["LOCALHOST:3773", "0:3773", "2130706433:3773", "0x7f.1:3773", "017700000001:3773", "[::ffff:127.0.0.1]:3773", "[0:0:0:0:0:0:0:1]:3773"] {
+        let e = scanned(a)
+        std.test.assert_eq(a, if e.keys().any({ k => k.act is .Pair }) { "offered" } else { "not offered" }, "not offered")
+    }
+}
+
+test "OPEN a code cannot bring a scheme, a path, a second host or a control character" {
+    for t in ["javascript:alert(1)//pair#token=ABCDEFGHJKLM", "file:///pair#token=ABCDEFGHJKLM", "HTTPS://desk.example/pair#token=ABCDEFGHJKLM", "https://desk.example/../pair#token=ABCDEFGHJKLM",
+        "https://desk.example//evil.example/pair#token=ABCDEFGHJKLM", "https://desk.example%2F@evil.example/pair#token=ABCDEFGHJKLM", "https://desk.example:3773@evil.example/pair#token=ABCDEFGHJKLM",
+        "https://desk.example/pair#token=ABCDEFGHJKLM\u{0}x", "https://desk.example\t.evil.example/pair#token=ABCDEFGHJKLM", "t3code://pair?pairingUrl=t3code%3A%2F%2Fpair%3FpairingUrl%3Dx",
+        "https://desk.example/pair#token=ABCDEFGHJKLM\n\nhttps://evil.example/pair#token=ABCDEFGHJKLM"] { std.test.assert_eq(t, if scanned_link(t) is .None { "none" } else { "taken" }, "none") }
+}

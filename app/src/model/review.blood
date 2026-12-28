@@ -1,0 +1,151 @@
+/// What an agent changed, and a thread's pull requests, as the person looks through them. They stand in the centre in the
+/// place of the thread's text, and Back leads there. What is said while one is on show is about the lines in view, and
+/// says so in the draft.
+namespace threet.model
+
+/// `Changed` is the fallback.
+@derive(Copy, Eq)
+pub enum What { Changed, Added, Deleted, Renamed }
+
+pub struct DiffFile {
+    path: str,
+    /// Its name before.
+    from: str = "",
+    what: What = .Changed,
+    binary: bool = false,
+    added: u64 = 0,
+    removed: u64 = 0,
+    /// "@OLD NEW" begins a stretch, then its lines after " ", "+" or "-".
+    lines: str = "",
+    /// Lines missing at the end. 0: something is missing, but nobody knows how much.
+    cut: Option<u64> = .None,
+}
+
+/// A pull request as its row has it. The words are the protocol's; an unknown one says nothing.
+pub struct Pull { repo: str, number: u64, title: str = "", state: str = "", draft: bool = false, checks: str = "", review: str = "" }
+
+pub struct PullCheck { name: str, failed: bool, text: str = "" }
+pub struct PullNote { who: str, at_ms: i64, path: str = "", line: u64 = 0, old: bool = false, verdict: str = "", text: str }
+/// What its host says about one of them.
+pub struct PullFacts { checks: Vec<PullCheck> = [], passed: u64 = 0, notes: Vec<PullNote> = [], more: u64 = 0 }
+
+/// What is on show, or was last. Loading, Live, or Failed with `text`.
+pub struct Review {
+    /// Goes up whenever something is opened.
+    serial: u64 = 0,
+    /// The item that ends the turn. Empty: the whole thread.
+    item: str = "",
+    state: ViewState = .Loading,
+    text: str = "",
+    files: Vec<DiffFile> = [],
+    /// Files that were not sent.
+    more: u64 = 0,
+    /// T3 had cut the end off.
+    cut: bool = false,
+    /// Which of the files, or of the thread's pull requests.
+    at: u64 = 0,
+    facts: PullFacts = PullFacts {},
+    /// Pixels down from the top.
+    scroll: f32 = 0.0,
+    scroll_max: f32 = 0.0,
+    /// The lines looked at, as the file has them now. Both 0: none.
+    from: u64 = 0,
+    to: u64 = 0,
+}
+
+pub fn Review.file(r: Review) -> Option<view DiffFile> { r.files.get_view(r.at) }
+
+pub fn State.is_review(s: State) -> bool { s.nav.face is .Files | .Diff | .Pull }
+
+/// The pull requests of the open thread.
+pub fn State.pulls(s: State) -> Vec<Pull> {
+    let .Some(k) = s.open else { return [] }
+    if s.row_of(k) is .Some(r) { r.pulls.clone() } else { [] }
+}
+
+/// The open thread's timeline has a turn that changed something.
+pub fn State.has_changes(s: State) -> bool {
+    s.features.contains("diff") && s.items.any({ i => if i.body is .Tool { tool: .Changes, files, .. } { files > 0 } else { false } })
+}
+
+/// What words spoken now are about, for the reader of them: "(about src/a.ts, lines 40-62)".
+pub fn State.about(s: State) -> str {
+    match s.nav.face {
+        .Diff => {
+            let .Some(f) = s.review.file() else { return "" }
+            let (a, b) = (s.review.from, s.review.to)
+            if a == 0 || (f.what is .Deleted) { "(about ${f.path})" } else if a == b { "(about ${f.path}, line $a)" } else { "(about ${f.path}, lines $a-$b)" }
+        },
+        .Pull => { let all = s.pulls(); if s.review.at < all.len() { "(about pull request #${all[s.review.at].number})" } else { "" } },
+        _ => "",
+    }
+}
+
+priv fn ask_review(s: State, mut out: Vec<Effect>) {
+    let .Some(k) = s.open.clone() else { return }
+    if s.nav.face == .Pull {
+        let all = s.pulls()
+        if s.review.at < all.len() { out.push(.Core { command: .Pull { thread: k, repo: all[s.review.at].repo.clone(), number: all[s.review.at].number } }) }
+    } else { out.push(.Core { command: .Diff { thread: k, item: s.review.item.clone() } }) }
+}
+
+/// Files of a turn, or of the whole thread for an empty `item`; or, with `pull`, one of its pull requests.
+priv fn open_review(mut s: State, item: str, pull: Option<u64>, now_ms: i64, mut out: Vec<Effect>) {
+    if s.open.is_none() || s.core != .Ready || !s.features.contains(if pull.is_some() { "pull" } else { "diff" }) {
+        refuse(mut s, .Say { title: "Not possible now", text: "T3 is not connected." }, now_ms, mut out)
+        return
+    }
+    s.review = Review { serial: s.review.serial + 1, item: item.clone(), at: pull ?? 0 }
+    set_face(mut s, if pull.is_some() { .Pull } else { .Files }, now_ms, mut out)
+    ask_review(s, mut out)
+    s.reader_rev += 1
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+priv fn show_file(mut s: State, at: u64, now_ms: i64, mut out: Vec<Effect>) {
+    if at >= s.review.files.len() { out.push(.Haptic { pulse: .Refuse }); return }
+    s.review.at = at
+    s.review.scroll = 0.0
+    s.review.scroll_max = 0.0
+    s.review.from = 0
+    s.review.to = 0
+    set_face(mut s, .Diff, now_ms, mut out)
+    s.reader_rev += 1
+}
+
+/// NEXT and PREV: the next file or pull request. False when neither is on show.
+priv fn turn_review(mut s: State, forward: bool, now_ms: i64, mut out: Vec<Effect>) -> bool {
+    let n = match s.nav.face { .Diff => s.review.files.len(), .Pull => s.pulls().len(), _ => { return false } }
+    let at = s.review.at
+    if if forward { at + 1 >= n } else { at == 0 } { out.push(.Haptic { pulse: .Refuse }); return true }
+    let to = if forward { at + 1 } else { at - 1 }
+    if s.nav.face == .Pull { open_review(mut s, "", .Some(to), now_ms, mut out) } else { show_file(mut s, to, now_ms, mut out); out.push(.Haptic { pulse: .Confirm }) }
+    true
+}
+
+/// Back within it: from a file to the list it came from, else to the text.
+priv fn leave_review(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    set_face(mut s, if s.nav.face == .Diff && s.review.files.len() > 1 { .Files } else { .Text }, now_ms, mut out)
+}
+
+priv fn took_diff(mut s: State, item: str, ok: bool, move files: Vec<DiffFile>, more: u64, cut: bool, text: str, now_ms: i64, mut out: Vec<Effect>) {
+    if !(s.nav.face is .Files) || s.review.item != item || !(s.review.state is .Loading) { return }
+    s.review.state = if ok { .Live } else { .Failed }
+    s.review.text = text.clone()
+    s.review.files = files
+    s.review.more = more
+    s.review.cut = cut
+    s.reader_rev += 1
+    // One file needs no list.
+    if s.review.files.len() == 1 && more == 0 { show_file(mut s, 0, now_ms, mut out) }
+}
+
+priv fn took_pull(mut s: State, repo: str, number: u64, ok: bool, move facts: PullFacts, text: str) {
+    let all = s.pulls()
+    let at = s.review.at
+    if s.nav.face != .Pull || !(s.review.state is .Loading) || at >= all.len() || all[at].number != number || all[at].repo != repo { return }
+    s.review.state = if ok { .Live } else { .Failed }
+    s.review.text = text.clone()
+    s.review.facts = facts
+    s.reader_rev += 1
+}

@@ -1,0 +1,144 @@
+/// Colour, type and the marks every state shares.
+/// One accent, amber, and it means "yours": a thread that waits for you, and where your words are going.
+/// Everything else is bone on warm charcoal. No pure white and no pure black: this is worn on the face.
+namespace threet.ui
+
+pub const CLEAR: u32 = 0x00000000
+pub const SURFACE: u32 = 0x1D1C1BFF
+pub const RAISED: u32 = 0x2B2927FF
+pub const INSET: u32 = 0x121110FF
+pub const HAIRLINE: u32 = 0x3A3734FF
+pub const INK: u32 = 0xE2DCD2FF
+pub const SOFT: u32 = 0xB1AAA0FF
+pub const FAINT: u32 = 0x918A81FF
+pub const ACCENT: u32 = 0xEDB05CFF
+pub const ON_ACCENT: u32 = 0x211705FF
+pub const GOOD: u32 = 0xA5C09DFF
+pub const BAD: u32 = 0xE08D7AFF
+
+/// The smallest size used anywhere: a cap height of 0.48 degrees at 30 px per degree.
+pub const SMALL: f32 = 20.0
+
+pub fn small(weight: i32) -> threet.tx.Type { threet.tx.Type { size: SMALL, weight, lines: 1 } }
+
+/// The same colour, `alpha` 0 to 255.
+pub fn faded(rgba: u32, alpha: u32) -> u32 { (rgba & 0xFFFFFF00) | alpha }
+
+/// What a status asks of the wearer. It decides colour and silhouette; the word says the rest.
+@derive(Copy, Eq)
+pub enum Mood { NeedsYou, Busy, Waiting, Done, Quiet, Failed, Limited, Away, Unknown }
+
+pub fn mood_of(s: threet.model.ThreadStatus, unread: bool) -> Mood {
+    match s {
+        .Approval | .Input | .Action | .Request => .NeedsYou
+        .Working | .Preparing => .Busy
+        .Waiting | .Connecting | .Reconnecting => .Waiting
+        .Ready => if unread { .Done } else { .Quiet }
+        .Failed => .Failed
+        .Limited => .Limited
+        .Offline => .Away
+        .Other => .Unknown
+    }
+}
+
+/// How early a member speaks for its group: T3's order, lowest first.
+pub fn urgency(s: threet.model.ThreadStatus, unread: bool) -> u32 {
+    match mood_of(s, unread) { .NeedsYou => 0, .Limited => 1, .Failed => 2, .Unknown => 3, .Busy => 4, .Waiting => 5, .Done => 6, .Away => 7, .Quiet => 8 }
+}
+
+/// `reason` is T3's own word for a status this version does not know.
+pub fn status_word(s: threet.model.ThreadStatus, unread: bool, reason: str) -> str {
+    match s {
+        .Approval => "Approve"
+        .Input => "Question"
+        .Action => "Act elsewhere"
+        .Request => "Request"
+        .Connecting => "Connecting"
+        .Reconnecting => "Reconnecting"
+        .Offline => "Away"
+        .Preparing => "Preparing"
+        .Working => "Working"
+        .Waiting => "Waiting"
+        .Failed => "Failed"
+        .Limited => "Limit reached"
+        .Ready => if unread { "Done" } else { "Ready" }
+        .Other => if reason.is_empty() { "Unknown state" } else { reason.clone() }
+    }
+}
+
+/// As `status_word`, and whether a quiet thread has just come back from Snooze.
+pub fn row_word(r: threet.model.ThreadRow) -> str {
+    if r.woke && !r.unread && (r.status is .Ready) { "Woke" } else { status_word(r.status, r.unread, r.reason) }
+}
+
+/// The mark alone, 24 px wide with its middle at `cx`. Every mood has its own outline, so it reads without colour.
+/// What may no longer be true loses its colour, never its shape.
+pub fn draw_mark(p: threet.tx.Panel, cx: f32, cy: f32, m: Mood, live: bool) needs { threet.tx.Raw } {
+    let good = if live { GOOD } else { FAINT }
+    let bad = if live { BAD } else { FAINT }
+    let ink = if live { INK } else { FAINT }
+    match m {
+        .NeedsYou => if live { p.circle(cx, cy, 11.0, ACCENT) } else { p.stroke(cx - 10.0, cy - 10.0, 20.0, 20.0, 10.0, 3.0, FAINT) }
+        .Busy => draw_working(p, cx - 15.0, cy, ink)
+        .Waiting => {
+            for i in 0..3 { p.stroke(cx - 15.0 + 11.0 * i.to_f32(), cy - 4.0, 8.0, 8.0, 4.0, 2.0, SOFT) }
+        }
+        .Done => draw_check(p, cx, cy, good)
+        .Quiet => p.stroke(cx - 8.0, cy - 8.0, 16.0, 16.0, 8.0, 2.5, FAINT)
+        .Failed => badge(p, cx, cy, bad, "\u{00D7}", 23.0)
+        .Limited => {
+            p.rect(cx - 8.0, cy - 10.0, 5.5, 20.0, 1.5, bad)
+            p.rect(cx + 2.5, cy - 10.0, 5.5, 20.0, 1.5, bad)
+        }
+        .Away => {
+            p.stroke(cx - 10.0, cy - 10.0, 20.0, 20.0, 10.0, 2.5, FAINT)
+            p.rect(cx - 5.0, cy - 1.5, 10.0, 3.0, 1.0, FAINT)
+        }
+        .Unknown => badge(p, cx, cy, SOFT, "?", SMALL)
+    }
+}
+
+priv fn badge(p: threet.tx.Panel, cx: f32, cy: f32, rgba: u32, sign: str, size: f32) needs { threet.tx.Raw } {
+    p.rect(cx - 11.0, cy - 11.0, 22.0, 22.0, 5.0, rgba)
+    let _ = p.text(cx - 11.0, cy - 0.62 * size, 22.0, threet.tx.Type { size, weight: 700, align: .Center, lines: 1 }, SURFACE, sign)
+}
+
+/// Mark and word in one row. Only what waits for the wearer is a filled pill.
+pub fn draw_status(p: threet.tx.Panel, x: f32, cy: f32, m: Mood, word: str, live: bool) needs { threet.tx.Raw } {
+    if m is .NeedsYou {
+        let w = 34.0 + 11.5 * word.len().to_i64().to_f32()
+        if live { p.rect(x, cy - 19.0, w, 38.0, 19.0, ACCENT) } else { p.stroke(x, cy - 19.0, w, 38.0, 19.0, 2.0, FAINT) }
+        let _ = p.text(x, cy - 13.0, w, threet.tx.Type { size: 21.0, weight: 650, align: .Center, lines: 1 }, if live { ON_ACCENT } else { SOFT }, word)
+        return
+    }
+    let wide = m is .Busy | .Waiting
+    draw_mark(p, x + (if wide { 15.0 } else { 12.0 }), cy, m, live)
+    let ink = if !live { SOFT } else { match m { .Done => GOOD, .Failed | .Limited => BAD, .Busy => INK, _ => SOFT } }
+    let _ = p.text(x + (if wide { 42.0 } else { 34.0 }), cy - 13.0, 260.0, threet.tx.Type { size: 21.0, weight: 600, lines: 1 }, ink, word)
+}
+
+/// A filled disc with a tick, 24 px across.
+pub fn draw_check(p: threet.tx.Panel, cx: f32, cy: f32, rgba: u32) needs { threet.tx.Raw } {
+    p.circle(cx, cy, 12.0, rgba)
+    let _ = p.text(cx - 12.0, cy - 13.0, 24.0, threet.tx.Type { size: SMALL, weight: 800, align: .Center, lines: 1 }, SURFACE, "\u{2713}")
+}
+
+/// Three dots in a row, 29 px wide: something is being written or worked on.
+pub fn draw_working(p: threet.tx.Panel, x: f32, cy: f32, rgba: u32) needs { threet.tx.Raw } {
+    p.circle(x + 4.0, cy, 4.0, rgba)
+    p.circle(x + 15.0, cy, 4.0, rgba)
+    p.circle(x + 26.0, cy, 4.0, rgba)
+}
+
+/// "now", "4 min", "3 h", "2 d". Coarse on purpose: a card redraws when this text changes.
+pub fn age(now_ms: i64, then_ms: i64) -> str {
+    if then_ms <= 0 || then_ms >= now_ms { return "now" }
+    let minutes = (now_ms - then_ms) / 60_000
+    if minutes < 1 { "now" }
+    else if minutes < 60 { "$minutes min" }
+    else if minutes < 60 * 24 { "${minutes / 60} h" }
+    else { "${minutes / 1440} d" }
+}
+
+/// Short facts in one line, without the empty ones.
+pub fn facts(parts: Vec<str>) -> str { std.text.join([s.clone() for s in parts if !s.is_empty()], "  \u{B7}  ") }

@@ -1,0 +1,199 @@
+/// Light colouring of code: comments, strings, numbers and keywords, by one small reader of lines for every language.
+/// It may be wrong about a word, never about a letter: what it cannot place stays plain.
+///
+/// Every colour is a text of its own, with blanks where the others are. The font gives all letters the same width, so they
+/// lie over each other as one, and a line costs a few texts instead of one for each word. Lines are therefore wrapped here.
+namespace threet.ui
+
+@derive(Copy, Eq)
+pub enum Hue { Plain, Word, Text, Number, Note, Added, Removed }
+
+/// What a language writes its comments with. `Quiet` has no colours at all.
+@derive(Copy, Eq)
+pub enum Tongue { Quiet, Slash, Hash, Dash, Patch }
+
+pub fn hue_ink(h: Hue) -> u32 {
+    match h { .Plain => INK, .Word => 0xC2A9D4FF, .Text => 0x9DB9CBFF, .Number => 0xD6B48EFF, .Note => FAINT, .Added => GOOD, .Removed => BAD }
+}
+
+pub const CODE: threet.tx.Type = threet.tx.Type { size: 21.0, weight: 400, font: .Mono, align: .Left, lines: 0 }
+/// A letter is 0.6 of the size wide; a little more, so that no line runs over.
+pub fn columns_in(w: f32) -> u64 { (w / 12.7).to_u64() }
+
+/// From a file's name, or from what stands behind the ``` of a block.
+pub fn tongue_of(name: str) -> Tongue {
+    let word = std.text.ascii_lower_str(name)
+    for mark in ["/", "."] { if last_of(word, mark) is .Some(i) { word = word[i + 1..].clone() } }
+    match word {
+        "" | "txt" | "text" | "md" | "mdx" | "markdown" | "log" | "output" | "out" | "csv" | "lock" | "mermaid" | "plaintext" | "svg" | "license" => .Quiet
+        "diff" | "patch" => .Patch
+        "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "console" | "rb" | "ruby" | "yaml" | "yml" | "toml" | "pl" | "r" | "ini" | "conf" | "cfg" | "env" | "ps1" | "powershell" | "nix"
+            | "ex" | "exs" | "tf" | "mk" | "makefile" | "dockerfile" | "justfile" | "gitignore" | "cmake" => .Hash
+        "sql" | "lua" | "hs" | "elm" => .Dash
+        _ => .Slash
+    }
+}
+
+priv fn last_of(s: str, mark: str) -> Option<u64> {
+    let b: [u8] = s
+    let m: [u8] = mark
+    let i = b.len
+    while i >= m.len {
+        if b[i - m.len..i] == m { return .Some(i - m.len) }
+        i -= 1
+    }
+    .None
+}
+
+/// One line of code, wrapped and coloured.
+pub struct Coat { rows: u64, layers: Vec<(Hue, str)> }
+
+/// A comment over several lines is open after this text, if it was `inside` one before.
+pub fn is_inside(text: str, t: Tongue, inside: bool) -> bool {
+    if t != .Slash { return false }
+    let from = last_of(text, "/*")
+    let to = last_of(text, "*/")
+    if from is .Some(a) { if to is .Some(b) { a > b } else { true } } else { inside && to.is_none() }
+}
+
+pub fn coat(line: str, t: Tongue, mut inside: bool, columns: u64) -> Coat requires columns >= 40 {
+    let b: [u8] = line
+    let hues = hues_of(b, line, t, mut inside)
+    // The width of other letters is not certain, so such a line has one colour.
+    if b.any({ c => c >= 128 }) {
+        let first: u64 = 0
+        while first < b.len && b[first] == 32 { first += 1 }
+        let all = if first < hues.len() && hues[first] is .Note | .Added | .Removed { hues[first] } else { Hue.Plain }
+        let (text, rows) = wrapped_wide(line, columns)
+        return Coat { rows, layers: [(all, text)] }
+    }
+    // Where each row begins, and how far in.
+    let indent: u64 = 0
+    while indent < b.len && b[indent] == 32 { indent += 1 }
+    let hang = std.num.min(indent + 4, columns / 3)
+    let rows: Vec<(u64, u64)> = [(0, 0)]
+    let from: u64 = 0
+    let room = columns
+    while b.len - from > room {
+        let end = from + room
+        // At a blank if one is near.
+        let k = end
+        while k > from + room * 2 / 3 && b[k - 1] != 32 { k -= 1 }
+        if b[k - 1] == 32 { end = k }
+        rows.push((end, hang))
+        from = end
+        room = columns - hang
+    }
+    let layers: Vec<(Hue, str)> = []
+    for h in [Hue.Plain, .Word, .Text, .Number, .Note, .Added, .Removed] {
+        if !hues.contains(h) { continue }
+        let out = std.text.Builder.with_capacity(b.len + 8 * rows.len())
+        let ink = false
+        for r in 0..rows.len() {
+            if r > 0 { out.push_str("\n") }
+            for _ in 0..rows[r].1 { out.push_str(" ") }
+            let end = if r + 1 < rows.len() { rows[r + 1].0 } else { b.len }
+            let i = rows[r].0
+            while i < end {
+                let same = i
+                while same < end && (hues[same] == h) == (hues[i] == h) { same += 1 }
+                if hues[i] == h { out.push_str(line[i..same]); if !ink { ink = b[i..same].any({ c => c != 32 }) } } else { for _ in i..same { out.push_str(" ") } }
+                i = same
+            }
+        }
+        if ink { layers.push((h, out.finish())) }
+    }
+    if layers.is_empty() { layers.push((.Plain, " ")) }
+    Coat { rows: rows.len(), layers }
+}
+
+/// Letters of Asia and pictures are two wide.
+priv fn wrapped_wide(line: str, columns: u64) -> (str, u64) {
+    let out = std.text.Builder.with_capacity(line.len() + 8)
+    let at: u64 = 0
+    let rows: u64 = 1
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len {
+        let (n, bytes) = code_point(b, i)
+        let w: u64 = if n >= 0x1100 && !(n >= 0x2000 && n < 0x2C00) { 2 } else { 1 }
+        if at + w > columns { out.push_str("\n"); rows += 1; at = 0 }
+        out.push_str(line[i..i + bytes])
+        at += w
+        i += bytes
+    }
+    (out.finish(), rows)
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36 || c >= 128 }
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn hues_of(b: [u8], line: str, t: Tongue, mut inside: bool) -> Vec<Hue> {
+    let first = if b.len > 0 { b[0] } else { 32 }
+    let base: Hue = if t is .Patch { if first == 43 { .Added } else if first == 45 { .Removed } else if first == 64 { .Note } else { .Plain } } else { .Plain }
+    let out: Vec<Hue> = [base for _ in 0..b.len]
+    if t is .Quiet | .Patch { return out }
+    let i: u64 = 0
+    while i < b.len {
+        let from = i
+        let c = b[i]
+        let next = if i + 1 < b.len { b[i + 1] } else { 0 }
+        let before = if i > 0 { b[i - 1] } else { 32 }
+        let hue: Hue = .Plain
+        if inside || (t is .Slash && c == 47 && next == 42) {
+            i += if inside { 0 } else { 2 }
+            inside = true
+            while i < b.len && inside {
+                if b[i] == 42 && i + 1 < b.len && b[i + 1] == 47 { inside = false; i += 2 } else { i += 1 }
+            }
+            hue = .Note
+        } else if match t { .Slash => c == 47 && next == 47 && before != 58, .Dash => c == 45 && next == 45, _ => c == 35 && before == 32 } {
+            i = b.len
+            hue = .Note
+        } else if (c == 34 || c == 96 || (c == 39 && !is_letter(before) && !is_digit(before))) && string_end(b, i) is .Some(end) {
+            i = end
+            hue = .Text
+        } else if is_digit(c) {
+            while i < b.len && (is_digit(b[i]) || is_letter(b[i]) || (b[i] == 46 && i + 1 < b.len && is_digit(b[i + 1]))) { i += 1 }
+            hue = .Number
+        } else if is_letter(c) {
+            while i < b.len && (is_letter(b[i]) || is_digit(b[i])) { i += 1 }
+            // A field may be called like a keyword.
+            if before != 46 && is_keyword(line[from..i]) { hue = .Word }
+        } else { i += 1 }
+        if hue != .Plain { for k in from..i { out[k] = hue } }
+    }
+    out
+}
+
+/// Behind the closing quote. None when it is not on this line: then it may be an apostrophe, or go on below.
+priv fn string_end(b: [u8], from: u64) -> Option<u64> {
+    let i = from + 1
+    while i < b.len {
+        if b[i] == 92 { i += 2; continue }
+        if b[i] == b[from] { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+/// Of many languages at once.
+priv fn is_keyword(w: view str) -> bool {
+    match w {
+        "abstract" | "and" | "as" | "async" | "await" | "begin" | "break" | "case" | "catch" | "class" | "const" | "continue" | "def" | "default" | "defer" | "del" | "delete" | "do" | "elif" | "else" | "end"
+            | "enum" | "except" | "export" | "extends" | "extern" | "fail" | "fails" | "false" | "False" | "final" | "finally" | "fn" | "for" | "foreach" | "from" | "func" | "function" | "go" | "if" | "impl"
+            | "implements" | "import" | "in" | "include" | "interface" | "is" | "lambda" | "let" | "local" | "loop" | "match" | "mod" | "move" | "mut" | "namespace" | "needs" | "new" | "nil" | "None"
+            | "not" | "null" | "or" | "override" | "package" | "pass" | "priv" | "private" | "protected" | "pub" | "public" | "raise" | "readonly" | "ref" | "return" | "self" | "static" | "struct" | "super"
+            | "switch" | "then" | "this" | "throw" | "trait" | "true" | "True" | "try" | "type" | "typeof" | "undefined" | "union" | "unsafe" | "use" | "using" | "var" | "view" | "void" | "where" | "while"
+            | "with" | "yield" | "SELECT" | "FROM" | "WHERE" | "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "TABLE" | "JOIN" | "ORDER" | "GROUP" | "BY" | "AND" | "OR" | "NOT" | "NULL" => true
+        _ => false
+    }
+}
+
+/// Over what is there; `y` is the top of its first row.
+pub fn draw_coat(p: threet.tx.Panel, c: Coat, x: f32, y: f32) needs { threet.tx.Raw } {
+    for l in c.layers { let _ = p.text(x, y, 0.0, CODE, hue_ink(l.0), l.1) }
+}
+
+/// The height of one row.
+pub fn code_row() -> f32 needs { threet.tx.Raw } { threet.tx.measure(0.0, CODE, "0") }

@@ -1,0 +1,26 @@
+namespace threet.ui
+
+priv fn hues(line: str, name: str) -> str {
+    let c = coat(line, tongue_of(name), mut false, 60)
+    std.text.join([if h == .Note { "c" } else if h == .Text { "t" } else if h == .Word { "w" } else if h == .Number { "n" } else { "." } for (h, _) in c.layers], "")
+}
+
+test "rows of a diff carry the numbers of the file as it is now" {
+    let f = threet.model.DiffFile { path: "a.ts", lines: "@10 12\n same\n-gone\n+came\n@50 53\n far", cut: .Some(4) }
+    let r = diff_rows(f, 60)
+    std.test.assert_eq("lines", std.text.join(["${l.line}" for l in r], " "), "12 13 13 53 53 0")
+    std.test.assert_eq("stretches", std.text.join(["${l.stretch}" for l in r], " "), "0 0 0 1 1 1")
+    assert r[3].kind is .Gap && std.text.contains(r[5].text, "4 more lines")
+    // A long line takes more rows, and those below move down.
+    let long = diff_rows(threet.model.DiffFile { path: "a.ts", lines: "@1 1\n+${std.text.repeat("word ", 30)}\n b" }, 60)
+    assert long[0].rows == 3 && long[1].row == 3
+}
+
+test "every layer of colour has the whole line's places" {
+    let c = coat("const a = \"it's\" // 5", .Slash, mut false, 60)
+    for (_, text) in c.layers { assert !std.text.contains(text, "const a") }
+    std.test.assert_eq("comment", hues("  # why 5", "x.py"), "c")
+    std.test.assert_eq("code", hues("const a = 'x'; // 5", "x.ts"), ".wtc")
+    std.test.assert_eq("prose", hues("it's for 5", "notes.txt"), ".")
+    assert is_inside("a /* b", .Slash, false) && !is_inside("b */ c", .Slash, true) && !is_inside("/* b", .Hash, false)
+}

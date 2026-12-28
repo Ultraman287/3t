@@ -1,0 +1,108 @@
+/// Looking for a thread by voice. The words of a search go into `Find.query` and nowhere else: its utterance has the goal `.Find`,
+/// which no code that sends knows, and it never comes under review.
+namespace threet.model
+
+@derive(Copy, Eq)
+pub enum FoundIn { Title, User, Agent }
+
+/// A thread that was found.
+pub struct Hit {
+    thread: Key,
+    title: str,
+    project_name: str = "",
+    from: FoundIn = .Title,
+    /// Words of the message it was found in.
+    snippet: str = "",
+    at_ms: i64 = 0,
+}
+
+/// The search page. While it is open the grip searches, wherever one looks.
+pub struct Find {
+    /// The question under way, or the last one.
+    u: str = "",
+    /// Empty until something was said.
+    query: str = "",
+    hits: Vec<Hit> = [],
+    /// Something has answered, if only the headset itself.
+    answered: bool = false,
+    /// Machines still asked.
+    waiting: u64 = 0,
+    /// Machines whose messages were not searched.
+    missed: Vec<str> = [],
+}
+
+pub fn State.can_find(s: State) -> bool { s.features.contains("find") }
+
+/// The page is what the person is at: no thread stands in front of it.
+pub fn State.is_finding(s: State) -> bool { s.nav.find.is_some() && s.open.is_none() && s.sheet.is_none() }
+
+/// The grip there means a search: nothing else is being said.
+pub fn State.is_searching(s: State) -> bool { if s.live() is .Some(u) { u.goal is .Find } else { true } }
+
+/// The key in the list, or on the page itself: a new search.
+priv fn open_find(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    if s.live_index().is_some() || s.open.is_some() || !s.can_find() { out.push(.Haptic { pulse: .Refuse }); return }
+    close_sheet(mut s, now_ms)
+    s.nav.find = .Some(Find {})
+    s.centre_ms = now_ms
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+priv fn close_find(mut s: State, now_ms: i64) { s.nav.find = .None; s.centre_ms = now_ms }
+
+/// TALK on the search page.
+priv fn find_down(mut s: State, now_ms: i64, mut out: Vec<Effect>) {
+    if s.voice.clone() is .Missing { why } { refuse(mut s, .VoiceFailed { reason: why }, now_ms, mut out); return }
+    let id = new_utterance(mut s, .None, .Find, .Recording, now_ms)
+    s.notice = .None
+    out.push(.MicStart { utterance_id: id })
+    out.push(.Haptic { pulse: .Confirm })
+}
+
+/// The words are there: ask for them.
+priv fn look_for(mut s: State, words: str, now_ms: i64, mut out: Vec<Effect>) {
+    if s.nav.find.is_none() { return }
+    let u = "${s.session}.${s.next_utterance}"
+    s.next_utterance += 1
+    let query = sought(words)
+    s.nav.find = .Some(Find { u: u.clone(), query: query.clone() })
+    if s.core == .Ready { out.push(.Core { command: .Find { u, text: query } }) } else {
+        cut_off(mut s)
+        refuse(mut s, .Say { title: "Not searched", text: "The part that talks to T3 is not running." }, now_ms, mut out)
+    }
+}
+
+/// The core has started again: what it was asked is gone with it. What was found stays.
+priv fn cut_off(mut s: State) {
+    let .Some(f) = s.nav.find.clone() else { return }
+    if !f.query.is_empty() && (f.waiting > 0 || !f.answered) { s.nav.find = .Some(Find { answered: true, waiting: 0, missed: ["The rest"], ..f }) }
+}
+
+priv fn found(mut s: State, u: str, move hits: Vec<Hit>, waiting: u64, move missed: Vec<str>) {
+    let .Some(f) = s.nav.find.clone() else { return }
+    if f.u != u { return }
+    s.nav.find = .Some(Find { hits, waiting, missed, answered: true, ..f })
+}
+
+/// What is looked for in "Find the thread about the retry loop.": "retry loop". The whole of it, if nothing else is left.
+pub fn sought(said: str) -> str {
+    let whole = said.trim()
+    while !whole.is_empty() && among_ends(whole.byte(whole.len() - 1)) { whole = whole[0..whole.len() - 1].clone() }
+    let rest = whole.clone()
+    let again = true
+    while again {
+        again = false
+        let low = std.text.ascii_lower_str(rest.clone())
+        for lead in LEADS {
+            if low.starts_with("$lead ") { rest = rest[lead.len() + 1..rest.len()].trim(); again = true; break }
+        }
+    }
+    if rest.is_empty() { whole } else { rest }
+}
+priv fn among_ends(b: u8) -> bool { b == '.' || b == '?' || b == '!' || b == ',' }
+priv const LEADS: [str; 33] = [
+    "please", "can you", "could you", "search for", "look for", "looking for", "i am", "i'm", "find me", "find", "show me", "where is", "where was", "where did we",
+    "the thread about", "the thread on", "the thread with", "the thread where", "a thread about", "threads about", "the one about", "the one with", "the one where", "something about", "anything about", "everything about", "that thread about", "about",
+    // Every word has to be there, also a small one.
+    "the", "a", "an", "my", "our",
+]

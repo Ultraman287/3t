@@ -1,0 +1,55 @@
+{
+ "type": "mention",
+ "about": "File, skill and thread references travel as context records beside the text.",
+ "shell": [],
+ "thread": [],
+ "answers": [
+  {
+   "name": "mention.send",
+   "method": "orchestration.dispatchCommand",
+   "scope": [
+    "orchestration:operate"
+   ],
+   "payload": {
+    "type": "message.dispatch",
+    "commandId": "xr-mention.send",
+    "threadId": "thread-1",
+    "createdBy": "user",
+    "creationSource": "web",
+    "messageId": "message-mention.send",
+    "attachments": [],
+    "text": "Compare worker.ts with the thread I mean.",
+    "context": {
+     "version": 1,
+     "records": [
+      {
+       "version": 1,
+       "contextId": "context-1",
+       "label": "worker.ts",
+       "kind": "mention",
+       "path": "src/index/worker.ts"
+      },
+      {
+       "version": 1,
+       "contextId": "context-2",
+       "label": "Fix indexing stall",
+       "kind": "thread",
+       "environmentId": "environment-laptop",
+       "threadId": "thread-7",
+       "title": "Fix indexing stall"
+      }
+     ]
+    },
+    "deliveryIntent": "auto",
+    "dispatchMode": {
+     "type": "start_immediately"
+    }
+   },
+   "success": {
+    "sequence": 99
+   }
+  }
+ ],
+ "outcomes": {},
+ "refusals": []
+}

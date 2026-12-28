@@ -1,0 +1,102 @@
+{
+ "type": "mcp-sign-in",
+ "about": "An MCP server needs a sign-in. A notice, not a request: it never blocks and has no pending state.",
+ "shell": [],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 158,
+   "event": {
+    "id": "event-158",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-mcp-sign-in",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": "provider-thread-1",
+     "providerTurnId": "provider-turn-1",
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "completed",
+     "title": "Sign in to linear",
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": "2026-12-24T20:00:00.000Z",
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "system_notice",
+     "message": "Sign in to linear to finish setting it up.",
+     "mcpSignIn": {
+      "server": "linear",
+      "requested": true
+     }
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "mcp-sign-in.gateway-start",
+   "elsewhere": true,
+   "method": "mcpGateway.signIn.start",
+   "scope": [
+    "providers:manage"
+   ],
+   "payload": {
+    "server": "linear",
+    "projectId": "project-1"
+   },
+   "success": {
+    "authorizationUrl": "https://auth.example.com/authorize?state=x"
+   }
+  },
+  {
+   "name": "mcp-sign-in.gateway-complete",
+   "elsewhere": true,
+   "method": "mcpGateway.signIn.complete",
+   "scope": [
+    "providers:manage"
+   ],
+   "payload": {
+    "server": "linear",
+    "projectId": "project-1",
+    "callbackUrl": "http://localhost:1455/callback?code=NOT-A-CODE&state=x"
+   },
+   "success": {
+    "signedInAt": "2026-12-24T20:00:09.000Z"
+   }
+  },
+  {
+   "name": "mcp-sign-in.provider-start",
+   "elsewhere": true,
+   "method": "provider.mcpSignIn.start",
+   "scope": [
+    "providers:manage"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "providerThreadId": "provider-thread-1",
+    "server": "linear"
+   },
+   "success": {
+    "authorizationUrl": "https://auth.example.com/authorize?state=x",
+    "signedInAt": null
+   }
+  }
+ ],
+ "outcomes": {},
+ "refusals": [
+  {
+   "method": "provider.mcpSignIn.start",
+   "error": {
+    "_tag": "ProviderMcpSignInError",
+    "server": "linear",
+    "detail": "This thread is not running."
+   }
+  }
+ ]
+}

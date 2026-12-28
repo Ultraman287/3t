@@ -1,0 +1,274 @@
+{
+ "type": "link-environment",
+ "about": "An agent asks to link another machine. Linking needs a pairing code.",
+ "shell": [
+  {
+   "kind": "thread.patched",
+   "sequence": 144,
+   "location": "active",
+   "threadId": "thread-1",
+   "patch": {
+    "status": "waiting",
+    "pendingRuntimeRequest": {
+     "id": "item-link-environment",
+     "kind": "user_input",
+     "createdAt": "2026-12-24T20:00:00.000Z",
+     "blocking": true,
+     "userOnly": true
+    },
+    "updatedAt": "2026-12-24T20:00:00.000Z"
+   }
+  }
+ ],
+ "thread": [
+  {
+   "kind": "event",
+   "sequence": 145,
+   "event": {
+    "id": "event-145",
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "nodeId": "node-1",
+    "occurredAt": "2026-12-24T20:00:00.000Z",
+    "type": "turn-item.updated",
+    "payload": {
+     "id": "item-link-environment",
+     "threadId": "thread-1",
+     "runId": "run-1",
+     "nodeId": "node-1",
+     "providerThreadId": null,
+     "providerTurnId": null,
+     "nativeItemRef": null,
+     "parentItemId": null,
+     "ordinal": 7,
+     "status": "waiting",
+     "title": null,
+     "startedAt": "2026-12-24T20:00:00.000Z",
+     "completedAt": null,
+     "updatedAt": "2026-12-24T20:00:00.000Z",
+     "type": "link_request",
+     "reason": "The model weights are on the desktop.",
+     "hint": "desktop",
+     "requestedAccess": "approval-required",
+     "linkStatus": "pending"
+    }
+   }
+  }
+ ],
+ "answers": [
+  {
+   "name": "link-environment.decline",
+   "method": "peerLinks.answerRequest",
+   "scope": [
+    "access:write"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "turnItemId": "item-link-environment",
+    "answer": {
+     "type": "decline"
+    }
+   }
+  },
+  {
+   "name": "link-environment.use-existing",
+   "method": "peerLinks.answerRequest",
+   "scope": [
+    "access:write"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "turnItemId": "item-link-environment",
+    "answer": {
+     "type": "use-existing",
+     "environmentId": "environment-desktop"
+    }
+   }
+  },
+  {
+   "name": "link-environment.link-elsewhere",
+   "elsewhere": true,
+   "method": "peerLinks.answerRequest",
+   "scope": [
+    "access:write"
+   ],
+   "payload": {
+    "threadId": "thread-1",
+    "turnItemId": "item-link-environment",
+    "answer": {
+     "type": "link",
+     "environmentId": "environment-desktop",
+     "label": "Desktop",
+     "urls": [
+      "https://desktop.example.test"
+     ],
+     "access": "approval-required",
+     "pairingCode": "NOT-A-CODE"
+    }
+   }
+  }
+ ],
+ "outcomes": {
+  "linked": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 146,
+     "event": {
+      "id": "event-146",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-link-environment",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "completed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "link_request",
+       "reason": "The model weights are on the desktop.",
+       "hint": "desktop",
+       "requestedAccess": "approval-required",
+       "linkStatus": "linked",
+       "linkedEnvironmentId": "environment-desktop",
+       "linkedLabel": "Desktop",
+       "linkedAccess": "approval-required"
+      }
+     }
+    }
+   ]
+  },
+  "declined": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 147,
+     "event": {
+      "id": "event-147",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-link-environment",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "link_request",
+       "reason": "The model weights are on the desktop.",
+       "hint": "desktop",
+       "requestedAccess": "approval-required",
+       "linkStatus": "declined"
+      }
+     }
+    }
+   ]
+  },
+  "cancelled": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 148,
+     "event": {
+      "id": "event-148",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-link-environment",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "cancelled",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "link_request",
+       "reason": "The model weights are on the desktop.",
+       "hint": "desktop",
+       "requestedAccess": "approval-required",
+       "linkStatus": "cancelled"
+      }
+     }
+    }
+   ]
+  },
+  "failed": {
+   "thread": [
+    {
+     "kind": "event",
+     "sequence": 149,
+     "event": {
+      "id": "event-149",
+      "threadId": "thread-1",
+      "runId": "run-1",
+      "nodeId": "node-1",
+      "occurredAt": "2026-12-24T20:00:09.000Z",
+      "type": "turn-item.updated",
+      "payload": {
+       "id": "item-link-environment",
+       "threadId": "thread-1",
+       "runId": "run-1",
+       "nodeId": "node-1",
+       "providerThreadId": null,
+       "providerTurnId": null,
+       "nativeItemRef": null,
+       "parentItemId": null,
+       "ordinal": 7,
+       "status": "failed",
+       "title": null,
+       "startedAt": "2026-12-24T20:00:00.000Z",
+       "completedAt": "2026-12-24T20:00:09.000Z",
+       "updatedAt": "2026-12-24T20:00:09.000Z",
+       "type": "link_request",
+       "reason": "The model weights are on the desktop.",
+       "hint": "desktop",
+       "requestedAccess": "approval-required",
+       "linkStatus": "failed",
+       "failure": "The pairing code was refused."
+      }
+     }
+    }
+   ]
+  }
+ },
+ "refusals": [
+  {
+   "method": "peerLinks.answerRequest",
+   "error": {
+    "_tag": "PeerLinkRequestError",
+    "reason": "already_answered"
+   }
+  }
+ ]
+}

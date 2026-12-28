@@ -1,0 +1,77 @@
+/// Words of the trade that a general speech model often misses. The format is that of the person's own list
+/// (tools/voice/vocab.txt): a word, a tab, and misspellings that are never meant, separated by |.
+/// Nothing that is ordinary English belongs here: a wrong word is worse than a visible slip.
+namespace threet.speech
+
+pub const BASE: str = "T3	T three|tee three|T 3|T-3
+Celery
+Redis	reddis|ridis|redi's|ridi's|red ease|redus
+Docker
+Docker Compose
+Dockerfile	docker file
+Kubernetes	kubernetis
+Terraform
+GitHub	git hub
+GitHub Actions
+GitLab	git lab
+git push
+git rebase
+pnpm	pea npm|P NPM|SP npm|P npm
+Node.js	node JS|nodejs
+Next.js	next JS|nextjs|next.JS
+TypeScript	type script
+JavaScript	java script
+Vite
+Vitest	vi test|vee test
+ESLint	E S lint|ES lint
+Tailwind	tail wind
+Vercel	versel
+Cloudflare	cloud flare
+Supabase	super base|supa base
+OAuth	oh auth|O auth
+JWT
+GraphQL	graph QL|graph Q L
+gRPC	G RPC|GRPC
+WebSocket	web socket
+webhook	web hook
+endpoint	end point
+middleware
+Zod
+Prisma
+pytest	pie test|pi test|py test|pie-test
+Playwright
+LangChain	lang chain|lane chain|lang-chain|line chain
+LangGraph	lang graph
+OpenAI	open AI
+Anthropic
+Claude Code	cloud code|clod code
+Codex
+FastAPI	fast API|fast A P I|fast-API
+Django	jango
+PyTorch	pie torch|pi torch|py torch
+TensorFlow	tensor flow
+NumPy	num pie|num pi
+Pydantic	pie dantic|pi dantic
+SQLAlchemy	SQL alchemy|sequel alchemy
+SQLite	SQL light|SQ light|sequel light
+Postgres	post gres|post-gres|postgress|postgre S
+Neo4j	neo four J|neo 4 J|neo 4J|neo for J|neo4 J
+Tokio
+Vulkan	vulcan
+OpenXR	open X R|open XR|openx R
+Wayland	way land
+PipeWire	pipe wire|pipe-wire
+Tailscale	tail scale|tale scale
+systemd	system D
+tmux	tea mux|T mux
+Neovim	neo vim
+VS Code	VS code|V S code
+worktree	work tree
+monorepo	mono repo
+localhost	local host
+stdout	standard out
+stderr
+regex	reg X|rej X
+YAML
+TOML
+"

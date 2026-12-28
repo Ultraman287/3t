@@ -1,0 +1,163 @@
+/// Pictures of the interface without the app: replays a protocol session into the model and shows what `Ui` makes of it.
+/// Linked with shim/sim.c, which takes the pictures. See run.sh.
+///
+///   gallery SESSION.jsonl [--lines N] [--page N] [--scroll PX] [--restart] [--many THREADS] [--notice] [--closed] [--act] [--page-is WHAT] [--find]
+///           [--said WORDS]   words with _ for spaces, for the thread whose page is open or for the search page
+/// `--act` lets the presses do what they do when the app may write; nothing is sent.
+/// `--page-is` opens the session's page, with a browser in that state: see `page_is`. There is no browser here.
+///
+/// Lines of the interface itself count too: `open` opens the thread, `agents` its agents, `pair` starts a pairing. Gaze and SELECT, BACK and
+/// CANCEL come from the trace and go through `Ui.regions` and `Ui.press`, as in the app.
+namespace threet
+
+/// Twelve minutes after the moment all sessions are written for.
+priv const NOW_MS: i64 = 1_798_143_120_000
+
+@derive(std.Json)
+priv struct Own { t: str = "", env: str = "", thread: str = "", u: str = "", on: bool = false, item: str = "" }
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn replay(mut s: threet.model.State, text: str, upto: u64) needs { std.sys.Stdio } {
+    let out: Vec<threet.model.Effect> = []
+    let n: u64 = 0
+    let lists = threet.net.Joiner.new()
+    s.step(.Net { event: .Link { link: .Ready, detail: "" } }, 1000, mut out)
+    for line in std.text.split(text, "\n") {
+        if line.is_empty() || n == upto { continue }
+        n += 1
+        let own = try { std.json.decode<Own>(line)? } catch { _ => { say("line $n is not JSON"); continue } }
+        if own.t == "open" { s.step(.Go { thread: threet.model.Key { env: own.env, id: own.thread }, mark: .None }, 1000, mut out); continue }
+        if own.t == "agents" { s.step(.Turn { face: if own.on { .Agents } else { .Text } }, 1000, mut out); continue }
+        if own.t == "close" { while s.open.is_some() { s.step(.Back, 1000, mut out) }; continue }
+        if own.t == "pair" {
+            s.step(.Pair { url: "https://t3.example/pair#token=EXAMPLE" }, 1000, mut out)
+            // The session has its own names for actions.
+            if s.pairing.clone() is .Some(p) { s.pairing = .Some(threet.model.PairingState { u: own.u, ..p }) }
+            continue
+        }
+        if own.t == "diff" { s.step(.OpenDiff { item: own.item }, 1000, mut out); continue }
+        if own.t == "pull" { s.step(if s.nav.face == .Pull { .Next } else { .OpenPull }, 1000, mut out); continue }
+        // The rest of what the interface says changes nothing here.
+        if ["hello", "do", "detail", "fetch", "watch", "older", "pair_cancel", "forget", "retry", "wake", "tailnet_set", "query", "find", "ping"].any({ t => t == own.t }) { continue }
+        let m = try { threet.net.parse_line(line)? } catch { threet.net.BadLine { t } => { say("line $n ($t) is damaged"); continue } }
+        if lists.add(move m) is .Some(whole) { s.step(.Net { event: .Said { message: whole } }, 1000, mut out) }
+    }
+    // Lets the cards appear when a machine never answered.
+    s.step(.Tick, 60_000, mut out)
+}
+
+/// More threads on the first machine, in groups of nine and by themselves, all in different states.
+priv fn add_many(mut s: threet.model.State, n: u64) {
+    if s.envs.is_empty() { return }
+    let items: Vec<threet.model.ThreadRow> = []
+    for i in 0..n {
+        let group = if i % 3 == 0 { "" } else { "many-${i / 27}" }
+        let status: threet.model.ThreadStatus = if i % 41 == 40 { .Approval } else if i % 7 == 3 { .Working } else { .Ready }
+        items.push(threet.model.ThreadRow {
+            id: "many-$i", rev: 1, title: "Thread number $i about something", project: "p", project_name: "Search", status, unread: i % 5 == 0,
+            section: if i % 29 == 0 { .Pinned } else if i % 7 == 3 { .Working } else if i > 150 { .Settled } else { .Active },
+            group: group.clone(), group_name: if group.is_empty() { "" } else { "Batch ${i / 27}" }, order: "${10_000 + i / 27 * 100 + (if group.is_empty() { 50 } else { 0 }) + i % 27}",
+            preview: "Nothing more to do here, the last run was green.", updated_ms: NOW_MS - 1_000_000 - i.to_i64() * 60_000,
+        })
+    }
+    let out: Vec<threet.model.Effect> = []
+    let env = s.envs[0].id.clone()
+    s.step(.Net { event: .Said { message: .Rows { env, sync: .Live, first: true, last: true, items } } }, 60_000, mut out)
+    s.step(.Arrange, 60_000, mut out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { threet.tx.Raw } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+        let s = threet.model.State.new("gallery", [])
+        if args.any({ a => a == "--act" }) { s.reach = .All }
+        let file = args.get(0) ?? ""
+        let text = try { std.sys.Fs.read_text(file)? } catch { _ => { say("cannot read $file"); return 1 } }
+        replay(mut s, text, option(args, "--lines") ?? 100_000)
+        if option(args, "--many") is .Some(n) { add_many(mut s, n) }
+        s.page = option(args, "--page") ?? 0
+        if args.any({ a => a == "--closed" }) { let out: Vec<threet.model.Effect> = []; while s.open.is_some() { s.step(.Back, 60_000, mut out) } }
+        if args.any({ a => a == "--notice" }) { let out: Vec<threet.model.Effect> = []; s.step(.Refused { title: "This one only reads", text: "Write to Fix the index." }, 61_000, mut out) }
+        // The session has its own names for questions.
+        if args.any({ a => a == "--find" }) { let out: Vec<threet.model.Effect> = []; s.step(.Search, 60_000, mut out) }
+        if args.find_index({ a => a == "--said" }) is .Some(i) { said(mut s, std.text.replace_ascii_byte(args.get(i + 1) ?? "", 95, 32), text) }
+        s.rev += 1
+        if args.any({ a => a == "--restart" }) { s.core = .Restarting }
+        let scroll = (option(args, "--scroll") ?? 0).to_f32()
+        try {
+            threet.tx.init("gallery")?
+            let u = threet.ui.Ui.new()?
+            if args.find_index({ a => a == "--page-is" }) is .Some(i) { page_is(mut u, s, args.get(i + 1) ?? "") }
+            run(mut u, mut s, scroll)
+        } catch { threet.tx.Error { message, .. } => { say(message); return 1 } }
+        let t = threet.tx.stats()
+        say("app cpu ms p50 ${t.app_cpu_ms_p50} p99 ${t.app_cpu_ms_p99}, raster ms p99 ${t.raster_ms_p99}, ${t.layers} layers, ${t.missed} missed")
+        threet.tx.shutdown()
+    } }
+    0
+}
+
+priv fn said(mut s: threet.model.State, words: str, text: str) {
+    let out: Vec<threet.model.Effect> = []
+    s.step(.TalkDown { aim: .Reader }, 60_100, mut out)
+    s.step(.TalkUp, 60_900, mut out)
+    let .Some(u) = s.live() else { return }
+    s.step(.Heard { utterance_id: u.id.clone(), text: words.clone() }, 61_000, mut out)
+    let .Some(f) = s.nav.find.clone() else { return }
+    // The answers of the session are for this question.
+    for line in std.text.split(text, "\n") {
+        if !std.text.contains(line, "\"t\":\"found\"") { continue }
+        let m = try { threet.net.parse_line(std.text.replace(line, "find-1", f.u))? } catch { _ => { continue } }
+        s.step(.Net { event: .Said { message: m } }, 61_100, mut out)
+    }
+}
+
+priv fn option(args: [str], name: str) -> Option<u64> {
+    for i in 0..args.len { if args[i] == name && i + 1 < args.len { return .Some(std.text.parse_u64(args[i + 1]) ?? 0) } }
+    .None
+}
+
+priv fn page_is(mut u: threet.ui.Ui, s: threet.model.State, what: str) {
+    let .Some(thread) = s.open.clone() else { return }
+    u.viewer = .Some(threet.ui.Viewer { thread, ref: "render/1", what: .Page, title: "Latency by day" })
+    u.of_page = match what {
+        "missing" => threet.ui.PageState { browser: .Missing { total_mb: 130 } }
+        "arriving" => threet.ui.PageState { browser: .Installing { percent: 40, done_mb: 52, total_mb: 130 } }
+        "stopped" => threet.ui.PageState { browser: .Failed }
+        "broken" => threet.ui.PageState { state: .Failed, trouble: "it needs more memory than a page may have" }
+        "link" => threet.ui.PageState { state: .Shown, link: "https://t3.example.com.login@evil.example:8443/a/very/long/path/that/goes/on?and=on&token=${std.text.repeat("abcdef0123456789", 24)}" }
+        _ => threet.ui.PageState { state: .Loading }
+    }
+}
+
+priv fn run(mut u: threet.ui.Ui, mut s: threet.model.State, scroll: f32) needs { threet.tx.Raw } {
+    let i = threet.tx.Input.empty()
+    let first: i64 = 0
+    loop {
+        if threet.tx.poll(mut i) is .Exit { break }
+        if first == 0 { first = i.now_ns }
+        let now = NOW_MS + (i.now_ns - first) / 1_000_000
+        let (az, el) = threet.ui.ray_angles(i.gaze)
+        let p = threet.targeting.pick(u.regions(s), threet.targeting.Deg { x: az, y: el }, -1, 0.0)
+        let slot = if p.d <= 3.5 { p.slot } else { -1 }
+        let at = 61_000 + (i.now_ns - first) / 1_000_000
+        let events: Vec<threet.model.Event> = []
+        let point: Option<(f32, f32)> = if slot == threet.targeting.READER_SLOT && (s.nav.face == .Text || s.nav.face == .Diff) && s.sheet.is_none() && s.live().is_none() { let c = threet.ui.centre_point(az, el); if c.1 < threet.ui.READER_PX_H { .Some(c) } else { .None } } else { .None }
+        let taken = if point is .Some(c) { i.was_pressed(threet.tx.SELECT) && u.press_at(s, c, mut events) != .No } else { false }
+        if i.was_pressed(threet.tx.SELECT) && !taken { if !u.press(s, slot, now, mut events) { events.push(.Select { aim: if slot >= 0 && slot < 6 { .Slot { index: slot.to_u64() } } else if slot == threet.targeting.READER_SLOT { .Reader } else if threet.ui.aim_at(slot) is .Some(on_sheet) { on_sheet } else { .Nothing } }) } }
+        if i.was_pressed(threet.tx.BACK) { if !u.back(s) { events.push(.Back) } }
+        if i.was_pressed(threet.tx.TALK) { events.push(.TalkDown { aim: if slot >= 0 && slot < 6 { .Slot { index: slot.to_u64() } } else { .Reader } }) }
+        if i.was_pressed(threet.tx.NEXT) { events.push(.Next) }
+        if !u.push(s, i.scroll, 0.014, now) && i.scroll != 0.0 { events.push(.Scroll { by: i.scroll * 22.0 }) }
+        if i.was_pressed(threet.tx.CANCEL) { let _ = u.leave(s) }
+        let out: Vec<threet.model.Effect> = []
+        for e in move events { s.step(move e, at, mut out) }
+        u.show(s, threet.ui.Look { highlight: slot, point: .Some((az, el)), at: point }, now)
+        if u.take_extent() is .Some(max) { let was = s.scroll_max; s.step(.ReaderExtent { max }, at, mut out); if was == 0.0 && scroll > 0.0 { s.scroll = std.num.min(scroll, max) } }
+        if u.take_review() is .Some(r) { s.step(.ReviewSeen { max: r.0, from: r.1, to: r.2 }, at, mut out) }
+        if u.take_landing() is .Some(l) { s.step(.Landed { scroll: l.0, found: l.1 }, at, mut out) }
+        let _ = threet.tx.submit()
+    }
+}

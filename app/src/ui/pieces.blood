@@ -1,0 +1,214 @@
+/// The blocks the reader makes itself: request parts, to-do steps and frames that wait for a picture.
+/// They are measured and drawn like Markdown blocks, so everything in the reader scrolls and clips alike.
+namespace threet.ui
+
+pub fn tone_ink(t: Tone) -> u32 {
+    match t { .Ink => INK, .Soft => SOFT, .Faint => FAINT, .Accent => ACCENT, .Good => GOOD, .Bad => BAD }
+}
+
+priv const LEAD: threet.tx.Type = threet.tx.Type { size: 29.0, weight: 650, font: .Sans, align: .Left, lines: 0 }
+priv const LABEL_TYPE: threet.tx.Type = threet.tx.Type { size: 21.0, weight: 650, font: .Sans, align: .Left, lines: 0 }
+priv const QUIET: threet.tx.Type = threet.tx.Type { size: 22.0, weight: 400, font: .Sans, align: .Left, lines: 0 }
+priv const CHOICE: threet.tx.Type = threet.tx.Type { size: 24.0, weight: 600, font: .Sans, align: .Left, lines: 0 }
+priv const PAD_IN: f32 = 20.0
+priv const ROW_TEXT: threet.tx.Type = threet.tx.Type { size: 24.0, weight: 600, font: .Sans, align: .Left, lines: 2 }
+priv const KEYS_H: f32 = 84.0
+/// Between the parts of a key's name, and between the names of several.
+pub const PART: str = "\u{1E}"
+pub const NEXT: str = "\u{1F}"
+
+priv fn piece_type(k: BlockKind) -> threet.tx.Type {
+    match k {
+        .Lead => LEAD
+        .Label => LABEL_TYPE
+        .Choice | .Elsewhere => CHOICE
+        .Step { .. } => threet.tx.Type { size: BODY }
+        _ => QUIET
+    }
+}
+
+/// Height of the small text under a choice or a reason, with its gap.
+priv fn under(b: Block, w: f32) -> f32 needs { threet.tx.Raw } {
+    if b.mark.is_empty() { 0.0 } else { 4.0 + threet.tx.measure(w, QUIET, b.mark) }
+}
+
+pub fn measure_piece(b: Block, w: f32) -> f32 needs { threet.tx.Raw } {
+    let style = piece_type(b.kind)
+    match b.kind {
+        .Step { .. } => threet.tx.measure(w - 42.0, style, b.text)
+        .Choice => threet.tx.measure(w - 2.0 * PAD_IN, style, b.text) + under(b, w - 2.0 * PAD_IN) + 26.0
+        .Elsewhere => threet.tx.measure(w - 58.0, style, b.text) + under(b, w - 58.0)
+        .Frame => b.depth.to_f32()
+        .Keys { row } => if row { 46.0 + threet.tx.measure(w - 100.0, ROW_TEXT, b.text) } else { KEYS_H }
+        _ => threet.tx.measure(w, style, b.text)
+    }
+}
+
+pub fn draw_piece(p: threet.tx.Panel, b: Block, x: f32, y: f32, w: f32) needs { threet.tx.Raw } {
+    let style = piece_type(b.kind)
+    let ink = tone_ink(b.tone)
+    match b.kind {
+        .Step { tick } => {
+            draw_tick(p, x + 13.0, y + 16.0, tick)
+            let _ = p.text(x + 42.0, y, w - 42.0, style, match tick { .Active => INK, .Failed => BAD, _ => SOFT }, b.text)
+        }
+        .Choice => {
+            // An outline without a fill: it shows what is offered, and does not look like something to press.
+            p.stroke(x, y, w, b.height, 12.0, 2.0, HAIRLINE)
+            let h = p.text(x + PAD_IN, y + 12.0, w - 2.0 * PAD_IN, style, ink, b.text)
+            if !b.mark.is_empty() { let _ = p.text(x + PAD_IN, y + 16.0 + h, w - 2.0 * PAD_IN, QUIET, if b.tone is .Bad { BAD } else { SOFT }, b.mark) }
+        }
+        .Elsewhere => {
+            draw_device(p, x + 4.0, y + 2.0, ink)
+            let h = p.text(x + 58.0, y, w - 58.0, style, INK, b.text)
+            if !b.mark.is_empty() { let _ = p.text(x + 58.0, y + 4.0 + h, w - 58.0, QUIET, SOFT, b.mark) }
+        }
+        // The reader draws these itself, with their pictures: draw_frame.
+        .Frame => {}
+        .Keys { .. } => { let _ = draw_keys(p, b, x, y, w, "") }
+        _ => { let _ = p.text(x, y, w, style, ink, b.text) }
+    }
+}
+
+/// A page's card, or a picture with a line under it. `lit`: a press here opens it.
+pub fn draw_frame(p: threet.tx.Panel, b: Block, x: f32, y: f32, w: f32, shot: Option<Drawn>, lit: bool) needs { threet.tx.Raw } {
+    if b.card is .Some((_, .Changes)) { draw_changes(p, b, x, y, w, lit); return }
+    let is_page = if b.card is .Some(c) { c.1 is .Page | .Site } else { false }
+    p.rect(x, y, w, b.height, 14.0, if is_page { RAISED } else { INSET })
+    if is_page {
+        // A window with its bar.
+        p.stroke(x + 26.0, y + 30.0, 64.0, 54.0, 8.0, 3.0, SOFT)
+        p.rect(x + 26.0, y + 44.0, 64.0, 3.0, 0.0, SOFT)
+        let _ = p.text(x + 116.0, y + 24.0, w - 150.0, threet.tx.Type { size: BODY, weight: 600, lines: 1 }, INK, b.text)
+        let _ = p.text(x + 116.0, y + 62.0, w - 150.0, threet.tx.Type { size: 21.0, lines: 1 }, SOFT, b.mark)
+    } else {
+        let tall = b.height - CAPTION_H
+        let state: threet.tx.Loaded = if shot is .Some(s) { s.state } else { .NotYet }
+        if state is .Ready { w: iw, h: ih } {
+            if shot is .Some(s) { p.image(s.image, x + (w - iw) / 2.0, y + std.num.max((tall - ih) / 2.0, 0.0f32)) }
+        } else if state is .Failed {
+            let _ = p.text(x + 30.0, y + tall / 2.0 - 14.0, w - 60.0, threet.tx.Type { size: 21.0, align: .Center, lines: 1 }, FAINT, "It cannot be shown here. Look at it in T3.")
+        }
+        let _ = p.text(x + 24.0, y + tall + 10.0, w * 0.5, threet.tx.Type { size: 21.0, weight: 600, lines: 1 }, SOFT, b.text)
+        let _ = p.text(x + 24.0 + w * 0.5, y + tall + 10.0, w * 0.5 - 48.0, threet.tx.Type { size: 21.0, align: .Right, lines: 1 }, if b.tone is .Bad { BAD } else { FAINT }, b.mark)
+    }
+    p.stroke(x, y, w, b.height, 14.0, if lit { 5.0 } else { 2.0 }, if lit { INK } else { HAIRLINE })
+}
+
+/// "6 files changed", with the lines added and removed. `mark` holds the two numbers.
+priv fn draw_changes(p: threet.tx.Panel, b: Block, x: f32, y: f32, w: f32, lit: bool) needs { threet.tx.Raw } {
+    p.rect(x, y, w, b.height, 14.0, RAISED)
+    // A sheet with a line that came and one that went.
+    p.stroke(x + 30.0, y + 22.0, 48.0, 60.0, 7.0, 3.0, SOFT)
+    p.rect(x + 41.0, y + 40.0, 26.0, 4.0, 1.0, GOOD)
+    p.rect(x + 41.0, y + 58.0, 18.0, 4.0, 1.0, BAD)
+    let _ = p.text(x + 104.0, y + 20.0, w - 340.0, threet.tx.Type { size: BODY, weight: 600, lines: 1 }, INK, b.text)
+    let _ = p.text(x + 104.0, y + 56.0, w - 340.0, threet.tx.Type { size: 21.0, lines: 1 }, SOFT, "Look through them")
+    let n = [try { std.num.parse_u64(t)? } catch { _ => 0 } for t in std.text.split(b.mark, " ")]
+    if n.len() == 2 { draw_counts(p, x + w - 28.0, y + 38.0, n[0], n[1]) }
+    p.stroke(x, y, w, b.height, 14.0, if lit { 5.0 } else { 2.0 }, if lit { INK } else { HAIRLINE })
+}
+
+/// Something to press in the text: keys side by side, or one row that leads somewhere. Their names come back with their boxes.
+/// `lit`: the one that is looked at.
+pub fn draw_keys(p: threet.tx.Panel, b: Block, x: f32, y: f32, w: f32, lit: str) -> Vec<(str, Spot)> needs { threet.tx.Raw } {
+    let out: Vec<(str, Spot)> = []
+    let .Keys { row } = b.kind else { return out }
+    if row {
+        let is_lit = b.keys == lit
+        p.rect(x, y, w, b.height, 14.0, RAISED)
+        p.stroke(x, y, w, b.height, 14.0, if is_lit { 5.0 } else { 2.0 }, if is_lit { INK } else { HAIRLINE })
+        let _ = p.text(x + 24.0, y + 10.0, w - 100.0, threet.tx.Type { size: SMALL, weight: 500, lines: 1 }, SOFT, b.mark)
+        let _ = p.text(x + 24.0, y + 35.0, w - 100.0, ROW_TEXT, INK, b.text)
+        let _ = p.text(x + w - 60.0, y + b.height / 2.0 - 24.0, 40.0, threet.tx.Type { size: 34.0, weight: 600, align: .Center, lines: 1 }, SOFT, "\u{203A}")
+        out.push((b.keys.clone(), Spot { x, y, w, h: b.height }))
+        return out
+    }
+    let labels = std.text.split(b.text, NEXT)
+    let names = std.text.split(b.keys, NEXT)
+    let n = labels.len().to_i64().to_f32()
+    let each = (w - 14.0 * (n - 1.0)) / n
+    for i in 0..labels.len() {
+        let at = x + i.to_i64().to_f32() * (each + 14.0)
+        let is_lit = names[i] == lit
+        p.rect(at, y, each, b.height, 18.0, SURFACE)
+        p.stroke(at, y, each, b.height, 18.0, if is_lit { 5.0 } else { 2.0 }, if is_lit { INK } else { FAINT })
+        let _ = p.text(at + 12.0, y + b.height / 2.0 - 17.0, each - 24.0, threet.tx.Type { size: 25.0, weight: 600, align: .Center, lines: 1 }, INK, labels[i])
+        out.push((names[i].clone(), Spot { x: at, y, w: each, h: b.height }))
+    }
+    out
+}
+
+priv fn draw_tick(p: threet.tx.Panel, cx: f32, cy: f32, t: Tick) needs { threet.tx.Raw } {
+    match t {
+        .Done => draw_check(p, cx, cy, FAINT)
+        .Active => {
+            p.stroke(cx - 11.0, cy - 11.0, 22.0, 22.0, 11.0, 2.5, INK)
+            p.circle(cx, cy, 5.0, INK)
+        }
+        .Failed => draw_mark(p, cx, cy, .Failed, true)
+        .Open => p.stroke(cx - 10.0, cy - 10.0, 20.0, 20.0, 10.0, 2.5, FAINT)
+        .Dropped => p.rect(cx - 9.0, cy - 1.5, 18.0, 3.0, 1.0, FAINT)
+    }
+}
+
+/// A phone beside a screen: somewhere else.
+priv fn draw_device(p: threet.tx.Panel, x: f32, y: f32, rgba: u32) needs { threet.tx.Raw } {
+    p.stroke(x, y, 30.0, 22.0, 4.0, 2.5, rgba)
+    p.rect(x + 8.0, y + 25.0, 14.0, 3.0, 1.0, rgba)
+    p.rect(x + 25.0, y + 8.0, 15.0, 24.0, 4.0, RAISED)
+    p.stroke(x + 26.0, y + 9.0, 13.0, 21.0, 3.0, 2.5, rgba)
+}
+
+/// Every character that would not be seen, by name: whoever reads a command must see all of it.
+pub fn show_hidden(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(s.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let (cp, n) = code_point(b, i)
+        if is_hidden(cp) {
+            out.push_str(s[from..i])
+            out.push_str("\u{27E8}U+${hex(cp)}\u{27E9}")
+            from = i + n
+        }
+        i += n
+    }
+    out.push_str(s[from..])
+    out.finish()
+}
+
+/// `str` is valid UTF-8, so the length follows from the first byte.
+priv fn code_point(b: [u8], i: u64) -> (u32, u64) {
+    let a = b[i].to_u32()
+    if a < 0x80 { return (a, 1) }
+    let c = b[i + 1].to_u32() & 63
+    if a < 0xE0 { return ((a & 31) << 6 | c, 2) }
+    let d = b[i + 2].to_u32() & 63
+    if a < 0xF0 { return ((a & 15) << 12 | c << 6 | d, 3) }
+    ((a & 7) << 18 | c << 12 | d << 6 | (b[i + 3].to_u32() & 63), 4)
+}
+
+/// Controls, spaces that pass for a plain one, zero-width marks, direction changes, variation selectors and tags.
+priv fn is_hidden(c: u32) -> bool {
+    if c < 0x80 { return (c < 32 && c != 10) || c == 127 }
+    c < 0xA1 || c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5
+        || (c >= 0x180B && c <= 0x180F) || (c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F)
+        || c == 0x2800 || c == 0x3000 || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || c == 0xFFA0
+        || (c >= 0xFFF0 && c <= 0xFFFC) || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+priv fn hex(c: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let shift: u32 = 20
+    loop {
+        let d = ((c >> shift) & 15).to_u64()
+        // At least four digits, as Unicode writes them.
+        if d != 0 || !out.is_empty() || shift < 16 { out.push(digits[d..d + 1]) }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}

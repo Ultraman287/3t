@@ -1,0 +1,132 @@
+/// Three keys under the centre: back or a search, a new thread or the agents of the open one, and what needs the person next. They never move.
+/// `foot_for` decides from the state alone; a key without an act is not there.
+namespace threet.ui
+
+pub enum FootAct { Nothing, Back, New, Search, Agents,
+    /// All that the thread changed.
+    Changes,
+    /// The next file or pull request.
+    Next,
+    /// What can be done with the open thread.
+    More, Undo,
+    Need { thread: threet.model.Key },
+    // While a page or picture is on show: page_keys.blood.
+    Zoom, Attach, Enter, DeleteWord,
+}
+
+pub struct FootKey {
+    act: FootAct = .Nothing,
+    title: str = "",
+    note: str = "",
+    /// It is about something that waits for the person.
+    yours: bool = false,
+}
+
+pub struct Foot { left: FootKey = FootKey {}, middle: FootKey = FootKey {}, right: FootKey = FootKey {} }
+
+pub fn Foot.key_at(f: Foot, i: u64) -> view FootKey { if i == 0 { f.left } else if i == 1 { f.middle } else { f.right } }
+pub fn Foot.is_empty(f: Foot) -> bool { (f.left.act is .Nothing) && (f.middle.act is .Nothing) && (f.right.act is .Nothing) }
+
+pub fn foot_for(s: threet.model.State) -> Foot {
+    let f = Foot {}
+    if s.open.is_some() {
+        if s.nav.face == .Agents {
+            f.left = FootKey { act: .Back, title: "Back", note: "to the text" }
+        } else if s.is_review() {
+            f.left = FootKey { act: .Back, title: "Back", note: if s.nav.face == .Diff && s.review.files.len() > 1 { "to the files" } else { "to the text" } }
+            f.middle = review_key(s)
+        } else {
+            f.left = FootKey { act: .Back, title: "Back", note: if s.nav.find.is_some() && s.step_before().is_none() { "to what was found" } else { back_to(s) } }
+            // What is left out here is on the page of the thread, which the model at the top opens too.
+            if s.has_agents_page() { f.middle = agents_key(s) }
+            else if !s.deeds(s.open ?? threet.model.Key { env: "", id: "" }).is_empty() { f.middle = FootKey { act: .More, title: "This thread", note: if s.has_changes() { "changes, ask aside, settle" } else { "ask aside, later, settle" } } }
+            else if s.has_changes() { f.middle = ALL_CHANGES }
+            if s.can_undo() { f.middle = undo_key(s) }
+        }
+    } else if s.nav.find is .Some(q) {
+        f.left = FootKey { act: .Back, title: "Back", note: if s.nav.group is .Some(g) { "to ${group_title(s, g)}" } else { "to all threads" } }
+        if !q.query.is_empty() { f.middle = FootKey { act: .Search, title: "New search", note: "or hold the grip and say it" } }
+    } else {
+        if s.nav.group.is_none() && s.can_find() { f.left = FootKey { act: .Search, title: "Search", note: "say what you look for" } }
+        if s.nav.group.is_some() { f.left = FootKey { act: .Back, title: "Back", note: "to all threads" } }
+        if s.can_undo() { f.left = undo_key(s) }
+        if s.can_start() { f.middle = FootKey { act: .New, title: "New thread", note: if s.nav.group is .Some(g) { "in ${group_title(s, g)}" } else { "" } } }
+    }
+    if s.next_need() is .Some(n) {
+        let more = if n.more > 0 { "  +${n.more}" } else { "" }
+        f.right = FootKey { act: .Need { thread: n.thread.clone() }, title: "${status_word(n.status, false, "")}$more", note: one_line(n.place), yours: true }
+    }
+    f
+}
+
+priv fn back_to(s: threet.model.State) -> str {
+    if s.step_before() is .Some(i) { let t = s.nav.trail[i].title.clone(); return if t.is_empty() { "to the thread before" } else { "to ${one_line(t)}" } }
+    if s.nav.group is .Some(g) { return "to ${group_title(s, g)}" }
+    "to all threads"
+}
+
+priv fn undo_key(s: threet.model.State) -> FootKey {
+    let .Some(u) = s.undo else { return FootKey {} }
+    FootKey { act: .Undo, title: "Undo", note: "${if u.later { "Put aside" } else { "Settled" }}: ${one_line(u.title)}" }
+}
+
+pub fn group_title(s: threet.model.State, id: str) -> str { if s.group_name(id) is .Some(n) { one_line(n) } else { "the group" } }
+
+priv const ALL_CHANGES: FootKey = FootKey { act: .Changes, title: "All changes", note: "of this thread" }
+
+/// The next one if there is one, else from a turn's changes to those of the whole thread.
+priv fn review_key(s: threet.model.State) -> FootKey {
+    let r: view threet.model.Review = s.review
+    if s.nav.face == .Pull {
+        let all = s.pulls()
+        return if r.at + 1 < all.len() { FootKey { act: .Next, title: "Next", note: "#${all[r.at + 1].number}" } } else { FootKey {} }
+    }
+    if s.nav.face == .Diff { if r.files.get_view(r.at + 1) is .Some(f) { let (name, _) = split_path(f.path); return FootKey { act: .Next, title: "Next file", note: name } } }
+    if r.item.is_empty() { FootKey {} } else { ALL_CHANGES }
+}
+
+priv fn agents_key(s: threet.model.State) -> FootKey {
+    let .Some(l) = s.nav.tree.lineage else { return FootKey { act: .Agents, title: "Agents" } }
+    let all = l.live + l.over
+    if all == 0 {
+        let from = if !l.up.is_empty() { l.up[l.up.len() - 1].title.clone() } else if l.from is .Some(a) { a.title.clone() } else { "" }
+        return FootKey { act: .Agents, title: "Comes from", note: one_line(from) }
+    }
+    // More may have finished than the core has counted yet.
+    let more = if l.complete { "" } else { "+" }
+    if l.needs_you > 0 { return FootKey { act: .Agents, title: "Agents  ${l.live}/$all$more", note: if l.needs_you == 1 { "1 needs you" } else { "${l.needs_you} need you" }, yours: true } }
+    FootKey { act: .Agents, title: "Agents  ${l.live}/$all$more", note: if l.live > 0 { "at work" } else { "all finished" } }
+}
+
+pub fn Foot.hash(f: Foot) -> u64 {
+    let k: u64 = 60
+    for i in 0..3 {
+        let x = f.key_at(i)
+        k = mixed(k, x.title, "${x.note} ${x.act is .Nothing} ${x.yours}")
+    }
+    k
+}
+
+pub const FOOT_PX_H: f32 = 150.0
+priv const KEY_PX: f32 = 330.0
+priv const KEY_STEP: f32 = 345.0
+
+/// The key at a place across the panel. The gaps belong to the nearer one.
+pub fn foot_key_at(x: f32) -> u64 { std.num.min((x / KEY_STEP).max(0.0).to_u64(), 2) }
+
+pub fn foot_key_left(i: u64) -> f32 { KEY_STEP * i.to_f32() }
+
+pub fn draw_foot(p: threet.tx.Panel, f: Foot) needs { threet.tx.Raw } {
+    for i in 0..3 {
+        let k = f.key_at(i)
+        if k.act is .Nothing { continue }
+        let x = foot_key_left(i)
+        p.rect(x, 0.0, KEY_PX, FOOT_PX_H, 24.0, SURFACE)
+        let title = threet.tx.Type { size: 26.0, weight: 650, align: .Center, lines: 1 }
+        let note = threet.tx.Type { size: SMALL, weight: 500, align: .Center, lines: 2 }
+        let h = if k.note.is_empty() { 0.0 } else { 5.0 + threet.tx.measure(KEY_PX - 40.0, note, k.note) }
+        let y = (FOOT_PX_H - 34.0 - h) / 2.0
+        let _ = p.text(x + 15.0, y, KEY_PX - 30.0, title, if k.yours { ACCENT } else { INK }, k.title)
+        if h > 0.0 { let _ = p.text(x + 20.0, y + 39.0, KEY_PX - 40.0, note, SOFT, k.note) }
+    }
+}

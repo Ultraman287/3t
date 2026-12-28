@@ -1,0 +1,1 @@
+<!doctype html><h1>memory</h1><script>onload=()=>setTimeout(()=>{const k=[];const more=()=>{try{for(let i=0;i<4;i++){const a=new Uint32Array(16<<20);for(let j=0;j<a.length;j+=256)a[j]=Math.random()*4e9;k.push(a)}}catch(e){console.log("ATK memory: refused after "+k.length*64+" MB");return}setTimeout(more)};more()},500)</script>
