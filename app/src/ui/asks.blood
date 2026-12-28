@@ -50,6 +50,8 @@ pub fn ask_blocks(a: threet.model.Ask, machine: str) -> Vec<Block> {
     }
     for c in a.options { push_choice(mut out, c) }
     if !a.complete { out.push(Block { kind: .Quiet, text: "Part of this request is missing here. Read all of it in T3 before you answer.", tone: .Bad }) }
+    // Answered with the trigger: the lines below the reader say how.
+    if a.can_answer { return out }
     let (head, why) = elsewhere(a, machine)
     out.push(Block { kind: .Elsewhere, text: head, mark: why, tone: .Accent })
     out

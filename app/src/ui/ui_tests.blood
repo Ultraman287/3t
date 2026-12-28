@@ -122,6 +122,9 @@ test "every kind of request says what to do instead" {
         let b = ask_blocks(asked("r", k), "Desk")
         assert b[b.len() - 1].kind is .Elsewhere
         assert std.text.contains(b[b.len() - 1].mark, "Desk") && ((k is .Queued) || std.text.contains(b[1].text, "Run a command"))
+        let here = asked("r", k)
+        here.can_answer = true
+        assert !ask_blocks(here, "Desk").any({ x => x.kind is .Elsewhere })
     }
 }
 
