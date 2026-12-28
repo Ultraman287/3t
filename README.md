@@ -1,11 +1,15 @@
 # 3T
 
-**3T (sounds like 3D) is an unofficial, eye-tracked T3 Code client for the Steam Frame, written in Blood.** Your coding agents stand around you: look at one and
+**3T (sounds like 3D) is an unofficial, eye-tracked T3 Code client for the Steam Frame.** Your coding agents stand around you: look at one and
 pull the trigger to read it, hold the grip and talk to answer it.
+
+**The entire UI is written in [Blood](https://github.com/anomalyco/blood)**: every card, thread, key and page of text, and the eye targeting behind them.
 
 *3T is a community project. It is not made or endorsed by T3 Tools or Valve.*
 
-<!-- The demo video goes here: drag the file into this place in GitHub's editor, and it puts in the address. -->
+[![Play the demo: a thread is open in VR, with the eyes that steer it at the top left](docs/img/demo.jpg)](docs/video/3t-demo.mp4)
+
+*Watch the demo (1:43, with sound). Those are my eyes, filmed by the headset, choosing what lights up.*
 
 ![Six cards around a list of threads. The card being looked at is lit.](docs/img/list.png)
 
