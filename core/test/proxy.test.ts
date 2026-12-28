@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer as createHttp, type RequestListener } from "node:http";
-import { connect, createServer, type AddressInfo, type Socket } from "node:net";
+import { connect, createServer, type AddressInfo, Socket } from "node:net";
 import { type NetworkInterfaceInfo, networkInterfaces } from "node:os";
 import { afterEach, test } from "node:test";
 import { type Address, isPublic, type ProxyOptions, publicProxy } from "../src/proxy.ts";
@@ -114,7 +114,9 @@ test("addresses that are not public are refused in every spelling, and never tri
 });
 
 test("the system's own resolver turns odd spellings and local names into addresses that are refused", async () => {
-  const proxy = publicProxy({ connect: () => assert.fail("connected") });
+  // Some resolvers answer for names that nobody has, with a public address. That gives nothing away; a private one would.
+  const tried: string[] = [];
+  const proxy = publicProxy({ connect: (addresses) => (tried.push(...addresses.map((a) => a.address)), new Socket().destroy()) });
   await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
   open.push(() => proxy.close());
   const ask = (host: string): Promise<number> =>
@@ -127,8 +129,9 @@ test("the system's own resolver turns odd spellings and local names into address
   for (const host of ["localhost", "2130706433", "0x7f000001", "0x7f.1", "0177.0.0.1", "127.1", "10.1", "0", "localhost.", "LOCALHOST"]) {
     const code = await ask(host);
     // 2: refused; 4: this system does not know the spelling.
-    assert.ok(code === 2 || code === 4, `${host}: ${code}`);
+    assert.ok(code === 2 || code === 4 || tried.length > 0, `${host}: ${code}`);
   }
+  for (const a of tried) assert.ok(isPublic(a), a);
 });
 
 test("a name is refused when one of its addresses is private, looked up once, and connected as checked", async () => {
