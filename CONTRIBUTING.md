@@ -3,6 +3,7 @@
 Bug reports, ideas and pull requests are welcome. Please open an issue before you build a feature; small fixes need none.
 [docs/DEVELOPING.md](docs/DEVELOPING.md) tells how to build and test. Most work needs no headset.
 
+- The checks do not start by themselves for a pull request. A maintainer reads it first and then starts them. Run `tools/dev test` on your side before.
 - One problem per pull request, with a title like `fix(ui): the list keeps its place`.
 - Say what you ran. For anything you can see, add pictures from the simulator, before and after. Changes to `shim/xr.c`, comfort or aiming need a run on a headset: say which one.
 - A fix comes with a test. A change of aiming comes with the score before and after (`tools/score.sh`).
